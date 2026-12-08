@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=CLI
+Exec=/usr/share/APPLaunch/bin/cpz-terminal
+X-CPZ-AnySize=true
+Terminal=false
+Icon=share/images/cli_100.png
+Type=Application

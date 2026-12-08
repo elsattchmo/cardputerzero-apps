@@ -1,0 +1,13 @@
+cpzs-slot
+tests/test_slotplan
+kmod/*.o
+kmod/*.ko
+kmod/*.mod*
+kmod/.*.cmd
+kmod/Module.symvers
+kmod/modules.order
+cyd-launcher
+tests/test_desktop
+tests/test_listview
+tests/test_launcher
+tests/test_vfbmodes

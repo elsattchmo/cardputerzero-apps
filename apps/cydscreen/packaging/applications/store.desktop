@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=Store
+Exec=/usr/share/APPLaunch/bin/M5CardputerZero-AppStore
+Terminal=false
+Icon=share/images/store_100.png
+Type=Application

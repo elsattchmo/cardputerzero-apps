@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=Python
+Exec=/usr/share/APPLaunch/bin/cpz-terminal python3
+X-CPZ-AnySize=true
+Terminal=false
+Icon=share/images/python_100.png
+Type=Application

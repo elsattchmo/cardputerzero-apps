@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=cp0 Menu
+Exec=/usr/share/APPLaunch/bin/M5CardputerZero-APPLaunch
+Terminal=false
+Icon=share/images/setting_100.png
+Type=Application

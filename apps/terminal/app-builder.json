@@ -1,0 +1,25 @@
+{
+  "app_name": "Terminal",
+  "package_name": "terminal",
+  "bin_name": "cpz-terminal",
+  "version": "0.1.1",
+  "description": "A terminal (bash, python3) for the CardputerZero and its CYD",
+
+  "store": {
+    "summary": "A terminal with bash and Python for the CardputerZero and its CYD.",
+    "description": "Terminal runs your shell or any program (such as python3) on the CardputerZero's screen, or on a CYD second screen when CYD Screen is installed. It has a 5x7 font, scrollback, and adjustable font size. The package adds CLI and Python tiles to the CYD's app grid.",
+    "categories": ["Tools"],
+    "license": "PolyForm-Noncommercial-1.0.0",
+    "source_repo": "https://github.com/elsattchmo/cardputerzero-apps",
+    "author": { "github": "elsattchmo", "display_name": "elsattchmo" },
+    "permissions": {
+      "camera": false,
+      "microphone": false,
+      "imu": false,
+      "network": false,
+      "additional_hardware": true,
+      "background_service": false,
+      "external_display": false
+    }
+  }
+}

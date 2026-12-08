@@ -1,0 +1,26 @@
+{
+  "app_name": "CYD Screen",
+  "package_name": "cydscreen",
+  "bin_name": "cydscreen-app",
+  "version": "0.20.1",
+  "description": "A Cheap Yellow Display (ESP32-2432S028) as a second screen: mirror, extend or swap, touch keys, sleep",
+
+  "store": {
+    "summary": "Use a Cheap Yellow Display as a second screen: mirror, extend or swap.",
+    "description": "CYD Screen shows the CardputerZero's screen on a Cheap Yellow Display (ESP32-2432S028) over USB or Grove, with touch keys under it that work like the CardputerZero's own keys. It can mirror the screen, extend it with a second desktop, or swap the two, and its Apps mode gives the CYD a Home page and an app grid. It installs a small background service and a virtual-screen kernel module, builds the module for the running kernel, and flashes the CYD's firmware from the package.",
+    "categories": ["Tools"],
+    "icon": "packaging/cydscreen.png",
+    "license": "PolyForm-Noncommercial-1.0.0 AND GPL-2.0-only",
+    "source_repo": "https://github.com/elsattchmo/cardputerzero-apps",
+    "author": { "github": "elsattchmo", "display_name": "elsattchmo" },
+    "permissions": {
+      "camera": false,
+      "microphone": false,
+      "imu": false,
+      "network": true,
+      "additional_hardware": true,
+      "background_service": true,
+      "external_display": true
+    }
+  }
+}

@@ -1,0 +1,15 @@
+#!/bin/sh
+# Builds the cpzvfb module (the virtual second screen) for one kernel and installs it where modprobe finds it.
+# cpzs-slot loads it on demand (modprobe cpzvfb) while Apps mode runs; it is not loaded at boot.
+# usage: cydscreen-vfb-build <kernel version>
+set -e
+k="$1"
+src=/usr/src/cpzvfb-@VERSION@
+[ -n "$k" ] && [ -d "/lib/modules/$k/build" ] || { echo "cydscreen: no kernel headers for ${k:-?}" >&2; exit 1; }
+# built in a temp copy: /usr/src/cpzvfb-X belongs to dpkg and must stay clean (and two builds must not race)
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+cp "$src/cpzvfb.c" "$src/cpzvfb_modes.h" "$src/Kbuild" "$tmp/"
+make -C /lib/modules/$k/build M=$tmp modules >/dev/null
+install -D -m 0644 "$tmp/cpzvfb.ko" "/lib/modules/$k/updates/cpzvfb.ko"
+depmod -a "$k"

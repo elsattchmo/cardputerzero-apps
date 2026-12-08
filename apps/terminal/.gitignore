@@ -1,0 +1,6 @@
+cpz-terminal
+tests/test_vt
+tests/test_keys
+tests/test_pty
+tests/test_render
+tests/test_plat_keys

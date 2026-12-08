@@ -1,0 +1,5 @@
+#!/bin/sh
+# A new kernel was installed ($1 = its version): build the virtual-screen module for it (quietly nothing without headers).
+[ -d "/lib/modules/$1/build" ] || exit 0
+/usr/lib/cydscreen/cydscreen-vfb-build "$1" || echo "cydscreen: could not build the virtual screen for $1" >&2
+exit 0

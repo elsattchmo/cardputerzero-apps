@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+apps/*/dist/
+apps/cydscreen/firmware-bin/
+apps/cydscreen/firmware/.pio/
+tools/device/device.local
+apps/cydscreen/app/cydscreen-app
+apps/cydscreen/app/*.o

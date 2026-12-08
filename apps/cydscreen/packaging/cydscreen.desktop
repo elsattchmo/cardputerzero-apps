@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=CYD Screen
+Exec=bin/cydscreen-app
+Terminal=false
+Icon=share/images/cydscreen.png
+Type=Application
