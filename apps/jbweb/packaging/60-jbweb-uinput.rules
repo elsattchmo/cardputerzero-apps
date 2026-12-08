@@ -1,0 +1,2 @@
+# jbweb screen mirror: jbwebd (group jbweb) creates its virtual keyboard, jbweb-remote-keys, here
+KERNEL=="uinput", SUBSYSTEM=="misc", GROUP="jbweb", MODE="0660", OPTIONS+="static_node=uinput"

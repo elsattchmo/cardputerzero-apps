@@ -1,0 +1,13 @@
+connection.id:jumpbox-ap
+connection.uuid:39c1318a-17ee-40b0-bb2c-27c20a296b3a
+connection.timestamp:1795736419
+connection.autoconnect:yes
+802-11-wireless.ssid:JumpBox-B1B8
+802-11-wireless.mode:ap
+
+connection.id:The Wifi
+connection.uuid:24015e53-2fb9-424d-8d20-023b87aae087
+connection.timestamp:1795725365
+connection.autoconnect:yes
+802-11-wireless.ssid:The Wifi
+802-11-wireless.mode:infrastructure

@@ -1,0 +1,12 @@
+// jumpboxd runs as the system user jumpbox, outside any session: let it drive
+// NetworkManager (hotspot on ap0, VLAN connections) without a password prompt.
+polkit.addRule(function(action, subject) {
+    if ((action.id == "org.freedesktop.NetworkManager.network-control" ||
+         action.id == "org.freedesktop.NetworkManager.settings.modify.system" ||
+         action.id == "org.freedesktop.NetworkManager.wifi.share.protected" ||
+         action.id == "org.freedesktop.NetworkManager.wifi.share.open" ||
+         action.id == "org.freedesktop.NetworkManager.wifi.scan") &&
+        subject.user == "jumpbox") {
+        return polkit.Result.YES;
+    }
+});

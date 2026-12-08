@@ -1,0 +1,12 @@
+[Unit]
+Description=jbweb app update (%i)
+
+[Service]
+Type=oneshot
+User=root
+# Started by jbweb through polkit. The helper re-checks the name, file and package; %i is the .deb file name.
+ExecStart=/usr/lib/jbweb/jbweb-update %i
+TimeoutStartSec=1800
+PrivateTmp=yes
+NoNewPrivileges=yes
+# no strict filesystem protection: apt and dpkg must write /usr, /var and /etc

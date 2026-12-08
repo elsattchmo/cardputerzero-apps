@@ -1,0 +1,7 @@
+ap0:wifi:connected:jumpbox-ap
+wlan0:wifi:connected:The Wifi
+tailscale0:tun:connected (externally):tailscale0
+lo:loopback:connected (externally):lo
+p2p-dev-ap0:wifi-p2p:disconnected:
+p2p-dev-wlan0:wifi-p2p:disconnected:
+eth0:ethernet:unavailable:

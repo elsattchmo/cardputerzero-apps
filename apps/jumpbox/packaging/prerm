@@ -1,0 +1,24 @@
+#!/bin/sh
+set -e
+
+case "$1" in
+remove|upgrade|deconfigure)
+    # SIGTERM makes jumpboxd undo every network change before it exits
+    systemctl stop jumpboxd || true
+    ;;
+esac
+
+case "$1" in
+remove|deconfigure)
+    if [ "$1" = remove ]; then
+        systemctl disable jumpboxd || true
+        # the guard and the 2222 listener go with the package: the device is back to no input filter
+        systemctl stop cp0-sftp || true
+        systemctl disable cp0-guard cp0-sftp || true
+        nft delete table inet cp0_guard >/dev/null 2>&1 || true
+        systemctl stop jumpbox-fw-revert.timer >/dev/null 2>&1 || true   # a pending revert has nothing left to undo
+    fi
+    rm -f /etc/dnsmasq.d/jumpbox.conf
+    if systemctl is-active --quiet dnsmasq; then systemctl restart dnsmasq || true; fi
+    ;;
+esac

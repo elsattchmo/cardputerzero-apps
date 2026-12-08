@@ -1,0 +1,10 @@
+;; Got answer:
+;; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 41287
+;; flags: qr rd ra; QUERY: 1, ANSWER: 2, AUTHORITY: 0, ADDITIONAL: 1
+
+;; OPT PSEUDOSECTION:
+; EDNS: version: 0, flags:; udp: 1232
+;; ANSWER SECTION:
+gmail.com.		3600	IN	MX	5 gmail-smtp-in.l.google.com.
+gmail.com.		3600	IN	MX	10 alt1.gmail-smtp-in.l.google.com.
+

@@ -1,0 +1,123 @@
+#!/usr/bin/python3
+"""jbweb-files: file operations as user pi for jbweb's Files page and WebDAV. Runs as user pi (systemd user service).
+
+jbweb itself stays sandboxed (ProtectHome, its own user) and never gets pi's rights: it asks this helper. The helper
+connects to jbweb's socket /run/jbweb/files (only uid pi is accepted there) and answers one request at a time.
+It knows its roots itself and takes only a root id from jbweb, never a path to a root:
+  home         pi's home folder
+  usb-<dev>    a USB drive partition the root helper mounted under /media/jbweb (dev ^sd[a-z][0-9]*$), only while
+               it is mounted there; a read-only mount refuses writes in the kernel
+Every path inside a root goes through jbweb.fileops (the same checks jbweb uses): no absolute paths, no "..", no
+symlink that leads out of the root. Reading and writing hand jbweb an open file descriptor (SCM_RIGHTS), so file
+data never passes through this helper: jbweb streams it, a piece at a time.
+Frames both ways: [length u32 BE][JSON]. jbweb -> helper: {"root", "op", ...args}; helper -> jbweb: the reply,
+{"err", "status"} on failure, with at most one fd attached. The first frame is the helper's {"hello": "files 1"}.
+"""
+import json
+import os
+import re
+import socket
+import struct
+import sys
+import time
+
+SOCK = "/run/jbweb/files"
+LIB = "/usr/lib/jbweb"
+MEDIA = "/media/jbweb"
+MOUNTINFO = "/proc/self/mountinfo"
+HOME = os.path.expanduser("~")
+RETRY = 5.0
+# Overrides exist for the unit tests only; the user unit never sets JBW_TEST.
+if os.environ.get("JBW_TEST") == "1":
+    SOCK = os.environ.get("JBW_FILES_SOCK", SOCK)
+    LIB = os.environ.get("JBW_LIB", LIB)
+    MEDIA = os.environ.get("JBW_MEDIA", MEDIA)
+    MOUNTINFO = os.environ.get("JBW_MOUNTINFO", MOUNTINFO)
+    HOME = os.environ.get("JBW_HOME", HOME)
+    RETRY = float(os.environ.get("JBW_RETRY", RETRY))
+sys.path.insert(0, LIB)
+from jbweb import fileops  # noqa: E402  (after the path is set)
+
+MAX_FRAME = 64 * 1024
+DEV_RE = re.compile(r"sd[a-z][0-9]*")
+
+
+def root_path(rid):
+    if rid == "home":
+        return HOME
+    m = re.fullmatch(r"usb-(.+)", rid or "")
+    if m and DEV_RE.fullmatch(m.group(1)):
+        mnt = fileops.usb_mount(m.group(1), MEDIA, MOUNTINFO)
+        if not mnt:
+            raise fileops.OpError(409, "that drive is not mounted")
+        return mnt[0]
+    raise fileops.OpError(403, "unknown root")
+
+
+def handle(req):
+    """One request -> (reply, fd or None)."""
+    if not isinstance(req, dict):
+        raise fileops.OpError(400, "bad request")
+    return fileops.do(root_path(req.get("root")), True, req.get("op"), req)
+
+
+def send(conn, obj, fd=None):
+    data = json.dumps(obj).encode()
+    frame = struct.pack(">I", len(data)) + data
+    if fd is None:
+        conn.sendall(frame)
+        return
+    try:
+        n = socket.send_fds(conn, [frame], [fd])
+        if n < len(frame):
+            conn.sendall(frame[n:])
+    finally:
+        os.close(fd)
+
+
+def recv_exact(conn, n):
+    buf = b""
+    while len(buf) < n:
+        got = conn.recv(n - len(buf))
+        if not got:
+            raise ConnectionError("jbweb went away")
+        buf += got
+    return buf
+
+
+def serve(conn):
+    send(conn, {"hello": "files 1"})
+    while True:
+        n = struct.unpack(">I", recv_exact(conn, 4))[0]
+        if n > MAX_FRAME:
+            raise ConnectionError("frame too big")
+        try:
+            req = json.loads(recv_exact(conn, n))
+            reply, fd = handle(req)
+        except fileops.OpError as e:
+            reply, fd = {"err": e.text, "status": e.status}, None
+        except ValueError:
+            reply, fd = {"err": "bad request", "status": 400}, None
+        except Exception as e:   # one bad request must not end the helper
+            reply, fd = {"err": "failed: %s" % type(e).__name__, "status": 500}, None
+        send(conn, reply, fd)
+
+
+def main():
+    while True:
+        conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            conn.connect(SOCK)
+            serve(conn)
+        except (ConnectionError, OSError):
+            pass
+        finally:
+            conn.close()
+        time.sleep(RETRY)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(0)

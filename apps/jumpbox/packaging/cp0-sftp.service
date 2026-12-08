@@ -1,0 +1,25 @@
+[Unit]
+Description=SFTP-only listener for jbbackup on port 2222 (radio config backups)
+Documentation=file:///usr/share/doc/jumpbox/README.md
+After=network.target ssh.service
+# jbweb (0.4.2+) makes the account and the chroot
+ConditionPathIsDirectory=/srv/backups/files
+
+# A second sshd with its own config (/usr/share/jumpbox/cp0-sftp.conf): AllowUsers jbbackup, internal-sftp only,
+# chrooted. pi can never log in on 2222. Same host keys as port 22.
+[Service]
+ExecStartPre=/usr/sbin/sshd -t -f /usr/share/jumpbox/cp0-sftp.conf
+ExecStart=/usr/sbin/sshd -D -f /usr/share/jumpbox/cp0-sftp.conf
+ExecReload=/usr/sbin/sshd -t -f /usr/share/jumpbox/cp0-sftp.conf
+ExecReload=/bin/kill -HUP $MAINPID
+KillMode=process
+Restart=on-failure
+RestartPreventExitStatus=255
+Type=notify
+# /run/sshd (privilege separation) is ssh.service's too: never removed when this one stops
+RuntimeDirectory=sshd
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+
+[Install]
+WantedBy=multi-user.target

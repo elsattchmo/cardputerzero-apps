@@ -1,0 +1,23 @@
+#!/bin/sh
+set -e
+
+# purge: settings, state, the password hash and the update log go; the jbweb system user stays (Debian practice, as jumpbox)
+# The backup account: locked on remove (sshd's Match block, a conffile, stays until purge); purge deletes the account,
+# since it has a network password, and keeps the backups in /srv/backups (radio configs are the user's data).
+case "$1" in
+remove)
+    usermod -L jbbackup >/dev/null 2>&1 || true
+    rm -f /etc/jbweb-ftp.hash
+    ;;
+purge)
+    rm -rf /etc/jbweb /var/lib/jbweb /var/lib/jbweb-btd /var/log/jbweb-update.log /usr/lib/jbweb /var/log/jbweb-backup /etc/jbweb-ftp.hash
+    rm -f /etc/ssh/sshd_config.d/50-jbweb-backup.conf.disabled
+    userdel jbbackup >/dev/null 2>&1 || true
+    if [ -d /run/systemd/system ]; then systemctl try-reload-or-restart ssh.service >/dev/null 2>&1 || true; fi
+    ;;
+esac
+
+# the unit files are gone: let systemd forget jbwebd
+case "$1" in
+remove|purge) if [ -d /run/systemd/system ]; then systemctl daemon-reload || true; fi ;;
+esac

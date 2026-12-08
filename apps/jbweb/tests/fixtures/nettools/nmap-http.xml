@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE nmaprun>
+<?xml-stylesheet href="file:///usr/bin/../share/nmap/nmap.xsl" type="text/xsl"?>
+<!-- Nmap 7.93 scan initiated Thu Dec  3 10:15:30 2026 as: nmap -T4 -&#45;max-retries 2 -&#45;stats-every 5s -sT -Pn -p 80 -&#45;script http-title,http-headers,http-methods -oX out.xml 192.0.2.1 -->
+<nmaprun scanner="nmap" args="nmap -T4 -&#45;max-retries 2 -&#45;stats-every 5s -sT -Pn -p 80 -&#45;script http-title,http-headers,http-methods -oX out.xml 192.0.2.1" start="1796292930" startstr="Thu Dec  3 10:15:30 2026" version="7.93" xmloutputversion="1.05">
+<scaninfo type="connect" protocol="tcp" numservices="1" services="80"/>
+<verbose level="0"/>
+<debugging level="0"/>
+<host starttime="1796292930" endtime="1796292931"><status state="up" reason="user-set" reason_ttl="0"/>
+<address addr="192.0.2.1" addrtype="ipv4"/>
+<hostnames>
+</hostnames>
+<ports><port protocol="tcp" portid="80"><state state="open" reason="syn-ack" reason_ttl="0"/><service name="http" method="table" conf="3"/><script id="http-methods" output="&#xa;  Supported Methods: GET HEAD POST OPTIONS"><table key="Supported Methods">
+<elem>GET</elem>
+<elem>HEAD</elem>
+<elem>POST</elem>
+<elem>OPTIONS</elem>
+</table>
+</script><script id="http-title" output="Router login"><elem key="title">Router login</elem>
+</script><script id="http-headers" output="&#xa;  Server: lighttpd/1.4.69&#xa;  Content-Type: text/html&#xa;  Content-Length: 1532&#xa;  Connection: close&#xa;  Date: Thu, 03 Dec 2026 10:15:31 GMT&#xa;  &#xa;  (Request type: HEAD)&#xa;"/></port>
+</ports>
+<times srtt="1400" rttvar="3500" to="100000"/>
+</host>
+<runstats><finished time="1796292931" timestr="Thu Dec  3 10:15:31 2026" summary="Nmap done at Thu Dec  3 10:15:31 2026; 1 IP address (1 host up) scanned in 0.62 seconds" elapsed="0.62" exit="success"/><hosts up="1" down="0" total="1"/>
+</runstats>
+</nmaprun>

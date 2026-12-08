@@ -1,0 +1,12 @@
+[Unit]
+Description=jbweb intercom audio helper (bridges the web intercom to PipeWire)
+After=pipewire.service pipewire-pulse.service
+Wants=pipewire.service
+
+[Service]
+ExecStart=/usr/bin/python3 /usr/lib/jbweb/jbweb-audio
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,47 @@
+{
+  "report": {
+    "mtr": {
+      "src": "cp0",
+      "dst": "203.0.113.1",
+      "tos": 0,
+      "tests": 10,
+      "psize": "64",
+      "bitpattern": "0x00"
+    },
+    "hubs": [
+      {
+        "count": 1,
+        "host": "192.0.2.1",
+        "Loss%": 0.0,
+        "Snt": 10,
+        "Last": 2.1,
+        "Avg": 2.4,
+        "Best": 1.9,
+        "Wrst": 4.8,
+        "StDev": 0.8
+      },
+      {
+        "count": 2,
+        "host": "???",
+        "Loss%": 100.0,
+        "Snt": 10,
+        "Last": 0.0,
+        "Avg": 0.0,
+        "Best": 0.0,
+        "Wrst": 0.0,
+        "StDev": 0.0
+      },
+      {
+        "count": 3,
+        "host": "203.0.113.1",
+        "Loss%": 10.0,
+        "Snt": 10,
+        "Last": 14.2,
+        "Avg": 15.0,
+        "Best": 12.7,
+        "Wrst": 22.3,
+        "StDev": 2.9
+      }
+    ]
+  }
+}

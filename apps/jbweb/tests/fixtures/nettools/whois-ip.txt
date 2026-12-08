@@ -1,0 +1,25 @@
+
+#
+# ARIN WHOIS data and services are subject to the Terms of Use
+# available at: https://www.arin.net/resources/registry/whois/tou/
+#
+
+NetRange:       203.0.113.0 - 203.0.113.255
+CIDR:           203.0.113.0/24
+NetName:        GOGL
+NetHandle:      NET-8-8-8-0-2
+Parent:         NET8 (NET-8-0-0-0-0)
+NetType:        Direct Allocation
+Organization:   Google LLC (GOGL)
+RegDate:        2023-12-28
+Updated:        2023-12-28
+
+OrgName:        Google LLC
+OrgId:          GOGL
+Address:        1600 Amphitheatre Parkway
+City:           Mountain View
+StateProv:      CA
+PostalCode:     94043
+Country:        US
+RegDate:        2000-03-30
+Updated:        2019-10-31

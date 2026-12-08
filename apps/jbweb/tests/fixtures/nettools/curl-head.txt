@@ -1,0 +1,8 @@
+HTTP/1.1 200 OK
+Server: lighttpd/1.4.69
+Content-Type: text/html
+Content-Length: 1532
+X-Frame-Options: SAMEORIGIN
+X-Content-Type-Options: nosniff
+Date: Thu, 03 Dec 2026 10:15:31 GMT
+

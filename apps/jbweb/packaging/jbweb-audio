@@ -1,0 +1,403 @@
+#!/usr/bin/python3
+"""jbweb-audio: bridges jbweb's intercom to PipeWire. Runs as user pi (systemd user service).
+
+It connects to jbweb's socket and waits. Only during a call does it run pw-play (device speaker) and, once the
+line-open chime has played, pw-record (device mic): nothing the mic hears before the chime leaves here. The mic goes through an AGC + soft
+limiter (the gain setting is its ceiling). It also plays the line-open chime and the periodic beep, always at 60 % or louder.
+Frames both ways: [b"C" control line | b"A" audio s16le][length u16 BE][payload].
+Commands: open <8000|16000> <aec 0|1> <vol 0-100> <gain 0-100> [mic] | close | chime open | beep
+          | tone <hz 200-3000> <ms 20-400> (the Links alignment beep: pitch follows the signal)
+          | volume <0-100> | gain <0-100> | mute <0|1>
+          | sinks | sink <name> | clips | play <clip> <vol 0-100>.  Each gets "ok" or "err <reason>".
+sinks: "ok {"default": name, "sinks": [names]}" (PipeWire's outputs via pactl, the echo-cancel one left out);
+sink: makes one the default output, which the call, the tones and the clips all play to.
+clips / play: the soundboard, short audio files in pi's ~/soundboard (the Files page's Home). play refuses while a
+call or listen is open ("line busy") or a clip plays; a clip is cut at CLIP_S, and an open stops it.
+"open ... mic" opens the mic only (a listen): no speaker stream and no echo cancel; chime and beep play as ever.
+Muted, the mic still sends a frame every 20 ms, of silence, so the page's buffer stays fed. Each open unmutes.
+"""
+import array
+import json
+import math
+import os
+import re
+import stat
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+SOCK = "/run/jbweb/audio"
+PW_RECORD, PW_PLAY, PACTL = "/usr/bin/pw-record", "/usr/bin/pw-play", "/usr/bin/pactl"
+RETRY = 5.0
+STEP = 4.0   # timeout of each pactl/pw-play run: the slowest command (close) stays under 10 s; jbweb waits 12 s
+# Overrides exist for the unit tests only; the user unit never sets JBW_TEST.
+if os.environ.get("JBW_TEST") == "1":
+    SOCK = os.environ.get("JBW_AUDIO_SOCK", SOCK)
+    PW_RECORD = os.environ.get("JBW_PW_RECORD", PW_RECORD)
+    PW_PLAY = os.environ.get("JBW_PW_PLAY", PW_PLAY)
+    PACTL = os.environ.get("JBW_PACTL", PACTL)
+    RETRY = float(os.environ.get("JBW_RETRY", RETRY))
+    STEP = float(os.environ.get("JBW_STEP", STEP))
+SOUNDBOARD = os.environ.get("JBW_SOUNDBOARD", "") if os.environ.get("JBW_TEST") == "1" else ""
+SOUNDBOARD = SOUNDBOARD or os.path.join(os.path.expanduser("~"), "soundboard")
+CLIP = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\.(wav|ogg|oga|flac|mp3)")
+CLIP_MAX, CLIP_S = 5 * 1024 * 1024, 30.0
+SINK = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
+EC_SINK = "jbw_ec_sink"
+
+TONE_FLOOR = 0.6
+EC_ARGS = ["load-module", "module-echo-cancel", "aec_method=webrtc", "source_name=jbw_ec_src", "sink_name=jbw_ec_sink"]
+# Echo cancel only: webrtc's noise suppression and gain control chop speech (pipewire-pulse passes these to aec-webrtc).
+EC_QUIET = 'aec_args="webrtc.noise_suppression=false webrtc.gain_control=false webrtc.transient_suppression=false"'
+
+
+def frame(kind, payload):
+    return kind + struct.pack(">H", len(payload)) + payload
+
+
+MIC_BOOST = 16.0   # the CardputerZero's analog mic peaks near 900 for speech: gain 100 = x16, 70 = about x11
+AGC_TARGET, AGC_FLOOR, KNEE = 3000.0, 30.0, 24000
+
+
+class Agc:
+    """Mic level: steer each frame's RMS toward AGC_TARGET (fast down, slow up), never above `ceiling` gain,
+    then a soft limiter above KNEE so peaks never clip or wrap."""
+    def __init__(self):
+        self.g = 1.0
+
+    def process(self, pcm, ceiling, rate):
+        a = array.array("h", pcm)
+        if ceiling <= 0 or not a:
+            return bytes(len(a) * 2)
+        self.g = min(self.g, ceiling)
+        rms = math.sqrt(sum(s * s for s in a) / len(a))
+        if rms >= AGC_FLOOR:   # below it: hold, so silence is never pumped up into hiss
+            want = min(ceiling, AGC_TARGET / rms)
+            tau = 0.05 if want < self.g else 1.0
+            self.g += (want - self.g) * (1 - math.exp(-len(a) / rate / tau))
+        g, k = self.g, 32767 - KNEE
+        for i, s in enumerate(a):
+            x = s * g
+            if x > KNEE:   # KNEE + d*k/(k+d) stays below 32767 however large d is
+                d = x - KNEE
+                x = KNEE + d * k / (k + d)
+            elif x < -KNEE:
+                d = -x - KNEE
+                x = -KNEE - d * k / (k + d)
+            a[i] = int(x)
+        return a.tobytes()
+
+
+def scale(pcm, f):
+    """s16le samples times f, clipped (never wrapped)."""
+    if f == 1.0:
+        return pcm
+    a = array.array("h", pcm)
+    return array.array("h", (max(-32768, min(32767, int(s * f))) for s in a)).tobytes()
+
+
+def speaker(pct):
+    return max(0, min(100, pct)) / 100.0
+
+
+def mic(pct):
+    return max(0, min(100, pct)) / 100.0 * MIC_BOOST
+
+
+def tone(parts, rate=16000):
+    """[(hz, ms), ...] -> s16le with 5 ms fades so there are no clicks."""
+    out = array.array("h")
+    for hz, ms in parts:
+        n, fade = rate * ms // 1000, rate * 5 // 1000
+        for i in range(n):
+            env = min(1.0, i / fade, (n - i) / fade)
+            out.append(int(12000 * env * math.sin(2 * math.pi * hz * i / rate)))
+    return out.tobytes()
+
+
+CHIME = tone([(880, 150), (1320, 150)])
+BEEP = tone([(1000, 120)])
+
+
+class Call:
+    def __init__(self, conn, send_lock, rate, aec, vol, gain, speaker=True):
+        self.conn, self.send_lock = conn, send_lock
+        self.rate, self.vol, self.gain = rate, vol, gain
+        self.muted = False
+        self.ec = self.rec = self.play = None
+        self.agc = Agc()
+        self.rec_args = [PW_RECORD, "--raw", "--rate", str(rate), "--channels", "1", "--format", "s16",
+                         "--latency", "20ms"]
+        play = [PW_PLAY, "--raw", "--rate", str(rate), "--channels", "1", "--format", "s16", "--latency", "20ms",
+                "--volume", "1.0"]
+        try:
+            if aec:
+                for extra in ([EC_QUIET], []):   # args rejected: plain echo cancel still beats none
+                    try:
+                        out = subprocess.run([PACTL] + EC_ARGS + extra, capture_output=True, text=True, timeout=STEP)
+                    except subprocess.TimeoutExpired:   # it may still load late: unload it by name, best effort
+                        subprocess.run([PACTL, "unload-module", "module-echo-cancel"], capture_output=True,
+                                       timeout=STEP)
+                        raise RuntimeError("echo cancel timed out")
+                    if not out.returncode and out.stdout.strip().isdigit():
+                        break
+                else:
+                    raise RuntimeError("echo cancel unavailable")
+                self.ec = out.stdout.strip()
+                self.rec_args += ["--target", "jbw_ec_src"]
+                play += ["--target", "jbw_ec_sink"]
+            if speaker:
+                self.play = subprocess.Popen(play + ["-"], stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        except BaseException:   # leak nothing that did start: pw-play, the echo-cancel module
+            self.close()
+            raise
+
+    def listen(self):
+        """Start the mic. Only once the chime has played, so nothing said before it is ever sent."""
+        if self.rec:
+            return
+        self.rec = subprocess.Popen(self.rec_args + ["-"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        threading.Thread(target=self._pump, daemon=True).start()
+
+    def _pump(self):
+        n = self.rate // 50 * 2   # 20 ms of s16 mono
+        while True:
+            pcm = self.rec.stdout.read(n)
+            if not pcm:
+                return
+            try:
+                with self.send_lock:
+                    self.conn.sendall(frame(b"A", bytes(len(pcm)) if self.muted
+                                            else self.agc.process(pcm, mic(self.gain), self.rate)))
+            except OSError:
+                return
+
+    def write(self, pcm):
+        if not self.play:   # a listen: page audio has nowhere to go
+            return
+        try:
+            self.play.stdin.write(scale(pcm, speaker(self.vol)))
+            self.play.stdin.flush()
+        except (BrokenPipeError, OSError):
+            pass
+
+    def close(self):
+        """At most 1 + 2 + 2 + STEP seconds."""
+        if self.play:
+            try:   # let the speaker finish what it was given, then stop it
+                self.play.stdin.close()
+                self.play.wait(1)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        for p in (self.rec, self.play):
+            if p is None or p.poll() is not None:
+                continue
+            try:
+                p.terminate()
+                p.wait(2)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait()
+            except OSError:
+                pass
+        if self.ec:
+            try:
+                subprocess.run([PACTL, "unload-module", self.ec], capture_output=True, timeout=STEP)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            self.ec = None
+
+
+def play_tone(pcm, vol):
+    level = max(TONE_FLOOR, vol / 100.0)   # the line-open signal is never silent
+    try:
+        p = subprocess.run([PW_PLAY, "--raw", "--rate", "16000", "--channels", "1", "--format", "s16",
+                            "--volume", "%.2f" % level, "-"], input=pcm, capture_output=True, timeout=STEP)
+        return "ok" if p.returncode == 0 else "err tone failed (%d)" % p.returncode
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return "err tone failed: %s" % e
+
+
+def pactl(*args):
+    r = subprocess.run([PACTL] + list(args), capture_output=True, text=True, timeout=STEP)
+    if r.returncode:
+        raise RuntimeError("pactl %s failed" % args[0])
+    return r.stdout
+
+
+def sinks():
+    names = [f[1] for f in (ln.split("\t") for ln in pactl("list", "short", "sinks").splitlines())
+             if len(f) > 1 and SINK.fullmatch(f[1]) and f[1] != EC_SINK]
+    return {"default": pactl("get-default-sink").strip(), "sinks": names}
+
+
+def clip_path(name):
+    """A regular file (no link) right in the soundboard folder, small enough; else ValueError."""
+    if not CLIP.fullmatch(name):
+        raise ValueError("bad clip name")
+    path = os.path.join(SOUNDBOARD, name)
+    st = os.lstat(path)   # FileNotFoundError is an OSError: "err ..."
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError("not a plain file")
+    if st.st_size > CLIP_MAX:
+        raise ValueError("over 5 MB")
+    return path
+
+
+def clips():
+    os.makedirs(SOUNDBOARD, exist_ok=True)   # so the folder shows in Files, ready for uploads
+    out = []
+    for n in sorted(os.listdir(SOUNDBOARD)):
+        try:
+            out.append({"name": n, "size": os.path.getsize(clip_path(n))})
+        except (ValueError, OSError):
+            continue
+    return out[:100]
+
+
+class Clip:
+    """The one soundboard clip playing, cut at CLIP_S."""
+    def __init__(self):
+        self.p = None
+
+    def playing(self):
+        return self.p is not None and self.p.poll() is None
+
+    def play(self, path, vol):
+        self.p = subprocess.Popen([PW_PLAY, "--volume", "%.2f" % speaker(vol), path],
+                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        t = threading.Timer(CLIP_S, self.stop)
+        t.daemon = True
+        t.start()
+
+    def stop(self):
+        p, self.p = self.p, None
+        if p is not None and p.poll() is None:
+            p.terminate()
+            try:
+                p.wait(2)
+            except subprocess.TimeoutExpired:
+                p.kill()
+
+
+def readexactly(conn, n):
+    buf = b""
+    while len(buf) < n:
+        chunk = conn.recv(n - len(buf))
+        if not chunk:
+            raise ConnectionError("closed")
+        buf += chunk
+    return buf
+
+
+def serve(conn):
+    send_lock = threading.Lock()
+    call, vol, gain = None, 70, 70
+    clip = Clip()
+
+    def reply(text):
+        with send_lock:
+            conn.sendall(frame(b"C", text.encode("ascii")))
+
+    reply("hello 1")
+    try:
+        while True:
+            hdr = readexactly(conn, 3)
+            payload = readexactly(conn, struct.unpack(">H", hdr[1:])[0])
+            if hdr[:1] == b"A":
+                if call:
+                    call.write(payload)
+                continue
+            words = payload.decode("ascii", "replace").split()
+            try:
+                if words[:1] == ["open"] and len(words) in (5, 6) and words[5:] in ([], ["mic"]) \
+                        and words[1] in ("8000", "16000") and words[2] in ("0", "1") \
+                        and all(w.isdigit() and int(w) <= 100 for w in words[3:5]):
+                    vol, gain = int(words[3]), int(words[4])
+                    clip.stop()   # the line comes first
+                    if call:
+                        call.close()
+                    mic_only = words[5:] == ["mic"]
+                    call = Call(conn, send_lock, int(words[1]), words[2] == "1" and not mic_only, vol, gain,
+                                speaker=not mic_only)
+                    reply("ok")
+                elif words == ["close"]:
+                    if call:
+                        call.close()
+                        call = None
+                    reply("ok")
+                elif words == ["chime", "open"]:
+                    r = play_tone(CHIME, vol)
+                    if r == "ok" and call:
+                        call.listen()
+                    reply(r)
+                elif words == ["beep"]:
+                    reply(play_tone(BEEP, vol))
+                elif words[:1] == ["tone"] and len(words) == 3 and all(w.isdigit() for w in words[1:]) \
+                        and 200 <= int(words[1]) <= 3000 and 20 <= int(words[2]) <= 400:
+                    reply(play_tone(tone([(int(words[1]), int(words[2]))]), vol))
+                elif words[:1] == ["mute"] and words[1:] in (["0"], ["1"]):
+                    if not call:
+                        raise ValueError("no call")
+                    call.muted = words[1] == "1"
+                    reply("ok")
+                elif words[:1] in (["volume"], ["gain"]) and len(words) == 2 and 0 <= int(words[1]) <= 100:
+                    if words[0] == "volume":
+                        vol = int(words[1])
+                    else:
+                        gain = int(words[1])
+                    if call:
+                        call.vol, call.gain = vol, gain
+                    reply("ok")
+                elif words == ["sinks"]:
+                    reply("ok " + json.dumps(sinks()))
+                elif words[:1] == ["sink"] and len(words) == 2 and SINK.fullmatch(words[1]):
+                    if words[1] not in sinks()["sinks"]:
+                        raise ValueError("no such output")
+                    pactl("set-default-sink", words[1])
+                    reply("ok")
+                elif words == ["clips"]:
+                    reply("ok " + json.dumps(clips()))
+                elif words[:1] == ["play"] and len(words) == 3 and words[2].isdigit() and int(words[2]) <= 100:
+                    if call:
+                        raise ValueError("line busy")
+                    if clip.playing():
+                        raise ValueError("a clip is playing")
+                    clip.play(clip_path(words[1]), int(words[2]))
+                    reply("ok")
+                else:
+                    reply("err unknown command")
+            except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as e:
+                reply("err %s" % e)
+    finally:
+        clip.stop()
+        if call:
+            call.close()
+
+
+def main():
+    while True:
+        try:
+            conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            conn.connect(SOCK)
+        except OSError:
+            conn.close()
+            time.sleep(RETRY)
+            continue
+        try:
+            serve(conn)
+        except (ConnectionError, OSError):
+            pass
+        finally:
+            conn.close()
+        time.sleep(RETRY)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(0)

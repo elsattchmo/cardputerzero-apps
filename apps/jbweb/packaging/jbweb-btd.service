@@ -1,0 +1,24 @@
+[Unit]
+Description=jbweb Bluetooth: reach cp0 over Bluetooth (PAN, serial console, pairing) and the BLE explorer
+Documentation=file:///usr/share/doc/jbweb/README.md
+# with bluetoothd only: it starts with bluetooth.service (enabled into bluetooth.service.wants) and stops with it,
+# so System -> Services' Bluetooth switch is the one switch
+After=bluetooth.service
+BindsTo=bluetooth.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/lib/jbweb/jbweb-btd
+# root: bluetoothd's agent and profile, the pan0 bridge, a DHCP server on it, a login on the console's pty
+RuntimeDirectory=jbweb-btd
+RuntimeDirectoryMode=0755
+StateDirectory=jbweb-btd
+StateDirectoryMode=0700
+Restart=on-failure
+RestartSec=5
+KillMode=mixed
+# however it stopped: the Bluetooth network's bridge goes too (dnsmasq and the logins die with the unit)
+ExecStopPost=-/usr/bin/ip link del pan0
+
+[Install]
+WantedBy=bluetooth.service

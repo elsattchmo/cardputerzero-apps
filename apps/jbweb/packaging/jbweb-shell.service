@@ -1,0 +1,11 @@
+[Unit]
+Description=jbweb web shell helper (login shells for the web terminal)
+
+# No sandboxing here on purpose: this runs pi's interactive shells, and sudo needs setuid (NoNewPrivileges=no).
+[Service]
+ExecStart=/usr/bin/python3 /usr/lib/jbweb/jbweb-shell
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

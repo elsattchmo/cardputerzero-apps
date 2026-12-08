@@ -1,0 +1,5 @@
+39c1318a-17ee-40b0-bb2c-27c20a296b3a:802-11-wireless
+24015e53-2fb9-424d-8d20-023b87aae087:802-11-wireless
+c106105b-0b84-4dd3-bbda-6eead7efb302:tun
+361cb8ff-51ed-4ca8-9c0a-782480f58dca:loopback
+d82a16be-aa37-367f-abe0-dd6518f660d6:802-3-ethernet

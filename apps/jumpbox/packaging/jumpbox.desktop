@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=JumpBox
+Exec=bin/jumpbox
+Terminal=false
+Icon=share/images/jumpbox.png
+Type=Application

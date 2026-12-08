@@ -1,0 +1,27 @@
+{
+  "app_name": "JumpBox",
+  "package_name": "jumpbox",
+  "bin_name": "jumpbox",
+  "version": "0.4.0",
+  "description": "Pocket Wi-Fi hotspot that routes your phone or laptop into VLANs",
+
+  "store": {
+    "summary": "Run a hotspot on CardputerZero and jump clients into the VLANs you pick.",
+    "description": "JumpBox runs a Wi-Fi hotspot on the CardputerZero and routes its clients into VLAN profiles on the Ethernet port, with internet and Tailscale through the uplink. It also keeps an always-on firewall on the device. A small service does the networking; the screen app controls it.",
+    "categories": ["Tools", "Network"],
+    "screenshots": [],
+    "icon": "packaging/jumpbox.png",
+    "license": "PolyForm-Noncommercial-1.0.0",
+    "source_repo": "https://github.com/elsattchmo/cardputerzero-apps",
+    "author": { "github": "elsattchmo", "display_name": "elsattchmo" },
+    "permissions": {
+      "camera": false,
+      "microphone": false,
+      "imu": false,
+      "network": true,
+      "additional_hardware": false,
+      "background_service": true,
+      "external_display": false
+    }
+  }
+}

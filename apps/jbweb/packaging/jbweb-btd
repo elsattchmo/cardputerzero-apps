@@ -1,0 +1,8 @@
+#!/usr/bin/python3
+"""jbweb-btd (jbweb-btd.service, root): see /usr/lib/jbweb/jbweb/btd.py."""
+import sys
+
+sys.path.insert(0, "/usr/lib/jbweb")
+from jbweb.btd import main  # noqa: E402
+
+main()

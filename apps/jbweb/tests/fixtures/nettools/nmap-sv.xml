@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE nmaprun>
+<?xml-stylesheet href="file:///usr/bin/../share/nmap/nmap.xsl" type="text/xsl"?>
+<!-- Nmap 7.93 scan initiated Thu Dec  3 10:09:12 2026 as: nmap -T4 -&#45;max-retries 2 -&#45;stats-every 5s -sT -p 22,80 -sV -oX out.xml 192.0.2.100 -->
+<nmaprun scanner="nmap" args="nmap -T4 -&#45;max-retries 2 -&#45;stats-every 5s -sT -p 22,80 -sV -oX out.xml 192.0.2.100" start="1796292552" startstr="Thu Dec  3 10:09:12 2026" version="7.93" xmloutputversion="1.05">
+<scaninfo type="connect" protocol="tcp" numservices="2" services="22,80"/>
+<verbose level="0"/>
+<debugging level="0"/>
+<host starttime="1796292552" endtime="1796292559"><status state="up" reason="syn-ack" reason_ttl="0"/>
+<address addr="192.0.2.100" addrtype="ipv4"/>
+<hostnames>
+<hostname name="nas.lan" type="PTR"/>
+</hostnames>
+<ports><port protocol="tcp" portid="22"><state state="open" reason="syn-ack" reason_ttl="0"/><service name="ssh" product="OpenSSH" version="9.2p1 Debian 2+deb12u3" extrainfo="protocol 2.0" ostype="Linux" method="probed" conf="10"><cpe>cpe:/a:openbsd:openssh:9.2p1</cpe><cpe>cpe:/o:linux:linux_kernel</cpe></service></port>
+<port protocol="tcp" portid="80"><state state="open" reason="syn-ack" reason_ttl="0"/><service name="http" product="nginx" version="1.22.1" method="probed" conf="10"><cpe>cpe:/a:igor_sysoev:nginx:1.22.1</cpe></service></port>
+</ports>
+<times srtt="4100" rttvar="2900" to="100000"/>
+</host>
+<runstats><finished time="1796292559" timestr="Thu Dec  3 10:09:19 2026" summary="Nmap done at Thu Dec  3 10:09:19 2026; 1 IP address (1 host up) scanned in 7.02 seconds" elapsed="7.02" exit="success"/><hosts up="1" down="0" total="1"/>
+</runstats>
+</nmaprun>

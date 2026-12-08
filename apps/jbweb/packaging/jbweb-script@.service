@@ -1,0 +1,11 @@
+[Unit]
+Description=jbweb script (%i)
+
+[Service]
+Type=oneshot
+User=root
+# Started by jbweb through polkit, only for the fixed verbs (50-jbweb.rules); the helper re-checks %i.
+ExecStart=/usr/lib/jbweb/jbweb-script %i
+TimeoutStartSec=300
+# no strict filesystem protection: cp0-tune edits /boot/firmware, /etc and unit states; hdmi-on writes /sys. No
+# PrivateTmp or any other option that makes a mount namespace: usb-mount-* must mount where pi's helper sees it

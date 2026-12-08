@@ -1,0 +1,25 @@
+{
+  "app_name": "JumpBox Web",
+  "package_name": "jbweb",
+  "bin_name": "jbweb",
+  "version": "0.10.0",
+  "description": "A phone-friendly web hub for the CardputerZero and its JumpBox hotspot",
+
+  "store": {
+    "summary": "Control the CardputerZero and its JumpBox hotspot from a phone's browser.",
+    "description": "JumpBox Web (jbweb) serves a password-protected web page from the CardputerZero to a phone or laptop on the JumpBox hotspot, or anywhere through Tailscale serve. It has the JumpBox controls, a firewall page, files and WebDAV, the camera and an intercom, a web shell, a screen mirror with remote keys, serial consoles, USB/IP sharing, Bluetooth, network tools, schedules and alerts. It is a background service in Python's standard library and needs JumpBox installed first.",
+    "categories": ["Tools", "Network"],
+    "license": "PolyForm-Noncommercial-1.0.0",
+    "source_repo": "https://github.com/elsattchmo/cardputerzero-apps",
+    "author": { "github": "elsattchmo", "display_name": "elsattchmo" },
+    "permissions": {
+      "camera": true,
+      "microphone": true,
+      "imu": false,
+      "network": true,
+      "additional_hardware": true,
+      "background_service": true,
+      "external_display": false
+    }
+  }
+}

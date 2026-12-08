@@ -1,0 +1,409 @@
+#!/usr/bin/python3
+"""jbweb-ftp: a small FTP server for radio config backups (Cambium PTP 820), run on demand as user jbbackup by
+jbweb-ftp.service. The root helper starts and stops it (ftp-start, ftp-start-ts, ftp-stop); jbweb turns it off after
+ftp_minutes, and the unit's RuntimeMaxSec is the backstop.
+
+One user, jbbackup: its password is checked against the scrypt hash the root helper writes beside the account's
+password (/etc/jbweb-ftp.hash, handed in by systemd's LoadCredential=). Anonymous and every other user are refused.
+Paths are confined to /srv/backups/files, "/" to the radio: ".." stops at the top, and jbweb.fileops refuses a symlink
+that leads out. Passive mode (PASV/EPSV) on ports 50000-50009 at the address the radio reached us on; active mode
+(PORT/EPRT) only to the radio's own address. Transfers are binary (TYPE A is accepted and sent as is). An upload
+lands in a temp file renamed into place at the end, so a broken upload never replaces a good backup. Every login,
+upload, download and delete goes to /var/log/jbweb-backup/ftp.log, whose tail jbweb shows.
+"""
+import hashlib
+import hmac
+import os
+import posixpath
+import secrets
+import socket
+import socketserver
+import stat
+import sys
+import threading
+import time
+
+ROOT = "/srv/backups/files"
+LIB = "/usr/lib/jbweb"
+PORT = 21
+PASV = range(50000, 50010)
+LOG = "/var/log/jbweb-backup/ftp.log"
+USER = "jbbackup"
+HASH = os.path.join(os.environ.get("CREDENTIALS_DIRECTORY", "/nonexistent"), "hash")
+IDLE, DATA_WAIT, MAX_CLIENTS, MAX_LOG, FAIL_DELAY = 300, 30, 4, 256 * 1024, 1.0
+ECHO = True   # the log lines on stdout too (the journal)
+sys.path.insert(0, LIB)
+from jbweb import fileops  # noqa: E402  (after the path is set)
+
+MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
+_log_lock = threading.Lock()
+
+
+def log(text):
+    line = "%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), text)
+    with _log_lock:
+        try:
+            if os.path.getsize(LOG) > MAX_LOG:
+                os.replace(LOG, LOG + ".1")
+        except OSError:
+            pass
+        try:
+            with open(LOG, "a") as f:
+                f.write(line)
+        except OSError:
+            pass
+    if ECHO:
+        sys.stdout.write(line)
+        sys.stdout.flush()
+
+
+def password_ok(pw):
+    """pw against the hash file: scrypt$<n>$<r>$<p>$<salt hex>$<hash hex>."""
+    try:
+        with open(HASH) as f:
+            kind, n, r, p, salt, want = f.read().strip().split("$")
+        if kind != "scrypt":
+            return False
+        got = hashlib.scrypt(pw.encode("utf-8", "surrogateescape"), salt=bytes.fromhex(salt), n=int(n), r=int(r),
+                             p=int(p), dklen=len(want) // 2, maxmem=64 * 1024 * 1024)
+        return hmac.compare_digest(got.hex(), want)
+    except (OSError, ValueError):
+        return False
+
+
+def ls_line(st, name, now):
+    t = time.localtime(st.st_mtime)
+    when = ("%s %2d %02d:%02d" % (MONTHS[t.tm_mon - 1], t.tm_mday, t.tm_hour, t.tm_min) if now - st.st_mtime < 182 * 86400
+            else "%s %2d  %d" % (MONTHS[t.tm_mon - 1], t.tm_mday, t.tm_year))
+    return "%s 1 ftp ftp %12d %s %s\r\n" % (stat.filemode(st.st_mode), st.st_size, when, name)
+
+
+class Session(socketserver.BaseRequestHandler):
+    def handle(self):
+        self.peer, self.local = self.client_address[0], self.request.getsockname()[0]
+        self.user, self.authed, self.cwd, self.pasv, self.active, self.fails = None, False, "/", None, None, 0
+        self.request.settimeout(IDLE)
+        f = self.request.makefile("rb")
+        self.reply(220, "jbweb backup FTP ready")
+        try:
+            while True:
+                line = f.readline(2048)
+                if not line.endswith(b"\n"):
+                    break   # closed, or a line too long to be FTP
+                cmd, _, arg = line.rstrip(b"\r\n").decode("utf-8", "surrogateescape").partition(" ")
+                cmd = cmd.upper()
+                fn = getattr(self, "ftp_" + cmd, None) if cmd.isalpha() else None
+                if not fn:
+                    self.reply(502, "Command not implemented")
+                elif not self.authed and cmd not in ("USER", "PASS", "QUIT", "SYST", "FEAT", "NOOP", "OPTS"):
+                    self.reply(530, "Log in first")
+                else:
+                    try:
+                        if fn(arg) is False:
+                            break
+                    except fileops.OpError as e:
+                        self.reply(550, e.text)
+                    except OSError as e:
+                        self.reply(550, e.strerror or "failed")
+        except OSError:
+            pass   # timed out or reset
+        finally:
+            self.close_pasv()
+
+    def reply(self, code, text):
+        self.request.sendall(("%d %s\r\n" % (code, text)).encode("utf-8", "surrogateescape"))
+
+    # ---- paths: "/" is ROOT ----
+    def vpath(self, arg):
+        p = posixpath.normpath(posixpath.join(self.cwd, arg or "."))
+        return "/" + p.lstrip("/")   # normpath keeps a leading "//"; ".." above "/" is "/"
+
+    def real(self, arg):
+        return fileops.resolve(ROOT, self.vpath(arg).lstrip("/"))
+
+    # ---- login ----
+    def ftp_USER(self, arg):
+        self.user, self.authed = arg, False
+        if arg.lower() in ("anonymous", "ftp"):
+            log("login refused: anonymous from %s" % self.peer)
+            self.reply(530, "Anonymous login refused")
+        else:
+            self.reply(331, "Password required")
+
+    def ftp_PASS(self, arg):
+        if self.user is None:
+            return self.reply(503, "USER first")
+        if self.user == USER and password_ok(arg):
+            self.authed = True
+            log("login %s from %s" % (USER, self.peer))
+            return self.reply(230, "Logged in")
+        self.fails += 1
+        log("login refused: %r from %s" % (self.user[:32], self.peer))
+        time.sleep(FAIL_DELAY)
+        self.reply(530, "Login incorrect")
+        return False if self.fails >= 3 else None
+
+    def ftp_QUIT(self, arg):
+        self.reply(221, "Bye")
+        return False
+
+    def ftp_SYST(self, arg):
+        self.reply(215, "UNIX Type: L8")
+
+    def ftp_FEAT(self, arg):
+        self.request.sendall(b"211-Features:\r\n EPSV\r\n PASV\r\n SIZE\r\n MDTM\r\n UTF8\r\n211 End\r\n")
+
+    def ftp_NOOP(self, arg):
+        self.reply(200, "OK")
+
+    def ftp_OPTS(self, arg):
+        self.reply(200, "UTF8 on") if arg.upper() == "UTF8 ON" else self.reply(501, "Option not supported")
+
+    def ftp_TYPE(self, arg):
+        t = arg.upper().split()
+        if t and t[0] in ("A", "I", "L"):
+            return self.reply(200, "Type set to " + t[0])
+        self.reply(504, "Type not supported")
+
+    def ftp_MODE(self, arg):
+        self.reply(200, "Mode S") if arg.upper() == "S" else self.reply(504, "Only stream mode")
+
+    def ftp_STRU(self, arg):
+        self.reply(200, "Structure F") if arg.upper() == "F" else self.reply(504, "Only file structure")
+
+    # ---- folders ----
+    def ftp_PWD(self, arg):
+        self.reply(257, '"%s" is the current folder' % self.cwd.replace('"', '""'))
+
+    def ftp_CWD(self, arg):
+        if not os.path.isdir(self.real(arg)):
+            return self.reply(550, "No such folder")
+        self.cwd = self.vpath(arg)
+        self.reply(250, "OK")
+
+    def ftp_CDUP(self, arg):
+        self.ftp_CWD("..")
+
+    def ftp_MKD(self, arg):
+        os.mkdir(self.real(arg), 0o775)
+        log("mkdir %s by %s" % (self.vpath(arg), self.peer))
+        self.reply(257, '"%s" created' % self.vpath(arg).replace('"', '""'))
+
+    def ftp_RMD(self, arg):
+        if self.vpath(arg) == "/":
+            return self.reply(550, "Not the top folder")
+        os.rmdir(self.real(arg))
+        log("rmdir %s by %s" % (self.vpath(arg), self.peer))
+        self.reply(250, "Removed")
+
+    # ---- data connections ----
+    def close_pasv(self):
+        if self.pasv:
+            self.pasv.close()
+            self.pasv = None
+
+    def listen(self):
+        self.close_pasv()
+        self.active = None
+        for port in PASV:
+            s = socket.socket(socket.AF_INET)
+            try:
+                s.bind((self.local, port))
+                s.listen(1)
+                self.pasv = s
+                return port
+            except OSError:
+                s.close()
+        return None
+
+    def ftp_PASV(self, arg):
+        port = self.listen()
+        if port is None:
+            return self.reply(425, "No passive port free")
+        self.reply(227, "Entering Passive Mode (%s,%d,%d)" % (self.local.replace(".", ","), port >> 8, port & 255))
+
+    def ftp_EPSV(self, arg):
+        if arg.upper() == "ALL":
+            return self.reply(200, "EPSV ALL ok")
+        port = self.listen()
+        if port is None:
+            return self.reply(425, "No passive port free")
+        self.reply(229, "Entering Extended Passive Mode (|||%d|)" % port)
+
+    def _active(self, ip, port):
+        if ip != self.peer or not 0 < port < 65536:
+            return self.reply(501, "Active mode only to your own address")
+        self.close_pasv()
+        self.active = (ip, port)
+        self.reply(200, "OK")
+
+    def ftp_PORT(self, arg):
+        try:
+            n = [int(x) for x in arg.split(",")]
+            assert len(n) == 6 and all(0 <= x <= 255 for x in n)
+        except (ValueError, AssertionError):
+            return self.reply(501, "Bad PORT")
+        self._active(".".join(map(str, n[:4])), n[4] * 256 + n[5])
+
+    def ftp_EPRT(self, arg):
+        f = arg[1:].split(arg[:1]) if arg else []
+        if len(f) < 3 or f[0] != "1" or not f[2].isdigit():
+            return self.reply(522, "Only IPv4 (1)")
+        self._active(f[1], int(f[2]))
+
+    def data(self):
+        """150 sent, then the data connection, or None (425 sent)."""
+        try:
+            if self.pasv:
+                self.pasv.settimeout(DATA_WAIT)
+                conn, addr = self.pasv.accept()
+                if addr[0] != self.peer:   # someone else raced for the port
+                    conn.close()
+                    raise OSError("not the client")
+            elif self.active:
+                conn = socket.create_connection(self.active, timeout=DATA_WAIT)
+            else:
+                self.reply(425, "Use PASV or PORT first")
+                return None
+        except OSError:
+            self.reply(425, "Can't open the data connection")
+            return None
+        finally:
+            self.close_pasv()
+            self.active = None
+        conn.settimeout(IDLE)
+        return conn
+
+    def _send(self, chunks):
+        self.reply(150, "Opening data connection")
+        conn = self.data()
+        if conn is None:
+            return None
+        n = 0
+        try:
+            for c in chunks:
+                conn.sendall(c)
+                n += len(c)
+        except OSError:
+            self.reply(426, "Transfer aborted")
+            return None
+        finally:
+            conn.close()
+        self.reply(226, "Done")
+        return n
+
+    # ---- listings and files ----
+    def _listing(self, arg, long):
+        arg = " ".join(w for w in arg.split() if not w.startswith("-"))   # "LIST -la": the options are ignored
+        path, now = self.real(arg), time.time()
+        if os.path.isdir(path):
+            names = sorted(n for n in os.listdir(path) if not fileops.TMP_RE.fullmatch(n))
+        else:
+            os.stat(path)   # missing: 550
+            path, names = os.path.dirname(path), [os.path.basename(path)]
+        out = []
+        for n in names:
+            try:
+                st = os.stat(fileops.resolve(ROOT, os.path.relpath(os.path.join(path, n), os.path.realpath(ROOT))))
+            except (OSError, fileops.OpError):
+                continue   # dangling, or a link that leads out
+            out.append(ls_line(st, n, now) if long else n + "\r\n")
+        self._send([("".join(out)).encode("utf-8", "surrogateescape")])
+
+    def ftp_LIST(self, arg):
+        self._listing(arg, True)
+
+    def ftp_NLST(self, arg):
+        self._listing(arg, False)
+
+    def ftp_SIZE(self, arg):
+        st = os.stat(self.real(arg))
+        self.reply(213, str(st.st_size)) if stat.S_ISREG(st.st_mode) else self.reply(550, "Not a file")
+
+    def ftp_MDTM(self, arg):
+        self.reply(213, time.strftime("%Y%m%d%H%M%S", time.gmtime(os.stat(self.real(arg)).st_mtime)))
+
+    def ftp_RETR(self, arg):
+        fd = os.open(os.path.realpath(self.real(arg)), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        with os.fdopen(fd, "rb") as f:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return self.reply(550, "Not a file")
+            n = self._send(iter(lambda: f.read(65536), b""))
+        log("download %s (%s bytes) by %s" % (self.vpath(arg), n if n is not None else "aborted", self.peer))
+
+    def ftp_STOR(self, arg):
+        path = self.real(arg)
+        if self.vpath(arg) == "/" or os.path.isdir(path):
+            return self.reply(550, "A folder has that name")
+        if not os.path.isdir(os.path.dirname(path)):
+            return self.reply(550, "No such folder")
+        tmp = os.path.join(os.path.dirname(path), fileops.TMP_PREFIX + secrets.token_hex(8))
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o664)
+        n, ok = 0, False
+        try:
+            with os.fdopen(fd, "wb") as f:
+                self.reply(150, "Ready to receive")
+                conn = self.data()
+                if conn is None:
+                    return
+                try:
+                    while True:
+                        b = conn.recv(65536)
+                        if not b:
+                            break
+                        f.write(b)
+                        n += len(b)
+                except OSError:
+                    return self.reply(426, "Transfer aborted")
+                finally:
+                    conn.close()
+            os.replace(tmp, path)
+            ok = True
+        finally:
+            if not ok:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                log("upload %s failed after %d bytes from %s" % (self.vpath(arg), n, self.peer))
+        log("upload %s (%d bytes) by %s" % (self.vpath(arg), n, self.peer))
+        self.reply(226, "Done")
+
+    def ftp_DELE(self, arg):
+        path = self.real(arg)
+        if os.path.isdir(path) and not os.path.islink(path):
+            return self.reply(550, "Is a folder")
+        os.unlink(path)
+        log("delete %s by %s" % (self.vpath(arg), self.peer))
+        self.reply(250, "Deleted")
+
+
+class Server(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def __init__(self, *a):
+        self.slots = threading.BoundedSemaphore(MAX_CLIENTS)   # a few radios at once, never a thread per stranger
+        super().__init__(*a)
+
+    def verify_request(self, request, addr):
+        return self.slots.acquire(blocking=False)
+
+    def process_request_thread(self, request, addr):
+        try:
+            super().process_request_thread(request, addr)
+        finally:
+            self.slots.release()
+
+
+def main():
+    srv = Server(("0.0.0.0", PORT), Session)
+    log("FTP server on port %d, folder %s" % (PORT, ROOT))
+    srv.serve_forever()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(0)

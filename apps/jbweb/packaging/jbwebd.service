@@ -1,0 +1,45 @@
+[Unit]
+Description=jbweb web hub for the JumpBox
+After=network.target jumpboxd.service
+Wants=jumpboxd.service
+StartLimitBurst=5
+StartLimitIntervalSec=60
+
+[Service]
+Type=simple
+User=jbweb
+Group=jbweb
+# video: the camera devices and /dev/fb0 (the screen mirror) are root:video 0660; /dev/uinput (its remote keys) is
+# group jbweb by the udev rule 60-jbweb-uinput.rules; dialout: the serial console opens /dev/ttyS0, ttyUSB*, ttyACM*
+# (root:dialout 0660) itself; spi: the Sub-GHz Cap on /dev/spidev0.1 and 0.2 (root:spi 0660). No PrivateDevices/DevicePolicy: they would hide these
+# input: the remote keys are written into the built-in keyboard's device (root:input 0660), which the launcher reads
+SupplementaryGroups=jumpbox video dialout spi input
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+# /run/jbweb: the password socket inside is 0660 group jumpbox; user pi (group jumpbox, not jbweb) must traverse the directory
+RuntimeDirectory=jbweb
+RuntimeDirectoryMode=0755
+# keep /run/jbweb (the password socket's directory) across Restart=always restarts
+RuntimeDirectoryPreserve=restart
+# strict makes /usr read-only: bytecode is compiled by postinst
+ProtectSystem=strict
+# /srv/backups/files: the backup server's folder (Files' Backups place), group jbbackup; "-": fine if missing
+ReadWritePaths=/etc/jbweb /var/lib/jbweb -/srv/backups/files
+ProtectHome=yes
+PrivateTmp=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryMax=128M
+# glibc keeps freed scrypt buffers (16 MB each) on the heap unless they are mmapped: cap arenas, mmap big blocks
+Environment=MALLOC_ARENA_MAX=2
+Environment=MALLOC_MMAP_THRESHOLD_=131072
+ExecStart=/usr/bin/jbweb serve
+# /api/restart exits 75 and must come back
+Restart=always
+RestartSec=5
+KillMode=mixed
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

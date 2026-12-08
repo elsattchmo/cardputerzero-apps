@@ -1,0 +1,1 @@
+*:The Wifi:77:WPA2:6

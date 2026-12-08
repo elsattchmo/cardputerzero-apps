@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#12161d">
+<title>JumpBox</title>
+<link rel="stylesheet" href="/static/app.css">
+<script src="/static/home.js" defer></script>
+<script src="/static/app.js" defer></script>
+</head>
+<body>
+<div class="app" id="app">
+<header id="top" class="top" hidden>
+  <div class="who"><div id="dev" class="dev">JumpBox</div><div id="devsub" class="sub"></div></div>
+  <div class="side">
+    <a id="fw" class="shield" href="#firewall" aria-label="Firewall" hidden></a>
+    <span id="via" class="pill" hidden></span>
+    <span id="battery" class="bat" title="Battery">--%</span>
+    <button id="menu" type="button" class="icon" aria-label="Settings"></button>
+  </div>
+</header>
+<nav id="nav" class="nav" aria-label="Main" hidden></nav>
+<main id="main">
+  <section id="login" class="card login" hidden>
+    <h2>Log in</h2>
+    <p id="login-via" class="pill ok" hidden></p>
+    <p id="login-secure" class="note" hidden><a id="login-secure-link" href="/">Secure page</a> (needed for talking on the intercom)</p>
+    <form id="login-form" class="form" action="/api/login" method="post">
+      <div class="field">
+        <label for="password">Web password</label>
+        <input id="password" name="password" type="password" autocomplete="current-password" required maxlength="128">
+      </div>
+      <button id="login-btn" class="primary" type="submit">Log in</button>
+      <p id="login-msg" class="msg" role="alert"></p>
+    </form>
+  </section>
+  <div id="page" class="sect" hidden></div>
+</main>
+<footer id="ver" class="foot"></footer>
+<div id="toasts" class="toasts" role="status" aria-live="polite"></div>
+</div>
+</body>
+</html>

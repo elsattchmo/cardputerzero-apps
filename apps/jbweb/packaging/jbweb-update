@@ -1,0 +1,167 @@
+#!/bin/sh
+# Root helper run by jbweb-update@<name>.service. Trusts nothing jbweb sent: it re-checks the name, the file and
+# the package name, installs a root-owned copy (so the file cannot change after the checks), logs, and always
+# deletes the upload. Exit is non-zero on any refusal. It writes only the root-owned log, never under /var/lib/jbweb.
+# <name> is one uploaded <file>.deb, or set-<id>: set-<id>.list in the upload dir names 1 to 6 debs there (a base
+# and its add-on, say), each checked as one upload is, and all installed in one apt run.
+set -eu
+umask 022
+export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin DEBIAN_FRONTEND=noninteractive
+UPLOAD=/var/lib/jbweb/upload LOG=/var/log/jbweb-update.log OWNER=jbweb
+DPKG_DEB=/usr/bin/dpkg-deb APT_GET=/usr/bin/apt-get DPKG=/usr/bin/dpkg STAT=/usr/bin/stat DPKG_QUERY=/usr/bin/dpkg-query
+MAX=8388608 LISTMAX=4096 SETMAX=6
+BASES="jumpbox lanprobe jbweb cydscreen terminal"
+# Overrides exist for the unit tests only. The unit file never sets JBW_TEST and jbweb cannot add
+# environment to a unit that systemctl starts.
+if [ "${JBW_TEST:-}" = 1 ]; then
+    UPLOAD=${JBW_UPLOAD_DIR:-$UPLOAD} LOG=${JBW_LOG:-$LOG} OWNER=${JBW_OWNER:-$OWNER}
+    DPKG_DEB=${JBW_DPKG_DEB:-$DPKG_DEB} APT_GET=${JBW_APT_GET:-$APT_GET} DPKG=${JBW_DPKG:-$DPKG} STAT=${JBW_STAT:-$STAT}
+    DPKG_QUERY=${JBW_DPKG_QUERY:-$DPKG_QUERY}
+fi
+
+SRC= WORK= DEL=
+log() { printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG"; }
+die() { log "refused: $*"; exit 1; }
+cleanup() {
+    # relative names in the upload dir the helper cd'd into: jbweb owns its parent and could swap the path for a
+    # symlink, but the working directory stays the original dir. DEL holds at most 6 names that passed debname (no
+    # slash, no leading dot), so each stays inside it.
+    [ -z "$SRC" ] || rm -f -- "./$SRC"
+    for n in $DEL; do rm -f -- "./$n"; done
+    [ -z "$WORK" ] || rm -rf -- "$WORK"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM  # dash skips the EXIT trap on a signal unless it exits
+
+# an uploaded deb's name: [a-z0-9._-], no leading dot, ends .deb, at most 100 characters
+debname() {
+    case $1 in
+        '' | .* | *[!a-z0-9._-]*) return 1 ;;
+        *.deb) [ "${#1}" -le 100 ] ;;
+        *) return 1 ;;
+    esac
+}
+
+# take <name> <copy> <max>: today's per-file checks on fd 3 for <name> in the upload dir (the working directory), then
+# a root-owned copy. One file at a time: fd 3 is closed before the next one is opened, and every later check reads
+# the copy.
+take() {
+    [ -f "./$1" ] && [ ! -L "./$1" ] || die "${P}not a regular file"
+    [ "$("$STAT" -c %U "./$1")" = "$OWNER" ] || die "${P}not owned by $OWNER"
+    # open once: the checks below and the copy all use this descriptor, so a swap of the path cannot matter
+    exec 3< "./$1"
+    [ "$(readlink /proc/$$/fd/3)" = "$UPLOAD/$1" ] || die "${P}file changed while opening"
+    [ -f /proc/$$/fd/3 ] || die "${P}not a regular file"
+    [ "$("$STAT" -L -c %U /proc/$$/fd/3)" = "$OWNER" ] || die "${P}not owned by $OWNER"
+    head -c $(($3 + 1)) <&3 > "$2"
+    exec 3<&-
+}
+
+NAME=${1:-}
+case $NAME in
+    '' | .* | *[!a-z0-9._-]*) die "bad name" ;;
+    *.deb) [ "${#NAME}" -le 100 ] || die "name too long" ;;
+    set-*)
+        ID=${NAME#set-}
+        case $ID in '' | *[!a-z0-9]*) die "bad name" ;; esac
+        [ "${#ID}" -ge 8 ] && [ "${#ID}" -le 32 ] || die "bad name"
+        ;;
+    *) die "bad name" ;;
+esac
+log "update $NAME"
+# pin the upload dir: every open, check and delete below is relative to it, so a later swap of the path cannot move them
+cd -P -- "$UPLOAD" 2>/dev/null && [ "$(pwd -P)" = "$UPLOAD" ] || die "upload dir moved or missing"
+WORK=$(mktemp -d)
+chmod 755 "$WORK"
+P=
+case $NAME in
+    *.deb) SRC=$NAME NAMES=$NAME ;;
+    *)
+        SRC=$NAME.list
+        take "$SRC" "$WORK/list" "$LISTMAX"
+        [ "$(stat -c %s "$WORK/list")" -le "$LISTMAX" ] || die "list over 4 KB"
+        # a list of 1 to 6 lines: then every line that is a deb name is deleted at the end, whatever happens, and a
+        # line that is not refuses the set. Over 6, only the list is deleted.
+        NAMES= n=0 bad=
+        while IFS= read -r l || [ -n "$l" ]; do
+            n=$((n + 1))
+            if debname "$l"; then NAMES="$NAMES $l"; else bad=1; fi
+        done < "$WORK/list"
+        [ "$n" -ge 1 ] && [ "$n" -le "$SETMAX" ] || die "the list holds 1 to $SETMAX debs"
+        DEL=$NAMES
+        [ -z "$bad" ] || die "bad name in the list"
+        log "set: $(echo $NAMES)"
+        ;;
+esac
+
+# each deb: the root-owned copy, its package and version. PV is " pkg=ver ...", ENT is " <copy>=pkg ...", in list order.
+PV= ENT= i=0
+for n in $NAMES; do
+    i=$((i + 1))
+    case $NAME in *.deb) ;; *) P="$n: " ;; esac
+    C=$WORK/$i.deb
+    take "$n" "$C" "$MAX"
+    [ "$(stat -c %s "$C")" -le "$MAX" ] || die "${P}file over 8 MB"
+    chmod 644 "$C"
+    PKG=$("$DPKG_DEB" -f "$C" Package 2>>"$LOG") || die "${P}not a readable .deb"
+    # a package name's characters first, then an exact match of it (or of the base of <base>-private)
+    case $PKG in '' | *[!a-z0-9.+-]*) die "${P}package '$PKG' is not allowed" ;; esac
+    ok=
+    for b in $BASES; do [ "${PKG%-private}" = "$b" ] && ok=1; done
+    [ -n "$ok" ] || die "${P}package '$PKG' is not allowed"
+    VER=$("$DPKG_DEB" -f "$C" Version 2>>"$LOG") || die "${P}not a readable .deb"
+    case $VER in '' | *[!A-Za-z0-9.+~:-]*) die "${P}bad version" ;; esac
+    case "$PV " in *" $PKG="*) die "${P}duplicate package $PKG" ;; esac
+    PV="$PV $PKG=$VER" ENT="$ENT $C=$PKG"
+done
+# verof <pkg>: its version in this set, or fails
+verof() {
+    case "$PV " in *" $1="*) ;; *) return 1 ;; esac
+    v=${PV#* "$1"=}
+    echo "${v%% *}"
+}
+
+for e in $PV; do
+    PKG=${e%%=*} VER=${e#*=}
+    case $PKG in
+        *-private)
+            # an add-on only comes with its base at the same version: apt installs them together, so neither is removed
+            BASE=${PKG%-private}
+            [ "$(verof "$BASE" || :)" = "$VER" ] || die "$PKG $VER needs $BASE $VER in the same set"
+            ;;
+        *)
+            # An add-on package (<pkg>-private) pins this exact version: apt would remove it to install another one
+            # (for jumpbox that drops its firewall switch). In the same set it comes along; otherwise only both together,
+            # from SSH, keep it: refuse here rather than lose it.
+            ADDON=$PKG-private
+            verof "$ADDON" > /dev/null && continue
+            st=$("$DPKG_QUERY" -W -f='${Status} ${Version}' "$ADDON" 2>/dev/null) || st=
+            set -- $st
+            if [ $# -ge 4 ] && [ "$3" != not-installed ] && [ "$3" != config-files ] && [ "$4" != "$VER" ]; then
+                die "$ADDON $4 is installed and needs $PKG $4, not $VER: install $PKG and $ADDON together from SSH (sudo apt install ./${PKG}_<version>_*.deb ./${ADDON}_<version>_*.deb)"
+            fi
+            ;;
+    esac
+done
+
+# jumpbox first (its hotspot restart before jbweb's own), then the list order
+DONE=
+set --
+for first in 1 0; do
+    for e in $ENT; do
+        PKG=${e##*=}
+        if [ "$PKG" = jumpbox ]; then [ $first = 1 ] || continue; else [ $first = 0 ] || continue; fi
+        set -- "$@" "${e%=*}"
+        DONE="$DONE $PKG $(verof "$PKG")"
+    done
+done
+log "installing$DONE"
+"$DPKG" --configure -a >> "$LOG" 2>&1 || log "dpkg --configure -a failed (continuing)"
+# --no-remove: apt stops rather than remove any package (an add-on, a dependant) to make room for these
+if "$APT_GET" install -y --no-remove --allow-downgrades -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold \
+    "$@" >> "$LOG" 2>&1; then
+    log "done"
+else
+    log "apt-get failed"
+    exit 1
+fi

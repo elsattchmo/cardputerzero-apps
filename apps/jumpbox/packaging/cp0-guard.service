@@ -1,0 +1,19 @@
+[Unit]
+Description=cp0 firewall guard (nft table inet cp0_guard), loaded before the network
+Documentation=file:///usr/share/doc/jumpbox/README.md
+# Before any interface is up; jumpboxd reloads the same table at its start and keeps it (with the FTP and USB/IP
+# openings). A box whose jumpboxd never starts still has this. A reboot inside an unconfirmed install's
+# 5-minute window reverts instead (jumpbox-fw).
+DefaultDependencies=no
+After=local-fs.target
+Before=network-pre.target shutdown.target
+Wants=network-pre.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/jumpbox-fw boot
+
+[Install]
+WantedBy=sysinit.target

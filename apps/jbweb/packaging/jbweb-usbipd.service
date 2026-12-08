@@ -1,0 +1,19 @@
+[Unit]
+Description=USB/IP server for jbweb's USB passthrough
+Documentation=file:///usr/share/doc/jbweb/README.md
+After=network.target
+
+# Never enabled: the root helper (jbweb-script usb-share-*/usb-unshare-*) starts it with the first shared device
+# and stops it with the last. Port 3240/tcp, no authentication. Two layers keep it off the LAN: this unit's IP
+# filter, always (loopback and Tailscale here, the hotspot subnet in the helper's drop-in
+# /run/systemd/system/jbweb-usbipd.service.d/50-hotspot.conf, written from jumpboxd's "get subnet" at share time),
+# and jumpboxd's firewall (jumpbox >= 0.3.5: tailscale0 and ap0 only) while the hotspot or routing is on.
+[Service]
+Type=simple
+IPAddressDeny=any
+IPAddressAllow=localhost 100.64.0.0/10 fd7a:115c:a1e0::/48
+ExecStartPre=modprobe usbip-host
+# a bare name: systemd looks in /usr/sbin and /usr/bin (where the usbip package puts it differs by distribution)
+ExecStart=usbipd
+Restart=on-failure
+RestartSec=5

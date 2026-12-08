@@ -1,0 +1,4 @@
+192.0.2.1
+192.0.2.24
+192.0.2.100
+ICMP Host Unreachable from 192.0.2.24 for ICMP Echo sent to 192.0.2.7

@@ -1,0 +1,79 @@
+#!/bin/sh
+# Idempotent: safe on first install, reinstall and upgrade.
+set -e
+
+case "$1" in configure) ;; *) exit 0 ;; esac
+
+getent passwd jumpbox >/dev/null || adduser --system --group --no-create-home jumpbox
+
+# pi (the APPLaunch user) joins group jumpbox to use the ctl socket
+if id pi >/dev/null 2>&1 && ! id -nG pi | tr ' ' '\n' | grep -qx jumpbox; then
+    usermod -aG jumpbox pi
+    # pi's running user manager keeps its old groups until the next login
+    echo "JumpBox: reboot once so user pi joins group jumpbox"
+fi
+
+# the Grove I2C scan (Ports tab, on request) opens /dev/i2c-1: group i2c only (never audio or input)
+if getent group i2c >/dev/null && ! id -nG jumpbox | tr ' ' '
+' | grep -qx i2c; then
+    usermod -aG i2c jumpbox
+fi
+
+# Tailscale on/off from the screen: jumpboxd (user jumpbox, not root) runs `tailscale up|down`, which only root
+# or the operator may. Left alone when someone is the operator already.
+if command -v tailscale >/dev/null 2>&1 && ! tailscale debug prefs 2>/dev/null | grep -q '"OperatorUser": "[^"]'; then
+    tailscale set --operator=jumpbox >/dev/null 2>&1 || echo "JumpBox: could not make jumpbox the Tailscale operator"
+fi
+
+# jumpboxd writes its own config file; never touch an existing one
+install -d -m 0750 -o jumpbox -g jumpbox /etc/jumpbox
+# jumpboxd's state dir (systemd makes it too, at its start): jumpbox-fw keeps the arm/confirm files there
+install -d -m 0700 -o jumpbox -g jumpbox /var/lib/jumpbox
+JBFW=/usr/sbin/jumpbox-fw
+
+sysctl -q -p /etc/sysctl.d/90-jumpbox-zram.conf || true
+
+# sshd hardening for port 22 (40-cp0-harden.conf, AllowUsers pi jbbackup): never leave pi's ssh with a config sshd
+# rejects, nor one that shuts pi out. Checked before any reload; set aside (.disabled) if either check fails.
+SSHD=/usr/sbin/sshd
+HARDEN=/etc/ssh/sshd_config.d/40-cp0-harden.conf
+SSHD_OK=0
+if [ -f "$HARDEN" ] && [ -x "$SSHD" ]; then
+    if getent passwd pi >/dev/null && "$SSHD" -t >/dev/null 2>&1; then
+        SSHD_OK=1
+    else
+        mv -f "$HARDEN" "$HARDEN.disabled"
+        echo "JumpBox: sshd hardening set aside ($HARDEN.disabled): no user pi, or sshd rejects the config" >&2
+    fi
+fi
+
+# no systemd running (chroot, image build): the unit's WantedBy still applies on first boot once enabled
+if [ -d /run/systemd/system ]; then
+    if systemctl is-active --quiet dnsmasq; then systemctl restart dnsmasq || true; fi
+    systemctl daemon-reload || true
+    # enable only on first install: an upgrade keeps a service the user disabled
+    if [ -z "$2" ]; then systemctl enable jumpboxd || true; fi
+    # the firewall guard (every boot, before the network) and the SFTP listener on 2222 are new in 0.3.6.
+    # start, not restart, and before jumpboxd: a reload after it would drop the FTP/USB/IP openings it put back
+    if [ -z "$2" ] || dpkg --compare-versions "$2" lt 0.3.6; then systemctl enable cp0-guard cp0-sftp || true; fi
+    # the guard: checked (nft -c) and loaded, nothing to confirm (since 0.3.9 its management baseline keeps SSH and
+    # the web reachable; `sudo jumpbox-fw arm` is an opt-in only)
+    if systemctl is-enabled --quiet cp0-guard; then
+        if [ -x "$JBFW" ] && ! "$JBFW" load; then
+            echo "JumpBox: the new firewall guard did not pass nft's check; the old one stays" >&2
+        fi
+        systemctl start cp0-guard || true
+    fi
+    if systemctl is-enabled --quiet jumpboxd; then systemctl restart jumpboxd || true; fi
+    if [ "$SSHD_OK" = 1 ] && systemctl is-active --quiet ssh; then systemctl reload ssh || true; fi
+    if systemctl is-enabled --quiet cp0-sftp; then systemctl restart cp0-sftp || true; fi
+else
+    if [ -z "$2" ]; then systemctl enable jumpboxd >/dev/null 2>&1 || true; fi
+    if [ -z "$2" ] || dpkg --compare-versions "$2" lt 0.3.6; then
+        systemctl enable cp0-guard cp0-sftp >/dev/null 2>&1 || true
+    fi
+fi
+
+# APPLaunch is a systemd *user* unit of pi, so `systemctl try-restart` from root is a
+# no-op; killing it lets its Restart=always bring it back with the new .desktop.
+pkill -f /usr/share/APPLaunch/bin/M5CardputerZero-APPLaunch >/dev/null 2>&1 || true

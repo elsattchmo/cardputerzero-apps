@@ -1,0 +1,46 @@
+#!/bin/sh
+set -e
+
+case "$1" in
+remove|upgrade|deconfigure)
+    # shared USB devices stay bound to usbip-host until unplugged or reboot; only the server stops
+    systemctl stop jbweb-usbipd.service >/dev/null 2>&1 || true
+    systemctl stop jbweb-ftp.service >/dev/null 2>&1 || true
+    ;;
+esac
+
+# On an upgrade jbwebd, jbweb-btd and pi's user units keep running the old code until postinst restarts them after dpkg
+# is done: the upgrade may be running in jbweb's own Shell (or over its Bluetooth network), and stopping them here
+# would kill it halfway and leave dpkg half-configured.
+case "$1" in
+remove|deconfigure)
+    systemctl stop jbwebd || true
+    # takes the Bluetooth network (pan0) down
+    systemctl stop jbweb-btd.service >/dev/null 2>&1 || true
+    uid=$(id -u pi 2>/dev/null) || uid=
+    if [ -n "$uid" ] && [ -d "/run/user/$uid" ] && command -v runuser >/dev/null 2>&1; then
+        runuser -u pi -- env XDG_RUNTIME_DIR="/run/user/$uid" systemctl --user stop jbweb-audio.service jbweb-shell.service jbweb-files.service >/dev/null 2>&1 || true
+    fi
+    ;;
+esac
+
+case "$1" in
+remove|upgrade)
+    # compiled by postinst, so dpkg does not know them; postinst rebuilds them
+    find /usr/lib/jbweb -name __pycache__ -type d -prune -exec rm -rf {} + || true
+    ;;
+esac
+
+case "$1" in
+remove)
+    systemctl disable jbwebd || true
+    systemctl disable jbweb-btd.service >/dev/null 2>&1 || true
+    systemctl --global disable jbweb-audio.service >/dev/null 2>&1 || true
+    systemctl --global disable jbweb-shell.service >/dev/null 2>&1 || true
+    systemctl --global disable jbweb-files.service >/dev/null 2>&1 || true
+    # USB drives the Files page mounted: nothing would unmount them any more
+    for m in $(awk '$2 ~ /^\/media\/jbweb\// { print $2 }' /proc/mounts 2>/dev/null); do
+        sync; umount "$m" >/dev/null 2>&1 && rmdir "$m" 2>/dev/null || true
+    done
+    ;;
+esac

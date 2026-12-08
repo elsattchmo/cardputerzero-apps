@@ -1,0 +1,118 @@
+#!/bin/sh
+# Idempotent: safe on first install, reinstall and upgrade. Never touches /etc/jbweb/password:
+# jbweb generates the first password at first run so the screen can show it once.
+set -e
+
+# Restarts on an upgrade must not happen now. The upgrade may be running in jbweb's own Shell (apt typed in the web
+# terminal: pi's jbweb-shell user unit, behind jbwebd's websocket); restarting jbwebd or jbweb-shell here would kill
+# that apt halfway and leave dpkg half-configured. So they go to a transient systemd unit, outside apt's process tree,
+# that first waits until nothing holds dpkg's locks (fuser, from psmisc; without fuser: until no dpkg/apt runs), at
+# most an hour. Without systemd-run they run now, as before.
+restart_later() {   # $1: the restart commands (one line of sh)
+    hold="n=0; while [ \$n -lt 3600 ] && if command -v fuser >/dev/null 2>&1; then fuser /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock >/dev/null 2>&1; else pidof dpkg apt apt-get >/dev/null 2>&1; fi; do n=\$((n+1)); sleep 1; done;"
+    if command -v systemd-run >/dev/null 2>&1 \
+            && systemd-run --unit="jbweb-restart-$$" --collect --quiet sh -c "$hold $1" >/dev/null 2>&1; then
+        return 0
+    fi
+    sh -c "$1" >/dev/null 2>&1 || true
+}
+
+case "$1" in
+configure) ;;
+abort-upgrade)
+    # an upgrade failed: bring this (old) version back, after dpkg is done (see restart_later)
+    R=""
+    if [ -d /run/systemd/system ] && systemctl is-enabled --quiet jbwebd; then R="$R systemctl restart jbwebd;"; fi
+    if [ -d /run/systemd/system ] && systemctl is-active --quiet bluetooth.service; then R="$R systemctl restart jbweb-btd.service;"; fi
+    if [ -n "$R" ]; then restart_later "$R"; fi
+    exit 0
+    ;;
+*) exit 0 ;;
+esac
+R=""   # restarts: now on first install, after dpkg on an upgrade
+
+getent passwd jbweb >/dev/null || adduser --system --group --no-create-home --home /var/lib/jbweb --shell /usr/sbin/nologin jbweb
+# group jumpbox: the jumpboxd ctl socket
+id -nG jbweb | tr ' ' '\n' | grep -qx jumpbox || adduser jbweb jumpbox
+# group cydnet: the CYD screen's app socket (/run/cydscreen/app.sock), only if cydscreen made the group. Not in the
+# unit's SupplementaryGroups: a missing group there would stop jbwebd from starting; this membership is enough.
+if getent group cydnet >/dev/null 2>&1; then id -nG jbweb | tr ' ' '\n' | grep -qx cydnet || adduser jbweb cydnet; fi
+
+install -d -m 0750 -o jbweb -g jbweb /etc/jbweb
+install -d -m 0750 -o jbweb -g jbweb /var/lib/jbweb
+install -d -m 0700 -o jbweb -g jbweb /var/lib/jbweb/upload
+install -d -m 0700 -o jbweb -g jbweb /var/lib/jbweb/camera
+# The backup server (radio config backups): account jbbackup (Debian's own "backup" user is something else), no login
+# shell, locked until a password is set on the Backup server page. /srv/backups is the SFTP chroot (root-owned 0755,
+# as sshd requires); /srv/backups/files is where radios write: setgid group jbbackup, which jbweb joins for the Files page.
+getent passwd jbbackup >/dev/null || useradd --system --user-group --home-dir /srv/backups --no-create-home \
+    --shell /usr/sbin/nologin --comment "jbweb backup server" jbbackup
+id -nG jbweb | tr ' ' '\n' | grep -qx jbbackup || adduser jbweb jbbackup
+install -d -m 0755 -o root -g root /srv/backups
+install -d -m 2770 -o jbbackup -g jbbackup /srv/backups/files
+# a reinstall after purge makes a new jbbackup: the old backups become its own again
+chown -R jbbackup:jbbackup /srv/backups/files
+# sshd's Match block for jbbackup: never leave pi's ssh with a config sshd rejects (it would not start at the next boot)
+SSHD_DROPIN=/etc/ssh/sshd_config.d/50-jbweb-backup.conf
+if [ -f "$SSHD_DROPIN" ] && command -v sshd >/dev/null 2>&1; then
+    if sshd -t >/dev/null 2>&1; then
+        if [ -d /run/systemd/system ]; then systemctl try-reload-or-restart ssh.service >/dev/null 2>&1 || true; fi
+    else
+        mv -f "$SSHD_DROPIN" "$SSHD_DROPIN.disabled"
+        echo "jbweb: sshd rejects its config with $SSHD_DROPIN, so it is set aside (.disabled): no SFTP backups" >&2
+    fi
+fi
+
+# the root update helper owns this log; exist now so jbweb can read it before the first update
+touch /var/log/jbweb-update.log
+chmod 0644 /var/log/jbweb-update.log
+
+# the unit runs with /usr read-only: compile here, with the device's own python
+python3 -m compileall -q /usr/lib/jbweb || true
+
+# the intercom's audio helper (beside PipeWire), the web shell's and the Files helper run as user pi: user units, enabled
+# for every user, started now for pi if pi's user manager is up (best effort: they also start at pi's next login/boot)
+systemctl --global enable jbweb-audio.service >/dev/null 2>&1 || true
+systemctl --global enable jbweb-shell.service >/dev/null 2>&1 || true
+systemctl --global enable jbweb-files.service >/dev/null 2>&1 || true
+uid=$(id -u pi 2>/dev/null) || uid=
+U=""
+if [ -n "$uid" ] && [ -d "/run/user/$uid" ] && command -v runuser >/dev/null 2>&1; then
+    U="runuser -u pi -- env XDG_RUNTIME_DIR=/run/user/$uid systemctl --user"
+fi
+
+# the screen mirror's remote keys: our udev rule first (group jbweb rw on /dev/uinput), then uinput loaded now
+# (modules-load.d loads it at boot), then the rule applied in case it was loaded already; before jbwebd restarts
+udevadm control --reload-rules >/dev/null 2>&1 || true
+modprobe uinput >/dev/null 2>&1 || true
+udevadm trigger --name-match=uinput >/dev/null 2>&1 || true
+udevadm settle --timeout=5 >/dev/null 2>&1 || true
+# USB passthrough: usbip-host now (modules-load.d loads it at boot); jbweb-usbipd is never enabled, the helper runs it
+modprobe usbip-host >/dev/null 2>&1 || true
+
+# jbweb-btd (Bluetooth: PAN, serial console, pairing, BLE) runs whenever bluetooth.service does: enabled into its
+# wants on first install and on the upgrade that brings it; NetworkManager leaves pan0/bnep* alone (our conf.d)
+if [ -z "$2" ] || dpkg --compare-versions "$2" lt 0.5.1; then systemctl enable jbweb-btd.service >/dev/null 2>&1 || true; fi
+nmcli general reload conf >/dev/null 2>&1 || true
+
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload || true
+    if systemctl is-active --quiet bluetooth.service && systemctl is-enabled --quiet jbweb-btd.service; then
+        R="$R systemctl restart jbweb-btd.service;"
+    fi
+    # enable only on first install: an upgrade keeps a service the user disabled
+    if [ -z "$2" ]; then systemctl enable jbwebd || true; fi
+    if systemctl is-enabled --quiet jbwebd; then R="$R systemctl restart jbwebd;"; fi
+else
+    if [ -z "$2" ]; then systemctl enable jbwebd >/dev/null 2>&1 || true; fi
+fi
+# pi's user units after jbwebd, jbweb-shell last: jbwebd's restart hangs up the web shells; if one is still open
+# (more than the helper itself in its cgroup), jbweb-shell is left running and reconnects to the new jbwebd by itself
+if [ -n "$U" ]; then
+    P="/sys/fs/cgroup/user.slice/user-$uid.slice/user@$uid.service/app.slice/jbweb-shell.service/cgroup.procs"
+    R="$R $U daemon-reload; $U restart jbweb-audio.service jbweb-files.service; sleep 2;"
+    R="$R if [ ! -r $P ] || [ \$(wc -l <$P) -le 1 ]; then $U restart jbweb-shell.service; fi;"
+fi
+if [ -n "$R" ]; then
+    if [ -n "$2" ]; then restart_later "$R"; else sh -c "$R" >/dev/null 2>&1 || true; fi
+fi

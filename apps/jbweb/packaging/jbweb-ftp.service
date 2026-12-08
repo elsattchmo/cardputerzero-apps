@@ -1,0 +1,32 @@
+[Unit]
+Description=jbweb FTP server for radio config backups (on demand)
+Documentation=file:///usr/share/doc/jbweb/README.md
+After=network.target
+
+# Never enabled: the root helper (jbweb-script ftp-start / ftp-start-ts / ftp-stop) starts and stops it, and jbweb
+# turns it off after ftp_minutes. Port 21 and passive ports 50000-50009, user jbbackup only, inside /srv/backups/files.
+# Reachable only from the gear side: this unit's IP filter (loopback here; the helper's drop-in
+# /run/systemd/system/jbweb-ftp.service.d/50-allow.conf adds the eth0, VLAN and hotspot subnets at each start, and
+# Tailscale only when the user ticks "Allow FTP over Tailscale").
+[Service]
+Type=simple
+User=jbbackup
+Group=jbbackup
+UMask=0002
+ExecStart=/usr/bin/python3 /usr/lib/jbweb/jbweb-ftp
+LoadCredential=hash:/etc/jbweb-ftp.hash
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+IPAddressDeny=any
+IPAddressAllow=localhost
+ProtectSystem=strict
+ReadWritePaths=/srv/backups/files
+LogsDirectory=jbweb-backup
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictSUIDSGID=yes
+MemoryMax=96M
+# a backstop for jbweb's auto-off: the longest ftp_minutes
+RuntimeMaxSec=4h

@@ -1,0 +1,131 @@
+#!/bin/sh
+# jumpbox-fw: the firewall guard's loader (root). Installs and upgrades just check and load the new guard (`load`):
+# the management baseline (SSH everywhere, the web on hotspot/Tailscale/Bluetooth) is built into it, so nothing has
+# to be confirmed. "Arming" is an explicit opt-in only (`arm`): loaded now, reverted after 5 minutes unless someone
+# confirms from a NEW ssh session.
+#
+#   jumpbox-fw load           check (nft -c) and load the guard now; clears any arm or hold (postinst)
+#   jumpbox-fw confirm        keep the armed guard (jbweb's Confirm button does the same through `fw confirm`)
+#   jumpbox-fw status         "armed <secs left>" or "not armed"
+#   jumpbox-fw arm [secs]     opt-in: load the guard now, revert in secs (300) unless confirmed
+#   jumpbox-fw revert         undo now: the previous guard table (none on a first install), the new sshd drop-in set
+#                             aside, and the guard held off (jumpboxd and boot leave it alone) until the next arm
+#   jumpbox-fw changed        exit 0 when the guard or the sshd drop-in differs from the last confirmed one
+#   jumpbox-fw expire         the timer: promote if confirmed, else revert
+#   jumpbox-fw boot           cp0-guard.service: load the guard (a reboot inside an unconfirmed window reverts)
+#
+# State in jumpboxd's state dir (it writes fw-confirmed for `fw confirm` and reads fw-armed / fw-hold):
+#   fw-armed (deadline, epoch s), fw-confirmed (= fw-armed when confirmed), fw-hold, fw-prev.nft,
+#   fw-pending.rules / fw-pending.harden (what was armed), fw-ok.rules / fw-ok.harden (last confirmed)
+set -u
+
+VAR="${JUMPBOX_VAR:-/var/lib/jumpbox}"
+JBD="${JUMPBOX_JBD:-/usr/sbin/jumpboxd}"
+HARDEN="${JUMPBOX_HARDEN:-/etc/ssh/sshd_config.d/40-cp0-harden.conf}"
+SELF="${JUMPBOX_FW:-/usr/sbin/jumpbox-fw}"
+UNIT=jumpbox-fw-revert
+T=inet\ cp0_guard
+
+say() { echo "jumpbox-fw: $*"; }
+
+same() {   # same <a> <b>: both absent, or both present and equal
+    if [ -f "$1" ] || [ -f "$2" ]; then cmp -s "$1" "$2"; else return 0; fi
+}
+
+confirmed() { [ -f "$VAR/fw-armed" ] && cmp -s "$VAR/fw-armed" "$VAR/fw-confirmed"; }
+
+promote() {
+    mv -f "$VAR/fw-pending.rules" "$VAR/fw-ok.rules" 2>/dev/null
+    if [ -f "$VAR/fw-pending.harden" ]; then mv -f "$VAR/fw-pending.harden" "$VAR/fw-ok.harden"
+    else rm -f "$VAR/fw-ok.harden"; fi
+    rm -f "$VAR/fw-armed" "$VAR/fw-confirmed" "$VAR/fw-prev.nft"
+}
+
+revert() {
+    nft delete table $T >/dev/null 2>&1
+    if [ -s "$VAR/fw-prev.nft" ] && ! nft -f "$VAR/fw-prev.nft"; then
+        say "previous guard did not load: no guard now"
+    fi
+    : >"$VAR/fw-hold"
+    chmod 0644 "$VAR/fw-hold"
+    # the drop-in only when it is what was armed and differs from the last confirmed one
+    if [ -f "$VAR/fw-pending.harden" ] && [ -f "$HARDEN" ] && cmp -s "$HARDEN" "$VAR/fw-pending.harden" &&
+       ! same "$HARDEN" "$VAR/fw-ok.harden"; then
+        mv -f "$HARDEN" "$HARDEN.disabled"
+        systemctl reload ssh >/dev/null 2>&1 || true
+    fi
+    rm -f "$VAR/fw-armed" "$VAR/fw-confirmed" "$VAR/fw-pending.rules" "$VAR/fw-pending.harden"
+    say "reverted: the firewall guard and sshd hardening were not confirmed (retry: sudo jumpbox-fw arm)"
+}
+
+case "${1:-}" in
+load)
+    systemctl stop "$UNIT.timer" >/dev/null 2>&1
+    "$JBD" --guard-rules >"$VAR/fw-new.rules" || { say "cannot make the guard ruleset"; exit 1; }
+    if ! nft -c -f "$VAR/fw-new.rules" || ! nft -f "$VAR/fw-new.rules"; then   # atomic: the old guard stays
+        rm -f "$VAR/fw-new.rules"
+        say "the new guard did not pass nft's check; the old one stays"
+        exit 1
+    fi
+    mv -f "$VAR/fw-new.rules" "$VAR/fw-ok.rules"
+    if [ -f "$HARDEN" ]; then cp "$HARDEN" "$VAR/fw-ok.harden"; else rm -f "$VAR/fw-ok.harden"; fi
+    rm -f "$VAR/fw-armed" "$VAR/fw-confirmed" "$VAR/fw-prev.nft" "$VAR/fw-pending.rules" "$VAR/fw-pending.harden" "$VAR/fw-hold"
+    chmod 0644 "$VAR/fw-ok.rules"
+    ;;
+changed)
+    "$JBD" --guard-rules >"$VAR/fw-new.rules" || exit 0
+    same "$VAR/fw-new.rules" "$VAR/fw-ok.rules" && same "$HARDEN" "$VAR/fw-ok.harden" && [ ! -f "$VAR/fw-hold" ]
+    r=$?
+    rm -f "$VAR/fw-new.rules"
+    [ $r != 0 ]
+    ;;
+arm)
+    secs="${2:-300}"
+    systemctl stop "$UNIT.timer" >/dev/null 2>&1
+    systemctl reset-failed "$UNIT.service" "$UNIT.timer" >/dev/null 2>&1
+    rm -f "$VAR/fw-confirmed"
+    # the previous table, unless an unconfirmed arm already saved the one before it
+    [ -f "$VAR/fw-armed" ] || nft list table $T >"$VAR/fw-prev.nft" 2>/dev/null || : >"$VAR/fw-prev.nft"
+    "$JBD" --guard-rules >"$VAR/fw-pending.rules" || { say "cannot make the guard ruleset"; exit 1; }
+    if [ -f "$HARDEN" ]; then cp "$HARDEN" "$VAR/fw-pending.harden"; else rm -f "$VAR/fw-pending.harden"; fi
+    if ! nft -f "$VAR/fw-pending.rules"; then   # atomic: the old state is still in place
+        rm -f "$VAR/fw-pending.rules" "$VAR/fw-pending.harden"
+        say "the new guard did not load; nothing changed"
+        exit 1
+    fi
+    rm -f "$VAR/fw-hold"
+    echo $(($(date +%s) + secs)) >"$VAR/fw-armed"
+    chmod 0644 "$VAR/fw-armed" "$VAR/fw-pending.rules"
+    if ! systemd-run --quiet --unit="$UNIT" --on-active="$secs" --timer-property=AccuracySec=1s "$SELF" expire \
+         >/dev/null 2>&1; then
+        setsid sh -c "sleep $secs; exec '$SELF' expire" </dev/null >/dev/null 2>&1 &
+    fi
+    ;;
+confirm)
+    if [ ! -f "$VAR/fw-armed" ]; then say "nothing to confirm"; exit 1; fi
+    cp "$VAR/fw-armed" "$VAR/fw-confirmed"
+    promote
+    systemctl stop "$UNIT.timer" >/dev/null 2>&1
+    say "confirmed: the firewall guard and sshd hardening stay"
+    ;;
+expire)
+    if confirmed; then promote; elif [ -f "$VAR/fw-armed" ]; then revert; fi
+    ;;
+revert)
+    revert
+    ;;
+boot)
+    if confirmed; then promote; elif [ -f "$VAR/fw-armed" ]; then revert; fi   # rebooted inside the window
+    [ -f "$VAR/fw-hold" ] && exit 0
+    "$JBD" --guard-rules | nft -f -
+    ;;
+status)
+    if [ -f "$VAR/fw-armed" ] && ! confirmed; then echo "armed $(($(cat "$VAR/fw-armed") - $(date +%s)))"
+    elif [ -f "$VAR/fw-hold" ]; then echo "reverted"
+    else echo "not armed"; fi
+    ;;
+*)
+    echo "usage: jumpbox-fw load|confirm|status|arm [secs]|revert|changed|expire|boot" >&2
+    exit 2
+    ;;
+esac

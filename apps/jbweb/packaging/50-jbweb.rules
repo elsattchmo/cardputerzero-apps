@@ -1,0 +1,12 @@
+// jbweb may start the update unit for an uploaded .deb or a set of them (set-<id>, whose list and debs the helper re-checks) and the script units for the System page's fixed verbs, the
+// USB passthrough verbs, the USB drive verbs, the backup server verbs, the Bluetooth verbs and the EXT Cap verbs, the USB replug and camera on/off verbs (whose variable parts, a
+// USB bus id, a block device or a MAC, the helper re-checks), and nothing else. This stays active while update_enabled is off: that switch only gates jbweb's own upload route (accepted).
+polkit.addRule(function (action, subject) {
+    if (action.id == "org.freedesktop.systemd1.manage-units" &&
+        subject.user == "jbweb" &&
+        action.lookup("verb") == "start" &&
+        (/^jbweb-update@([a-z0-9._-]+\.deb|set-[a-z0-9]{8,32})\.service$/.test(action.lookup("unit") || "") ||
+         /^jbweb-script@(hdmi-on|tune-status|tune-apply|tune-revert|reboot|svc-status|svc-(lightdm|bluetooth|btaudio|nfs|udisks2|accounts|raspyjack|caddy|gps|zeroclaw)-(on|off)|usb-(share|unshare)-[0-9]+-[0-9.]+|usb-(mount|mountrw|umount)-sd[a-z][0-9]*|usb-eject-sd[a-z]|backup-passwd|ftp-(start|start-ts|stop)|bt-(list|scan)|bt-(pair|connect|disconnect|trust|remove|rfbind|rfrelease)-[0-9a-f]{12}|cap-(on|off|detect|sw0-low|sw0-uart)|usb-replug-[234]|cam-(on|off))\.service$/.test(action.lookup("unit") || ""))) {
+        return polkit.Result.YES;
+    }
+});

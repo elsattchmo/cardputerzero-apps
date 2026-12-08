@@ -1,0 +1,568 @@
+#!/bin/sh
+# Root helper run by jbweb-script@<verb>.service, which jbweb starts through polkit (50-jbweb.rules allows exactly
+# these units). The verb is the unit's instance name and is re-checked here; nothing else comes from jbweb, so no
+# arguments, no unit names and no shell from the page. The variable parts: the USB bus id in
+# usb-share-<busid> / usb-unshare-<busid> (digits, dots and one dash only, re-checked here against the live device
+# list and the deny list), and the block device in usb-mount-/usb-mountrw-/usb-umount-<dev> and usb-eject-<disk>
+# (sd[a-z] plus digits, re-checked to be on USB). The EXT Cap: cap-on, cap-off, cap-detect, cap-sw0-low, cap-sw0-uart. The backup server: backup-passwd (the new password from jbweb's
+# request file /run/jbweb/backup-pass, never an argument), ftp-start / ftp-start-ts (also over Tailscale) and
+# ftp-stop. Output and exit code are left in
+# /run/jbweb-script/<verb>.out and .code (root-owned, world-readable) for jbweb to show.
+set -u
+umask 022
+export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
+OUT=/run/jbweb-script TUNE=/usr/sbin/cp0-tune DRM=/sys/class/drm SYSTEMCTL=systemctl RUNUSER=runuser PI_UID=
+USB=/sys/bus/usb USBIP=usbip MODPROBE=modprobe   # from PATH: /usr/sbin on Debian
+SYSBLK=/sys/class/block MOUNTS=/proc/self/mounts MEDIA=/media/jbweb MOUNT=mount UMOUNT=umount BLKID=blkid SYNC=sync PI_GID=
+JBCTL=/run/jumpbox/ctl DROPIN=/run/systemd/system/jbweb-usbipd.service.d CGROUP=/sys/fs/cgroup KCONFIG=
+BK_REQ=/run/jbweb/backup-pass FTP_HASH=/etc/jbweb-ftp.hash CHPASSWD=chpasswd IPCMD=ip JBWEB_UID=
+FTP_DROPIN=/run/systemd/system/jbweb-ftp.service.d BTCTL=bluetoothctl RFCOMM=rfcomm SDPTOOL=sdptool
+LEDS=/sys/class/leds PINCTRL=pinctrl CAPDIR=/var/lib/jbweb-cap CAPPROBE= JBLIB=/usr/lib/jbweb
+CAMDRV=/sys/bus/i2c/drivers/imx219 CAMDIR=/var/lib/jbweb-cam SLEEP=sleep SVC_EXTRA=/usr/lib/jbweb/svc-extra
+# Overrides exist for the unit tests only. The unit file never sets JBW_TEST and jbweb cannot add
+# environment to a unit that systemctl starts.
+if [ "${JBW_TEST:-}" = 1 ]; then
+    OUT=${JBW_OUT:-$OUT} TUNE=${JBW_TUNE:-$TUNE} DRM=${JBW_DRM:-$DRM} SYSTEMCTL=${JBW_SYSTEMCTL:-$SYSTEMCTL}
+    RUNUSER=${JBW_RUNUSER:-$RUNUSER} PI_UID=${JBW_PI_UID:-} PI_GID=${JBW_PI_GID:-}
+    USB=${JBW_USB:-$USB} USBIP=${JBW_USBIP:-$USBIP} MODPROBE=${JBW_MODPROBE:-$MODPROBE}
+    SYSBLK=${JBW_SYSBLK:-$SYSBLK} MOUNTS=${JBW_MOUNTS:-$MOUNTS} MEDIA=${JBW_MEDIA:-$MEDIA} MOUNT=${JBW_MOUNT:-$MOUNT}
+    UMOUNT=${JBW_UMOUNT:-$UMOUNT} BLKID=${JBW_BLKID:-$BLKID} SYNC=${JBW_SYNC:-$SYNC}
+    JBCTL=${JBW_JBCTL:-$JBCTL} DROPIN=${JBW_DROPIN:-$DROPIN} CGROUP=${JBW_CGROUP:-$CGROUP} KCONFIG=${JBW_KCONFIG:-}
+    BK_REQ=${JBW_BK_REQ:-$BK_REQ} FTP_HASH=${JBW_FTP_HASH:-$FTP_HASH} CHPASSWD=${JBW_CHPASSWD:-$CHPASSWD}
+    IPCMD=${JBW_IP:-$IPCMD} JBWEB_UID=${JBW_JBWEB_UID:-} FTP_DROPIN=${JBW_FTP_DROPIN:-$FTP_DROPIN} BTCTL=${JBW_BTCTL:-$BTCTL}
+    RFCOMM=${JBW_RFCOMM:-$RFCOMM} SDPTOOL=${JBW_SDPTOOL:-$SDPTOOL}
+    LEDS=${JBW_LEDS:-$LEDS} PINCTRL=${JBW_PINCTRL:-$PINCTRL} CAPDIR=${JBW_CAPDIR:-$CAPDIR} CAPPROBE=${JBW_CAPPROBE:-}
+    CAMDRV=${JBW_CAMDRV:-$CAMDRV} CAMDIR=${JBW_CAMDIR:-$CAMDIR} SLEEP=${JBW_SLEEP:-$SLEEP}
+    SVC_EXTRA=${JBW_SVC_EXTRA:-$SVC_EXTRA}
+fi
+
+# The System page's Services rows: a fixed id -> units list (the units cp0-tune switches off), plus an add-on's
+# rows in $SVC_EXTRA (root-owned, from its deb; lines "<id> <system unit>", absent: none). sys units go to systemd,
+# user units to pi's user manager (pi lingers), as cp0-tune does.
+SVC_IDS="lightdm bluetooth btaudio nfs udisks2 accounts raspyjack caddy gps zeroclaw"
+# a line counts only with a plain id and a plain unit name: no leading '-', no glob or space characters
+SVC_LINE='NF == 2 && $1 ~ /^[a-z0-9_]+$/ && $2 ~ /^[A-Za-z0-9][A-Za-z0-9@._-]*$/'
+svc_extra_ids() { [ -r "$SVC_EXTRA" ] && awk "$SVC_LINE"' && !seen[$1]++ { print $1 }' "$SVC_EXTRA"; }
+svc_units() {
+    case $1 in
+        lightdm) echo "sys lightdm.service" ;;
+        bluetooth) echo "sys bluetooth.service" ;;
+        btaudio) echo "sys bluealsa.service bluealsa-aplay.service" ;;
+        nfs) echo "sys rpcbind.socket rpcbind.service nfs-blkmap.service" ;;
+        udisks2) echo "sys udisks2.service" ;;
+        accounts) echo "sys accounts-daemon.service" ;;
+        raspyjack) echo "sys raspyjack-device.service raspyjack-webui.service" ;;
+        caddy) echo "sys caddy.service" ;;
+        gps) echo "sys gpsd.socket gpsd.service" ;;
+        zeroclaw) echo "user zeroclaw.service" ;;
+        *)  [ -r "$SVC_EXTRA" ] || return 1
+            u=$(ID=$1 awk "$SVC_LINE"' && $1 == ENVIRON["ID"] { printf " %s", $2 }' "$SVC_EXTRA")
+            [ -n "$u" ] && echo "sys$u" ;;
+    esac
+}
+
+# USB passthrough: devices that must never be shared (sharing them cuts cp0 off), by bus id and by vendor:product,
+# plus every hub; the same list as jbweb/modules/usbip.py, kept here so jbweb alone can never widen it
+USB_DENY_BUSIDS="1-1 1-1.1" USB_DENY_IDS="05e3:0610 0fe6:9900"
+usb_denied() {   # usb_denied <busid>: 0 (and why) if the device may never be shared
+    for d in $USB_DENY_BUSIDS; do [ "$1" = "$d" ] && { echo "internal device $1"; return 0; }; done
+    p="$USB/devices/$1"
+    id="$(cat "$p/idVendor" 2>/dev/null):$(cat "$p/idProduct" 2>/dev/null)"
+    for d in $USB_DENY_IDS; do [ "$id" = "$d" ] && { echo "internal device $id"; return 0; }; done
+    [ "$(cat "$p/bDeviceClass" 2>/dev/null)" = 09 ] && { echo "a USB hub"; return 0; }
+    return 1
+}
+usb_bound() {   # the bus ids usbip-host holds now
+    for d in "$USB"/drivers/usbip-host/*; do
+        b=${d##*/}
+        echo "$b" | grep -Eqx '[0-9]+-[0-9.]+' && echo "$b"
+    done
+}
+usb_share() {
+    why=$(usb_denied "$BUSID") && { echo "refused: $why"; return 3; }
+    [ -e "$USB/devices/$BUSID/idVendor" ] || { echo "refused: no USB device $BUSID"; return 3; }
+    for d in $(ls "$SYSBLK" 2>/dev/null | grep -Ex 'sd[a-z][0-9]*'); do   # a mounted drive is never shared
+        p=$(usb_blk "$d") || continue
+        [ "$(blk_busid "$p")" = "$BUSID" ] && [ -n "$(mounted_at "$d")" ] &&
+            { echo "refused: $d on it is mounted: unmount or eject it under Files first"; return 3; }
+    done
+    usbipd_filter || return 3
+    "$MODPROBE" usbip-host || return 1
+    if ! usb_bound | grep -qx "$BUSID"; then "$USBIP" bind -b "$BUSID" || return 1; fi
+    "$SYSTEMCTL" start jbweb-usbipd.service || return 1
+    echo "$BUSID shared on port 3240"
+}
+usb_unshare() {   # the device may be gone already: then only usbipd is looked after
+    rc=0
+    if usb_bound | grep -qx "$BUSID"; then "$USBIP" unbind -b "$BUSID" || rc=1; fi
+    if [ -z "$(usb_bound)" ]; then "$SYSTEMCTL" stop jbweb-usbipd.service || rc=1; fi
+    echo "$BUSID not shared"
+    return $rc
+}
+
+# usbipd has no authentication: besides the guard, the unit's own IP filter (IPAddressDeny=any, IPAddressAllow=
+# loopback, Tailscale) always applies, and this drop-in adds the hotspot subnet as jumpboxd has it now and the
+# Bluetooth network (jbweb-btd's pan0, paired and trusted devices only). Nothing is shared unless the filter is in force.
+kconfig() {
+    if [ -n "$KCONFIG" ]; then cat "$KCONFIG"
+    elif [ -r /proc/config.gz ]; then zcat /proc/config.gz
+    else cat "/boot/config-$(uname -r)"; fi 2>/dev/null
+}
+hotspot_subnet() {   # jumpboxd's "get subnet", checked to be a private IPv4 range (RFC 1918); its default if jumpboxd is down
+    python3 - "$JBCTL" <<'PY'
+import ipaddress, socket, sys
+sub = "10.77.0.0/24"
+try:
+    with socket.socket(socket.AF_UNIX) as s:
+        s.settimeout(2)
+        s.connect(sys.argv[1])
+        s.sendall(b"get subnet\n")
+        r = s.recv(256).decode("ascii").strip()
+    if not r.startswith("OK "):
+        sys.exit(1)
+    sub = r[3:].strip()
+except OSError:
+    pass   # jumpboxd down: the hotspot is too, its default subnet is harmless
+except UnicodeDecodeError:
+    sys.exit(1)
+try:
+    n = ipaddress.ip_network(sub, strict=False)
+except ValueError:
+    sys.exit(1)
+rfc1918 = [ipaddress.ip_network(x) for x in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")]
+if n.version != 4 or n.prefixlen < 16 or not any(n.subnet_of(r) for r in rfc1918):
+    sys.exit(1)
+print(n)
+PY
+}
+bpf_ok() {   # bpf_ok <what>: systemd's IPAddressAllow/Deny need cgroup v2 with BPF
+    [ -e "$CGROUP/cgroup.controllers" ] && kconfig | grep -qx 'CONFIG_CGROUP_BPF=y' ||
+        { echo "refused: can't restrict $1 on this kernel (no cgroup BPF)"; return 1; }
+}
+allow_dropin() {   # allow_dropin <dir> <file> <unit> <what> <addresses>: the unit's extra IPAddressAllow, checked in force
+    want=$(printf '[Service]\nIPAddressAllow=%s' "$5")
+    if [ "$(cat "$1/$2" 2>/dev/null)" != "$want" ]; then
+        mkdir -p "$1" && printf '%s\n' "$want" >"$1/$2.tmp" && mv -f "$1/$2.tmp" "$1/$2" && "$SYSTEMCTL" daemon-reload || return 1
+    fi
+    [ -n "$("$SYSTEMCTL" show -p IPAddressDeny --value "$3" 2>/dev/null)" ] ||
+        { echo "refused: $4's address filter is not in force"; return 1; }
+}
+usbipd_filter() {
+    bpf_ok "USB/IP to Tailscale/hotspot" || return 1
+    sub=$(hotspot_subnet) || { echo "refused: jumpboxd's hotspot subnet is not a private IPv4 range"; return 1; }
+    allow_dropin "$DROPIN" 50-hotspot.conf jbweb-usbipd.service USB/IP "$sub 10.78.0.0/24"
+}
+
+# The backup server (Cambium PTP 820 config backups): account jbbackup, SFTP through sshd's Match block
+# (/etc/ssh/sshd_config.d/50-jbweb-backup.conf), FTP on demand (jbweb-ftp.service, user jbbackup).
+backup_passwd() {   # the new password from jbweb's 0600 request file, removed at once; chpasswd for jbbackup only
+    python3 - "$BK_REQ" "${JBWEB_UID:-$(id -u jbweb)}" "$CHPASSWD" "$FTP_HASH" <<'PY'
+import hashlib, os, secrets, stat, subprocess, sys
+req, uid, chpasswd, out = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
+try:
+    fd = os.open(req, os.O_RDONLY | os.O_NOFOLLOW)
+except OSError:
+    print("refused: no password request from jbweb")
+    sys.exit(3)
+try:
+    st, data = os.fstat(fd), os.read(fd, 256)
+finally:
+    os.close(fd)
+    os.unlink(req)
+if not stat.S_ISREG(st.st_mode) or st.st_uid != uid or st.st_mode & 0o077:
+    print("refused: the request is not jbweb's own 0600 file")
+    sys.exit(3)
+pw = data.decode("latin-1")
+if not 8 <= len(pw) <= 64 or any(not 32 <= ord(c) <= 126 for c in pw):   # also no newline: one chpasswd line
+    print("refused: the password must be 8-64 printable ASCII characters")
+    sys.exit(3)
+r = subprocess.run([chpasswd], input=("jbbackup:%s\n" % pw).encode(), capture_output=True)
+if r.returncode != 0:
+    print("chpasswd failed: " + r.stderr.decode(errors="replace").strip())
+    sys.exit(1)
+salt = secrets.token_bytes(16)   # the FTP server's copy: it runs as jbbackup and can't read /etc/shadow
+h = hashlib.scrypt(pw.encode(), salt=salt, n=16384, r=8, p=1, dklen=32)
+fd = os.open(out + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+with os.fdopen(fd, "w") as f:
+    f.write("scrypt$16384$8$1$%s$%s\n" % (salt.hex(), h.hex()))
+os.replace(out + ".tmp", out)
+print("backup password set for SFTP and FTP")
+PY
+}
+gear_nets() {   # gear_nets <ts 0|1>: the IPv4 subnets on eth0, its VLANs (eth0.N), the hotspot (ap0) and the Bluetooth network
+    # (pan0), never one that
+    # overlaps another interface's (the Wi-Fi uplink, Tailscale, loopback); plus Tailscale's range when ts is 1
+    "$IPCMD" -j -4 addr show | python3 -c '
+import ipaddress, json, re, sys
+gear, other = [], []
+for i in json.load(sys.stdin):
+    for a in i.get("addr_info", []):
+        if a.get("family") == "inet":
+            n = ipaddress.ip_network("%s/%s" % (a["local"], a["prefixlen"]), strict=False)
+            (gear if re.fullmatch(r"eth0(\.[0-9]{1,4})?|ap0|pan0", i.get("ifname", "")) else other).append(n)
+ok = []
+for n in gear:
+    if n.prefixlen >= 8 and not (n.is_loopback or n.is_multicast) and not any(n.overlaps(o) for o in other) and n not in ok:
+        ok.append(n)
+out = [str(n) for n in ok] + (["100.64.0.0/10"] if sys.argv[1] == "1" else [])
+if not out:
+    sys.exit(1)
+print(" ".join(out))
+' "$1"
+}
+ftp_start() {   # TS=1: also from Tailscale
+    [ -s "$FTP_HASH" ] || { echo "refused: Set a backup password first"; return 3; }
+    bpf_ok "FTP to the gear side" || return 3
+    nets=$(gear_nets "$TS") ||
+        { echo "refused: no gear-side address (eth0, a VLAN or the hotspot) to serve FTP on"; return 3; }
+    allow_dropin "$FTP_DROPIN" 50-allow.conf jbweb-ftp.service FTP "$nets" || return 3
+    "$SYSTEMCTL" restart jbweb-ftp.service || return 1
+    echo "FTP on, reachable from $nets"
+}
+
+# USB drives for the Files page: usb-mount-<dev> (read-only), usb-mountrw-<dev> (read-write: "Make writable"),
+# usb-umount-<dev>, usb-eject-<disk>. dev is sd[a-z] with an optional partition number, re-checked here to be a USB
+# block device (its sysfs path runs through a usbN bus), so never mmcblk (the SD card). Mounted at
+# /media/jbweb/<label or dev>, nosuid,nodev,noexec, owned by pi (FAT, exFAT, NTFS) so pi's jbweb-files can read it.
+usb_blk() {   # usb_blk <dev>: the sysfs path of a USB-transport block device, else fail
+    case $1 in sd[a-z] | sd[a-z][0-9] | sd[a-z][0-9][0-9]) ;; *) return 1 ;; esac
+    p=$(readlink -f "$SYSBLK/$1") || return 1
+    [ -e "$p/dev" ] || return 1
+    echo "$p" | grep -Eq '/usb[0-9]+/' || return 1
+    echo "$p"
+}
+blk_busid() {   # the USB device a block device sits on: the last bus id in its sysfs path
+    echo "$1" | tr / '\n' | grep -Ex '[0-9]+-[0-9.]+' | tail -n 1
+}
+mounted_at() {   # where /dev/<dev> is mounted, else nothing
+    awk -v d="/dev/$1" '$1 == d { print $2; exit }' "$MOUNTS"
+}
+ours() {   # a mount point jbweb made
+    case $1 in "$MEDIA"/*) return 0 ;; esac
+    echo "refused: $DEV is mounted elsewhere ($1), not by jbweb"
+    return 1
+}
+usb_mount() {   # RW=1: read-write ("Make writable"), else read-only
+    p=$(usb_blk "$DEV") || { echo "refused: $DEV is not a USB drive"; return 3; }
+    b=$(blk_busid "$p")
+    [ "$(basename "$(readlink "$USB/devices/$b/driver" 2>/dev/null)")" = usbip-host ] &&
+        { echo "refused: shared over USB/IP: stop sharing it first"; return 3; }
+    t=$("$BLKID" -o value -s TYPE "/dev/$DEV" 2>/dev/null)
+    own="uid=${PI_UID:-$(id -u pi)},gid=${PI_GID:-$(id -g pi)},umask=022"
+    case $t in
+        vfat) ft=vfat o="$own,flush" ;;
+        exfat) ft=exfat o=$own ;;
+        ntfs) ft=ntfs3 o=$own; [ "$RW" = 1 ] && { echo "refused: NTFS drives are read-only here"; return 3; } ;;
+        # shortcut: ext4 keeps its own owners (no uid= option), so pi may lack rights on a stick made elsewhere;
+        # an idmapped mount (X-mount.idmap) would fix that if it comes up
+        ext4) ft=ext4 o= ;;
+        *) echo "refused: unsupported filesystem '${t:-none}'"; return 3 ;;
+    esac
+    mode=ro
+    [ "$RW" = 1 ] && mode=rw
+    at=$(mounted_at "$DEV")
+    if [ -n "$at" ]; then
+        ours "$at" || return 3
+        "$MOUNT" -o "remount,$mode" "$at" || return 1
+        echo "$DEV mounted $mode at $at"
+        return 0
+    fi
+    name=$("$BLKID" -o value -s LABEL "/dev/$DEV" 2>/dev/null)
+    name=$(printf %s "$name" | tr -c 'A-Za-z0-9._-' _ | cut -c 1-32)
+    case $name in '' | .*) name=$DEV ;; esac
+    [ -e "$MEDIA/$name" ] && name=$DEV   # a label two drives share, or a leftover: the device name is unique
+    mkdir -p "$MEDIA" && chmod 0755 "$MEDIA" || return 1
+    mkdir "$MEDIA/$name" 2>/dev/null || [ -d "$MEDIA/$name" ] || return 1
+    if ! "$MOUNT" -t "$ft" -o "$mode,nosuid,nodev,noexec${o:+,$o}" "/dev/$DEV" "$MEDIA/$name"; then
+        rmdir "$MEDIA/$name" 2>/dev/null
+        return 1
+    fi
+    echo "$DEV mounted $mode at $MEDIA/$name"
+}
+usb_umount() {
+    usb_blk "$DEV" >/dev/null || { echo "refused: $DEV is not a USB drive"; return 3; }
+    at=$(mounted_at "$DEV")
+    [ -n "$at" ] || { echo "$DEV is not mounted"; return 0; }
+    ours "$at" || return 3
+    "$SYNC"
+    "$UMOUNT" "$at" || return 1
+    rmdir "$at" 2>/dev/null
+    echo "$DEV unmounted"
+}
+usb_eject() {   # sync, unmount every partition, then remove the disk (sysfs delete): it can be pulled out
+    p=$(usb_blk "$DEV") || { echo "refused: $DEV is not a USB drive"; return 3; }
+    parts="$DEV $(ls "$p" | grep -Ex "${DEV}[0-9]+")"
+    for d in $parts; do at=$(mounted_at "$d"); [ -z "$at" ] || ours "$at" || return 3; done
+    "$SYNC"
+    for d in $parts; do
+        at=$(mounted_at "$d")
+        [ -n "$at" ] || continue
+        "$UMOUNT" "$at" || { echo "$d is busy: close what uses it and try again"; return 1; }
+        rmdir "$at" 2>/dev/null
+    done
+    echo 1 >"$p/device/delete" || return 1
+    echo "$DEV ejected: it can be unplugged"
+}
+
+# Bluetooth (System -> Bluetooth): bt-list, bt-scan and bt-<op>-<MAC as 12 hex digits>, the MAC re-checked here;
+# bluetoothctl (as root) asks bluetoothd over D-Bus. Exit 4: bluetooth.service is off (cp0-tune may switch it off).
+# bt-list prints one line per known device:
+#   dev <MAC> <paired> <trusted> <connected> <rssi or -> <icon or -> <serial 0|1: offers a Serial Port> <name>
+# bt-rfbind-<MAC> binds the first free /dev/rfcommN to the device's Serial Port channel (from its SDP record, never
+# from jbweb) and prints "rfcommN <MAC> <channel>"; bt-rfrelease-<MAC>, disconnect and remove release its bindings.
+bt_on() {
+    "$SYSTEMCTL" is-active --quiet bluetooth.service || { echo "Bluetooth is off: turn it on in Services"; return 4; }
+}
+bt_list() {
+    bt_on || return 4
+    "$BTCTL" devices 2>/dev/null | while read -r w mac name; do
+        [ "$w" = Device ] || continue
+        printf '%s\n' "$mac" | grep -Eqx '([0-9A-F]{2}:){5}[0-9A-F]{2}' || continue
+        info=$("$BTCTL" info "$mac" 2>/dev/null)
+        f() { printf '%s\n' "$info" | grep -Eq "^[[:space:]]*$1: yes" && echo 1 || echo 0; }
+        rssi=$(printf '%s\n' "$info" | grep 'RSSI:' | grep -Eo -- '-[0-9]+' | tail -n 1)
+        ico=$(printf '%s\n' "$info" | sed -n 's/^[[:space:]]*Icon: \([a-z-]*\).*/\1/p' | head -n 1)
+        spp=0
+        printf '%s\n' "$info" | grep -qi '00001101-0000-1000-8000-00805f9b34fb' && spp=1
+        echo "dev $mac $(f Paired) $(f Trusted) $(f Connected) ${rssi:--} ${ico:--} $spp $name"
+    done
+}
+bt_scan() {   # power on, listen 8 s, then the list (new devices show with their RSSI)
+    bt_on || return 4
+    "$BTCTL" power on >/dev/null 2>&1
+    "$BTCTL" --timeout 8 scan on >/dev/null 2>&1
+    bt_list
+}
+rf_ids() {   # the rfcomm ids bound to $MAC ("rfcomm0: AA:BB:.. channel 1 clean" lines)
+    "$RFCOMM" -a 2>/dev/null | awk -v m="$MAC" '$2 == m { sub(/^rfcomm/, "", $1); sub(/:$/, "", $1); print $1 }'
+}
+bt_rfrelease() {
+    for n in $(rf_ids); do "$RFCOMM" release "$n" >/dev/null 2>&1 && echo "rfcomm$n released"; done
+    return 0
+}
+bt_rfbind() {
+    bt_on || return 4
+    ch=$("$SDPTOOL" search --bdaddr "$MAC" SP 2>/dev/null | sed -n 's/^[[:space:]]*Channel: \([0-9][0-9]*\)$/\1/p' | head -n 1)
+    case $ch in '' | *[!0-9]*) echo "refused: $MAC offers no Serial Port (nothing in its SDP record): is it on and in range?"; return 3 ;; esac
+    [ "$ch" -ge 1 ] && [ "$ch" -le 30 ] || { echo "refused: bad RFCOMM channel $ch"; return 3; }
+    n=$(rf_ids | head -n 1)
+    if [ -n "$n" ]; then echo "rfcomm$n $MAC $ch"; return 0; fi
+    used=$("$RFCOMM" -a 2>/dev/null | sed -n 's/^rfcomm\([0-9][0-9]*\):.*/\1/p')
+    n=0
+    while printf '%s\n' "$used" | grep -qx "$n"; do n=$((n + 1)); done
+    [ "$n" -le 31 ] || { echo "refused: no free rfcomm port"; return 3; }
+    "$RFCOMM" bind "$n" "$MAC" "$ch" || return 1
+    echo "rfcomm$n $MAC $ch"
+}
+bt_op() {   # pairing as NoInputNoOutput: speakers and headsets ("just works"); a device wanting a PIN is refused
+    bt_on || return 4
+    case $BTOP in disconnect | remove) bt_rfrelease ;; esac
+    case $BTOP in pair) set -- --agent NoInputNoOutput ;; *) set -- ;; esac
+    out=$("$BTCTL" "$@" --timeout 25 "$BTOP" "$MAC" 2>&1)
+    rc=$?
+    printf '%s\n' "$out" | grep -v '^\[' | tail -n 5
+    printf '%s\n' "$out" | grep -Eqi 'failed|not available|error' && return 1
+    return $rc
+}
+
+# The EXT Cap (Sub-GHz module, I/O page's Cap card). Every EXT signal goes through level translators fed by ext_5v_out,
+# so nothing on a Cap answers until it is on. cap-detect powers it only for the probe and puts it back as it was, then
+# writes what answered to $CAPDIR/cap (world-readable: jumpboxd's Ports tab reads it). RF_SW0 of the CC1101 Cap's band
+# switch is G14, the EXT UART's TX: cap-sw0-low drives it low (the 315 MHz path), cap-sw0-uart / cap-off give it back.
+cap_led() { echo "$LEDS/ext_5v_out/brightness"; }
+cap_on() {
+    [ -w "$(cap_led)" ] || { echo "refused: no ext_5v_out (not a CardputerZero?)"; return 3; }
+    echo 1 >"$(cap_led)" || return 1
+    echo "Cap 5V on"
+}
+cap_sw0_uart() {   # the pin's function from before cap-sw0-low
+    [ -s "$OUT/cap-sw0.prev" ] || return 0
+    "$PINCTRL" set 14 "$(cat "$OUT/cap-sw0.prev")" || return 1
+    rm -f "$OUT/cap-sw0.prev"
+}
+cap_sw0_low() {
+    if [ ! -s "$OUT/cap-sw0.prev" ]; then
+        f=$("$PINCTRL" get 14 | awk '{print $2}')
+        printf '%s\n' "$f" | grep -Eqx 'a[0-5]|ip|op' || { echo "refused: can't read G14's function"; return 1; }
+        echo "$f" >"$OUT/cap-sw0.prev"
+    fi
+    "$PINCTRL" set 14 op dl || return 1
+    echo "RF_SW0 low (315 MHz path)"
+}
+cap_off() {
+    rc=0
+    cap_sw0_uart || rc=1
+    [ -w "$(cap_led)" ] && { echo 0 >"$(cap_led)" || rc=1; }
+    echo "Cap 5V off"
+    return $rc
+}
+cap_probe() {
+    if [ -n "$CAPPROBE" ]; then "$CAPPROBE"
+    else python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); from jbweb.capcard import main; main()' "$JBLIB"; fi
+}
+cap_detect() {
+    was=$(cat "$(cap_led)" 2>/dev/null) || { echo "refused: no ext_5v_out (not a CardputerZero?)"; return 3; }
+    [ "$was" = 0 ] && { echo 1 >"$(cap_led)" || return 1; sleep 0.5; }
+    res=$(cap_probe); rc=$?
+    [ "$was" = 0 ] && echo 0 >"$(cap_led)"
+    [ "$rc" = 0 ] && printf '%s\n' "$res" | grep -q '^name=' || { echo "probe failed: $res"; return 1; }
+    mkdir -p "$CAPDIR" && chmod 0755 "$CAPDIR" && printf '%s\n' "$res" >"$CAPDIR/cap.tmp" && chmod 0644 "$CAPDIR/cap.tmp" &&
+        mv -f "$CAPDIR/cap.tmp" "$CAPDIR/cap" || return 1
+    printf '%s\n' "$res"
+}
+
+# Device controls (devctl.py). usb-replug-<2|3|4>: the hub port's sysfs "disable" on for 2 s, then off: the device
+# drops off the bus and enumerates again. Port 1 is the Ethernet adapter and is never touched, nor the hub itself.
+# Refused while a drive on the port is mounted or a device on it is bound to usbip-host.
+usb_replug() {
+    f="$USB/devices/1-1/1-1:1.0/1-1-port$PORT/disable"
+    [ -e "$f" ] || { echo "no hub port $PORT (USB switch on device mode?)"; return 1; }
+    for b in "$SYSBLK"/sd*; do
+        [ -e "$b" ] || continue
+        case $(readlink -f "$b") in */1-1.$PORT/* | */1-1.$PORT.*) ;; *) continue ;; esac
+        [ -n "$(mounted_at "${b##*/}")" ] && { echo "refused: ${b##*/} is mounted: Eject/stop sharing first"; return 3; }
+    done
+    for d in "$USB"/drivers/usbip-host/1-1.$PORT "$USB"/drivers/usbip-host/1-1.$PORT.*; do
+        [ -e "$d" ] && { echo "refused: ${d##*/} is shared over USB/IP: Eject/stop sharing first"; return 3; }
+    done
+    echo 1 >"$f" || return 1
+    "$SLEEP" 2
+    echo 0 >"$f" || { echo "port $PORT stayed off: run usb-replug-$PORT again"; return 1; }
+    echo "USB port $PORT replugged"
+}
+# cam-off: unbind every IMX219 from its driver (nothing can open the camera), the ids kept in $CAMDIR/off for cam-on
+# and as the "off" mark; cam-on binds them back. jbweb runs cam-off again at boot while its switch says off.
+cam_ids() { for d in "$CAMDRV"/*-*; do b=${d##*/}; echo "$b" | grep -Eqx '[0-9]+-[0-9a-f]{4}' && echo "$b"; done; }
+cam_off() {
+    mkdir -p "$CAMDIR" && chmod 0755 "$CAMDIR" || return 1
+    touch "$CAMDIR/off" || return 1
+    for b in $(cam_ids); do
+        echo "$b" >"$CAMDRV/unbind" || { echo "could not unbind $b"; return 1; }
+        grep -qx "$b" "$CAMDIR/off" || echo "$b" >>"$CAMDIR/off"
+        echo "unbound $b"
+    done
+    [ -s "$CAMDIR/off" ] || echo "no IMX219 bound: nothing to switch off"
+    echo "Camera off"
+}
+cam_on() {
+    rc=0
+    if [ -f "$CAMDIR/off" ]; then
+        while read -r b; do
+            echo "$b" | grep -Eqx '[0-9]+-[0-9a-f]{4}' || continue
+            [ -e "$CAMDRV/$b" ] && continue
+            echo "$b" >"$CAMDRV/bind" && echo "bound $b" || { echo "could not bind $b"; rc=1; }
+        done <"$CAMDIR/off"
+    fi
+    [ "$rc" = 0 ] && rm -f "$CAMDIR/off" && echo "Camera on"
+    return $rc
+}
+
+VERB=${1:-}
+SVC= WANT= BUSID= DEV= RW=0 TS=0 MAC= BTOP= PORT=
+case $VERB in
+    hdmi-on | tune-status | tune-apply | tune-revert | reboot | svc-status | backup-passwd | ftp-start | ftp-stop) ;;
+    ftp-start-ts) TS=1 ;;
+    svc-*-on | svc-*-off)
+        WANT=${VERB##*-} SVC=${VERB#svc-} SVC=${SVC%-*}
+        svc_units "$SVC" >/dev/null || { echo "jbweb-script: unknown service" >&2; exit 2; } ;;
+    usb-share-* | usb-unshare-*)
+        BUSID=${VERB#usb-share-} BUSID=${BUSID#usb-unshare-}
+        case $BUSID in *[!0-9.-]* | '') echo "jbweb-script: bad bus id" >&2; exit 2 ;; esac   # also no newline
+        printf '%s\n' "$BUSID" | grep -Eqx '[0-9]+-[0-9.]+' || { echo "jbweb-script: bad bus id" >&2; exit 2; } ;;
+    usb-mount-* | usb-mountrw-* | usb-umount-* | usb-eject-*)
+        DEV=${VERB#usb-mountrw-} DEV=${DEV#usb-mount-} DEV=${DEV#usb-umount-} DEV=${DEV#usb-eject-}
+        case $VERB in usb-mountrw-*) RW=1 ;; esac
+        re='sd[a-z][0-9]*'
+        case $VERB in usb-eject-*) re='sd[a-z]' ;; esac
+        case $DEV in *[!a-z0-9]* | '') echo "jbweb-script: bad device" >&2; exit 2 ;; esac   # also no newline
+        printf '%s\n' "$DEV" | grep -Eqx "$re" || { echo "jbweb-script: bad device" >&2; exit 2; } ;;
+    bt-list | bt-scan) ;;
+    cap-on | cap-off | cap-detect | cap-sw0-low | cap-sw0-uart | cam-on | cam-off) ;;
+    usb-replug-2 | usb-replug-3 | usb-replug-4) PORT=${VERB#usb-replug-} ;;   # never 1: the Ethernet adapter
+    bt-pair-* | bt-connect-* | bt-disconnect-* | bt-trust-* | bt-remove-* | bt-rfbind-* | bt-rfrelease-*)
+        BTOP=${VERB#bt-} BTOP=${BTOP%-*} hex=${VERB##*-}
+        case $hex in *[!0-9a-f]* | '') echo "jbweb-script: bad MAC" >&2; exit 2 ;; esac   # also no newline
+        printf '%s\n' "$hex" | grep -Eqx '[0-9a-f]{12}' || { echo "jbweb-script: bad MAC" >&2; exit 2; }
+        MAC=$(printf '%s' "$hex" | tr a-f A-F | sed 's/../&:/g; s/:$//') ;;
+    *) echo "jbweb-script: unknown verb" >&2; exit 2 ;;
+esac
+mkdir -p "$OUT" && chmod 0755 "$OUT" || exit 1
+
+ctl() {   # ctl sys|user <systemctl args>
+    k=$1; shift
+    if [ "$k" = user ]; then
+        uid=${PI_UID:-$(id -u pi)}
+        XDG_RUNTIME_DIR="/run/user/$uid" "$RUNUSER" -u pi -- "$SYSTEMCTL" --user "$@"
+    else
+        "$SYSTEMCTL" "$@"
+    fi
+}
+svc_status() {   # one line per unit: <id> <unit> <is-enabled> <is-active>
+    for id in $SVC_IDS $(svc_extra_ids); do
+        set -- $(svc_units "$id"); k=$1; shift
+        for u in "$@"; do
+            e=$(ctl "$k" is-enabled "$u" 2>/dev/null | head -n 1); a=$(ctl "$k" is-active "$u" 2>/dev/null | head -n 1)
+            echo "$id $u ${e:-unknown} ${a:-unknown}"
+        done
+    done
+}
+svc_set() {   # enable --now or disable --now each unit of $SVC; independent of cp0-tune's saved state
+    set -- $(svc_units "$SVC"); k=$1; shift
+    rc=0
+    for u in "$@"; do
+        if [ "$WANT" = on ]; then ctl "$k" enable --now "$u" || rc=1; else ctl "$k" disable --now "$u" || rc=1; fi
+        echo "$u: $(ctl "$k" is-active "$u" 2>/dev/null | head -n 1)"
+    done
+    return $rc
+}
+
+# cp0-tune puts video=HDMI-A-1:d on the kernel line; forcing the connector on lights it until the next boot
+hdmi_on() {
+    n=0
+    for s in "$DRM"/card*-HDMI-A-*/status; do
+        [ -e "$s" ] || continue
+        if echo on > "$s"; then echo "$(basename "$(dirname "$s")"): on"; n=$((n + 1)); fi
+    done
+    if command -v vcgencmd >/dev/null 2>&1; then vcgencmd display_power 1 || true; fi
+    [ "$n" -gt 0 ] || { echo "no HDMI connector found"; return 1; }
+    echo "HDMI is on until the next reboot."
+}
+
+run() {
+    case $VERB in
+        hdmi-on) hdmi_on ;;
+        tune-status) "$TUNE" status ;;
+        tune-apply) "$TUNE" apply ;;
+        tune-revert) "$TUNE" revert ;;
+        reboot) echo "rebooting"; "$SYSTEMCTL" reboot ;;
+        svc-status) svc_status ;;
+        svc-*) svc_set ;;
+        usb-share-*) usb_share ;;
+        usb-unshare-*) usb_unshare ;;
+        usb-mount-* | usb-mountrw-*) usb_mount ;;
+        usb-umount-*) usb_umount ;;
+        usb-eject-*) usb_eject ;;
+        backup-passwd) backup_passwd ;;
+        ftp-start | ftp-start-ts) ftp_start ;;
+        ftp-stop) "$SYSTEMCTL" stop jbweb-ftp.service && echo "FTP off" ;;
+        bt-list) bt_list ;;
+        bt-scan) bt_scan ;;
+        bt-rfbind-*) bt_rfbind ;;
+        bt-rfrelease-*) bt_rfrelease ;;
+        bt-*) bt_op ;;
+        cap-on) cap_on ;;
+        cap-off) cap_off ;;
+        cap-detect) cap_detect ;;
+        cap-sw0-low) cap_sw0_low ;;
+        cap-sw0-uart) cap_sw0_uart && echo "RF_SW0 back to the UART" ;;
+        usb-replug-*) usb_replug ;;
+        cam-off) cam_off ;;
+        cam-on) cam_on ;;
+    esac
+}
+
+run > "$OUT/$VERB.tmp" 2>&1
+rc=$?
+mv -f "$OUT/$VERB.tmp" "$OUT/$VERB.out"
+echo "$rc" > "$OUT/$VERB.code.tmp" && mv -f "$OUT/$VERB.code.tmp" "$OUT/$VERB.code"
+exit "$rc"

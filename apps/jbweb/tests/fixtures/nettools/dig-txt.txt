@@ -1,0 +1,10 @@
+;; Got answer:
+;; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 3310
+;; flags: qr rd ra; QUERY: 1, ANSWER: 2, AUTHORITY: 0, ADDITIONAL: 1
+
+;; OPT PSEUDOSECTION:
+; EDNS: version: 0, flags:; udp: 1232
+;; ANSWER SECTION:
+example.com.		86400	IN	TXT	"v=spf1 -all"
+example.com.		86400	IN	TXT	"_k2n1y4vw3qtb4skdx9e7dxt97qrmmq9"
+

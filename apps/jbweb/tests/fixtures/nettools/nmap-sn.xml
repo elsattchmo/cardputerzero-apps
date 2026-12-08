@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE nmaprun>
+<?xml-stylesheet href="file:///usr/bin/../share/nmap/nmap.xsl" type="text/xsl"?>
+<!-- Nmap 7.93 scan initiated Thu Dec  3 10:02:11 2026 as: nmap -T4 -&#45;max-retries 2 -&#45;stats-every 5s -sn -oX out.xml 192.0.2.0/24 -->
+<nmaprun scanner="nmap" args="nmap -T4 -&#45;max-retries 2 -&#45;stats-every 5s -sn -oX out.xml 192.0.2.0/24" start="1796292131" startstr="Thu Dec  3 10:02:11 2026" version="7.93" xmloutputversion="1.05">
+<verbose level="0"/>
+<debugging level="0"/>
+<taskbegin task="Ping Scan" time="1796292131"/>
+<taskprogress task="Ping Scan" time="1796292136" percent="61.52" remaining="4" etc="1796292140"/>
+<taskend task="Ping Scan" time="1796292139" extrainfo="256 total hosts"/>
+<taskbegin task="Parallel DNS resolution of 3 hosts." time="1796292139"/>
+<taskend task="Parallel DNS resolution of 3 hosts." time="1796292139"/>
+<host><status state="up" reason="syn-ack" reason_ttl="0"/>
+<address addr="192.0.2.1" addrtype="ipv4"/>
+<hostnames>
+<hostname name="router.lan" type="PTR"/>
+</hostnames>
+<times srtt="2150" rttvar="5000" to="100000"/>
+</host>
+<host><status state="up" reason="conn-refused" reason_ttl="0"/>
+<address addr="192.0.2.24" addrtype="ipv4"/>
+<hostnames>
+</hostnames>
+<times srtt="120" rttvar="5000" to="100000"/>
+</host>
+<host><status state="up" reason="syn-ack" reason_ttl="0"/>
+<address addr="192.0.2.100" addrtype="ipv4"/>
+<hostnames>
+<hostname name="nas.lan" type="PTR"/>
+</hostnames>
+<times srtt="15873" rttvar="15873" to="100000"/>
+</host>
+<runstats><finished time="1796292139" timestr="Thu Dec  3 10:02:19 2026" summary="Nmap done at Thu Dec  3 10:02:19 2026; 256 IP addresses (3 hosts up) scanned in 8.21 seconds" elapsed="8.21" exit="success"/><hosts up="3" down="253" total="256"/>
+</runstats>
+</nmaprun>

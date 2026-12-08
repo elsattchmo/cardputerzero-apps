@@ -1,0 +1,191 @@
+#!/usr/bin/python3
+"""jbweb-shell: login shells for jbweb's web terminal. Runs as user pi (systemd user service).
+
+It connects to jbweb's socket (only uid pi is accepted there) and, per session jbweb opens, runs `bash -l` in a PTY,
+in pi's home, TERM=xterm-256color, at the page's window size. jbweb itself never runs a shell or gets sudo: sudo
+asks for pi's password as on any login. If jbweb goes away every shell is hung up and the helper reconnects.
+Frames both ways: [type 1 byte][session id u8][length u16 BE][payload].
+  jbweb -> helper: O open "<cols> <rows>" | I keystrokes | R resize "<cols> <rows>" | K hang up
+  helper -> jbweb: H hello "shell 1" (first, session 0) | D output | X ended "<reason>"
+"""
+import fcntl
+import os
+import pty
+import pwd
+import select
+import shlex
+import signal
+import socket
+import struct
+import sys
+import termios
+import time
+
+SOCK = "/run/jbweb/shell"
+CMD = ["/bin/bash", "-l"]
+RETRY = 5.0
+# Overrides exist for the unit tests only; the user unit never sets JBW_TEST.
+if os.environ.get("JBW_TEST") == "1":
+    SOCK = os.environ.get("JBW_SHELL_SOCK", SOCK)
+    CMD = shlex.split(os.environ.get("JBW_SHELL_CMD", "")) or CMD
+    RETRY = float(os.environ.get("JBW_RETRY", RETRY))
+
+HDR = struct.Struct(">cBH")
+MAX_SESSIONS = 4         # jbweb allows 2; a bound here as well
+IN_MAX = 1 << 20         # keystrokes waiting for a shell that doesn't read: beyond this they are dropped
+
+
+def frame(kind, sid, payload=b""):
+    return HDR.pack(kind, sid, len(payload)) + payload
+
+
+def winsize(payload):
+    cols, rows = (int(x) for x in payload.split())
+    if not (1 <= cols <= 1000 and 1 <= rows <= 1000):
+        raise ValueError("bad size")
+    return struct.pack("HHHH", rows, cols, 0, 0)
+
+
+class Session:
+    def __init__(self, sid, size):
+        pw = pwd.getpwuid(os.getuid())
+        pid, fd = pty.fork()
+        if pid == 0:   # the child: a fresh login environment, nothing of the helper's
+            try:
+                os.chdir(pw.pw_dir)
+                env = {"HOME": pw.pw_dir, "USER": pw.pw_name, "LOGNAME": pw.pw_name, "SHELL": pw.pw_shell,
+                       "TERM": "xterm-256color", "PATH": "/usr/local/bin:/usr/bin:/bin",
+                       "LANG": os.environ.get("LANG", "C.UTF-8")}
+                if "XDG_RUNTIME_DIR" in os.environ:
+                    env["XDG_RUNTIME_DIR"] = os.environ["XDG_RUNTIME_DIR"]
+                os.execvpe(CMD[0], CMD, env)
+            finally:
+                os._exit(127)
+        self.sid, self.pid, self.fd, self.pending = sid, pid, fd, b""
+        os.set_inheritable(fd, False)   # later shells must not hold this one's PTY open
+        fcntl.ioctl(fd, termios.TIOCSWINSZ, size)
+        os.set_blocking(fd, False)
+
+    def write(self):
+        try:
+            n = os.write(self.fd, self.pending)
+            self.pending = self.pending[n:]
+        except BlockingIOError:
+            pass
+        except OSError:
+            self.pending = b""
+
+    def close(self):
+        """Hang up: SIGHUP to the shell's process group (pty.fork made it a session leader); reaped later."""
+        try:
+            os.killpg(self.pid, signal.SIGHUP)
+        except OSError:
+            pass
+        try:
+            os.close(self.fd)
+        except OSError:
+            pass
+        ZOMBIES.add(self.pid)
+
+
+ZOMBIES = set()
+
+
+def reap():
+    for pid in list(ZOMBIES):
+        try:
+            if os.waitpid(pid, os.WNOHANG)[0]:
+                ZOMBIES.discard(pid)
+        except ChildProcessError:
+            ZOMBIES.discard(pid)
+
+
+def serve(conn):
+    sessions = {}
+    buf = b""
+    conn.sendall(frame(b"H", 0, b"shell 1"))
+
+    def end(s, why):
+        s.close()
+        del sessions[s.sid]
+        if why:
+            conn.sendall(frame(b"X", s.sid, why.encode()))
+
+    try:
+        while True:
+            r, w, _ = select.select([conn] + [s.fd for s in sessions.values()],
+                                    [s.fd for s in sessions.values() if s.pending], [], 1.0)
+            reap()
+            for s in list(sessions.values()):
+                if s.fd in w:
+                    s.write()
+                if s.fd in r:
+                    try:
+                        data = os.read(s.fd, 16384)
+                    except BlockingIOError:
+                        continue
+                    except OSError:   # EIO: every process on the PTY has gone
+                        data = b""
+                    if data:
+                        conn.sendall(frame(b"D", s.sid, data))
+                    else:
+                        end(s, "shell exited")
+            if conn not in r:
+                continue
+            chunk = conn.recv(65536)
+            if not chunk:
+                return
+            buf += chunk
+            while len(buf) >= HDR.size:
+                kind, sid, n = HDR.unpack_from(buf)
+                if len(buf) < HDR.size + n:
+                    break
+                payload, buf = buf[HDR.size:HDR.size + n], buf[HDR.size + n:]
+                s = sessions.get(sid)
+                if kind == b"O" and not s:
+                    try:
+                        if len(sessions) >= MAX_SESSIONS:
+                            raise OSError("too many shells")
+                        sessions[sid] = Session(sid, winsize(payload))
+                    except (OSError, ValueError) as e:
+                        conn.sendall(frame(b"X", sid, ("cannot start a shell: %s" % e).encode()[:200]))
+                elif kind == b"I" and s and len(s.pending) < IN_MAX:
+                    s.pending += payload
+                    s.write()
+                elif kind == b"R" and s:
+                    try:
+                        fcntl.ioctl(s.fd, termios.TIOCSWINSZ, winsize(payload))
+                    except (OSError, ValueError):
+                        pass
+                elif kind == b"K" and s:
+                    end(s, None)
+    finally:
+        for s in list(sessions.values()):
+            s.close()
+
+
+def main():
+    while True:
+        try:
+            conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            conn.connect(SOCK)
+        except OSError:
+            conn.close()
+            reap()
+            time.sleep(RETRY)
+            continue
+        try:
+            serve(conn)
+        except (ConnectionError, OSError):
+            pass
+        finally:
+            conn.close()
+        reap()
+        time.sleep(RETRY)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(0)

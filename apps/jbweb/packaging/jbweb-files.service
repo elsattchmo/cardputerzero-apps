@@ -1,0 +1,13 @@
+[Unit]
+Description=jbweb files helper (file operations as pi for the Files page and WebDAV)
+
+# A user unit: it runs as pi, so jbweb (sandboxed, its own user) reads and writes pi's home and USB drives only
+# through it, never with pi's rights itself.
+[Service]
+ExecStart=/usr/bin/python3 /usr/lib/jbweb/jbweb-files
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

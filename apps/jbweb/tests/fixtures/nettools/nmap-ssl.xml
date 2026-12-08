@@ -1,0 +1,78 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE nmaprun>
+<?xml-stylesheet href="file:///usr/bin/../share/nmap/nmap.xsl" type="text/xsl"?>
+<!-- Nmap 7.93 scan initiated Thu Dec  3 10:12:00 2026 as: nmap -T4 -&#45;max-retries 2 -&#45;stats-every 5s -sT -Pn -p 443 -&#45;script ssl-cert,ssl-enum-ciphers -oX out.xml example.com -->
+<nmaprun scanner="nmap" args="nmap -T4 -&#45;max-retries 2 -&#45;stats-every 5s -sT -Pn -p 443 -&#45;script ssl-cert,ssl-enum-ciphers -oX out.xml example.com" start="1796292720" startstr="Thu Dec  3 10:12:00 2026" version="7.93" xmloutputversion="1.05">
+<scaninfo type="connect" protocol="tcp" numservices="1" services="443"/>
+<verbose level="0"/>
+<debugging level="0"/>
+<host starttime="1796292720" endtime="1796292731"><status state="up" reason="user-set" reason_ttl="0"/>
+<address addr="203.0.113.14" addrtype="ipv4"/>
+<hostnames>
+<hostname name="example.com" type="user"/>
+</hostnames>
+<ports><port protocol="tcp" portid="443"><state state="open" reason="syn-ack" reason_ttl="0"/><service name="https" method="table" conf="3"/><script id="ssl-cert" output="Subject: commonName=www.example.org/organizationName=Internet&#xa0;Corporation&#xa0;for&#xa0;Assigned&#xa0;Names&#xa0;and&#xa0;Numbers/stateOrProvinceName=California/countryName=US&#xa;Subject Alternative Name: DNS:www.example.org, DNS:example.com, DNS:example.net&#xa;Issuer: commonName=DigiCert Global G2 TLS RSA SHA256 2020 CA1/organizationName=DigiCert Inc/countryName=US&#xa;Public Key type: ec&#xa;Public Key bits: 256&#xa;Signature Algorithm: sha256WithRSAEncryption&#xa;Not valid before: 2026-01-30T00:00:00&#xa;Not valid after:  2026-12-20T23:59:59&#xa;MD5:   2e2e 9a5c 4a0a 0b31 8b53 9a65 3c6b 1a02&#xa;SHA-1: 4da2 5a6d 5ef6 2c5f 95c7 bd0a 73ea 3c17 7b36 999d"><table key="subject">
+<elem key="commonName">www.example.org</elem>
+<elem key="countryName">US</elem>
+<elem key="organizationName">Internet Corporation for Assigned Names and Numbers</elem>
+<elem key="stateOrProvinceName">California</elem>
+</table>
+<table key="issuer">
+<elem key="commonName">DigiCert Global G2 TLS RSA SHA256 2020 CA1</elem>
+<elem key="countryName">US</elem>
+<elem key="organizationName">DigiCert Inc</elem>
+</table>
+<table key="pubkey">
+<elem key="type">ec</elem>
+<elem key="bits">256</elem>
+<elem key="curve">prime256v1</elem>
+</table>
+<table key="extensions">
+<table>
+<elem key="name">X509v3 Subject Alternative Name</elem>
+<elem key="value">DNS:www.example.org, DNS:example.com, DNS:example.net</elem>
+</table>
+</table>
+<elem key="sig_algo">sha256WithRSAEncryption</elem>
+<table key="validity">
+<elem key="notBefore">2026-01-30T00:00:00</elem>
+<elem key="notAfter">2026-12-20T23:59:59</elem>
+</table>
+<elem key="md5">2e2e9a5c4a0a0b318b539a653c6b1a02</elem>
+<elem key="sha1">4da25a6d5ef62c5f95c7bd0a73ea3c177b36999d</elem>
+</script><script id="ssl-enum-ciphers" output="&#xa;  TLSv1.2: &#xa;    ciphers: &#xa;      TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 (secp256r1) - A&#xa;      TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA (secp256r1) - C&#xa;    compressors: &#xa;      NULL&#xa;    cipher preference: server&#xa;  TLSv1.3: &#xa;    ciphers: &#xa;      TLS_AKE_WITH_AES_256_GCM_SHA384 (ecdh_x25519) - A&#xa;    cipher preference: server&#xa;  least strength: C"><table key="TLSv1.2">
+<table key="ciphers">
+<table>
+<elem key="strength">A</elem>
+<elem key="name">TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256</elem>
+<elem key="kex_info">secp256r1</elem>
+</table>
+<table>
+<elem key="strength">C</elem>
+<elem key="name">TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA</elem>
+<elem key="kex_info">secp256r1</elem>
+</table>
+</table>
+<table key="compressors">
+<elem>NULL</elem>
+</table>
+<elem key="cipher preference">server</elem>
+</table>
+<table key="TLSv1.3">
+<table key="ciphers">
+<table>
+<elem key="strength">A</elem>
+<elem key="name">TLS_AKE_WITH_AES_256_GCM_SHA384</elem>
+<elem key="kex_info">ecdh_x25519</elem>
+</table>
+</table>
+<elem key="cipher preference">server</elem>
+</table>
+<elem key="least strength">C</elem>
+</script></port>
+</ports>
+<times srtt="21500" rttvar="11200" to="100000"/>
+</host>
+<runstats><finished time="1796292731" timestr="Thu Dec  3 10:12:11 2026" summary="Nmap done at Thu Dec  3 10:12:11 2026; 1 IP address (1 host up) scanned in 11.40 seconds" elapsed="11.40" exit="success"/><hosts up="1" down="0" total="1"/>
+</runstats>
+</nmaprun>

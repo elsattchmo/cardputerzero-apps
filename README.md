@@ -1,12 +1,14 @@
-# CardputerZero apps: CYD Screen and Terminal
+# CardputerZero apps: CYD Screen, Terminal and JumpBox
 
-Apps for the **M5Stack CardputerZero** ("cp0"), a pocket Linux computer with a keyboard and a 320x170 screen. These two
-make a **Cheap Yellow Display** (CYD, ESP32-2432S028) its second screen, and give it a terminal.
+Apps for the **M5Stack CardputerZero** ("cp0"), a pocket Linux computer with a keyboard and a 320x170 screen. These apps
+make a **Cheap Yellow Display** (CYD, ESP32-2432S028) its second screen, give it a terminal, and turn it into a Wi-Fi
+hotspot that reaches the VLANs on its Ethernet port, with a web hub for your phone.
 
 | App | What it is |
 |---|---|
 | [CYD Screen](apps/cydscreen/README.md) | Mirror, extend or swap the CardputerZero's screen onto a CYD, with touch keys, an app grid and a Home page |
 | [Terminal](apps/terminal/README.md) | A terminal (bash, python3) for the CardputerZero and its CYD |
+| [JumpBox](apps/jumpbox/README.md) and [jbweb](apps/jbweb/README.md) | A Wi-Fi hotspot that routes its clients into VLANs on the Ethernet port, with a firewall and a screen app; jbweb is its phone-friendly web hub |
 
 ## Install
 
@@ -14,15 +16,20 @@ Download the .deb files from this repo's **Releases** page, and on the Cardputer
 
 ```sh
 sudo apt install ./cydscreen_<version>_arm64.deb ./terminal_<version>_arm64.deb
+sudo apt install ./jumpbox_<version>_arm64.deb ./jbweb_<version>_all.deb
 ```
 
 The apps' READMEs say what each package does and what you need first.
 
+Every release also carries a `SHA256SUMS` file. To check a download, put it next to the debs and run
+`sha256sum --ignore-missing -c SHA256SUMS`. jbweb's Maintenance page uses the same file: it finds newer releases of
+the installed apps here and installs a deb only when its checksum matches.
+
 ## Build and test
 
-Needs, on Debian, Ubuntu or WSL: `sudo apt install gcc make python3 python3-numpy python3-pil fonts-dejavu-core`
-(plus `dpkg-deb`, already there on Debian and Ubuntu, only for the Terminal's package test). Without numpy or Pillow
-some tests skip.
+Needs, on Debian, Ubuntu or WSL: `sudo apt install gcc make python3 python3-numpy python3-pil fonts-dejavu-core cmake
+libsdl2-dev nodejs` (plus `dpkg-deb`, already there on Debian and Ubuntu, only for the package tests). Without numpy or
+Pillow some tests skip. jbweb needs Python 3.11 or later and Node.js 18 or later.
 
 On Linux or WSL, from the repo root:
 
@@ -31,9 +38,15 @@ make -C apps/cydscreen/app
 make -C apps/cydscreen/screens all test
 make -C apps/terminal all test
 (cd apps/cydscreen && python3 -m unittest discover -s tests)
+cmake -S apps/jumpbox -B build/jb -DJB_BACKEND=sdl && cmake --build build/jb -j
+ctest --test-dir build/jb --output-on-failure
+(cd apps/jbweb && python3 -m unittest discover -s tests -t .)
+(cd apps/jbweb && node --test tests/*.mjs)
 ```
 
-Building the packages is in each app's README (Build from source).
+Building the packages is in each app's README (Build from source). To publish your own builds as a release, write
+their checksums with `bash tools/release/make-sums.sh <dir-with-the-debs>` and attach the `SHA256SUMS` it makes next to
+the debs (`bash tools/release/test_make_sums.sh` tests it).
 
 ## Layout
 
@@ -41,8 +54,11 @@ Building the packages is in each app's README (Build from source).
 |---|---|
 | `apps/cydscreen/` | CYD Screen: the CardputerZero app, the host service, the CYD firmware, the virtual-screen module |
 | `apps/terminal/` | Terminal |
-| `apps/linkprobe/src/ui`, `apps/linkprobe/src/platform` | The drawing code and the screen and keyboard code both apps share. They come from the LinkProbe app, which is not part of this repo |
-| `tools/device/` | Windows helpers to find and reach the CardputerZero (`cz.ps1`) |
+| `apps/jumpbox/` | JumpBox: the service (`jumpboxd`), the screen app, the firewall guard |
+| `apps/jbweb/` | jbweb, JumpBox's web hub |
+| `apps/linkprobe/`, `apps/lanprobe/` | The shared parts only: drawing, screen and keyboard code, link and ping code, and the VLAN profile and network control code JumpBox builds from. They come from the LinkProbe and LanProbe apps, which are not part of this repo |
+| `tools/device/` | Windows helpers to find and reach the CardputerZero (`cz.ps1`), and `cp0-tune.sh`, which jbweb's package carries |
+| `tools/release/` | `make-sums.sh`, which writes the `SHA256SUMS` file a release carries |
 | `hardware/cp0-cyd-enclosure/` | A 3D-printable case, below |
 
 ## Enclosure
