@@ -124,6 +124,9 @@ switch ($Cmd) {
       $bd = Join-Path $App "firmware\.pio\build\$b"
       Copy-Item "$bd\bootloader.bin", "$bd\partitions.bin", "$bd\firmware.bin", $bootApp0 "$fwOut\$b"
     }
+    # the ESP32-P4 board's firmware (hardware\jc4880p443\firmware\tools\stage.sh puts it in firmware-bin\p4)
+    $p4 = Join-Path $App 'firmware-bin\p4'
+    if (Test-Path "$p4\VERSION") { Copy-Item -Recurse $p4 "$fwOut\p4" } else { Write-Host "no P4 firmware staged: the package leaves it out" -ForegroundColor Yellow }
     Copy-Item (Join-Path $App 'README.md'), (Join-Path $App 'app-builder.json') "$st\apps\cydscreen"
     foreach ($d in 'ui', 'platform') { Copy-Item -Recurse (Join-Path $App "..\linkprobe\src\$d") "$st\apps\linkprobe\src\$d" }
     Get-ChildItem $st -Recurse -File -Include *.sh, Makefile, *.c, *.h, *.py, *.service, *.desktop | ForEach-Object {
@@ -132,7 +135,7 @@ switch ($Cmd) {
     & tar -czf $tgz -C $st apps
     if ($LASTEXITCODE) { Fail "tar failed (GNU tar from Git Bash can't take E:\ paths: run this from PowerShell)" }
     & scp @SshOpts -q -P $c.port $tgz "$($c.user)@$($c.host):/tmp/cydpkg.tgz"
-    & ssh @SshOpts -p $c.port "$($c.user)@$($c.host)" 'set -e; rm -rf /tmp/cydpkg; mkdir -p /tmp/cydpkg; tar -xzf /tmp/cydpkg.tgz -C /tmp/cydpkg; sh /tmp/cydpkg/apps/cydscreen/packaging/build-deb.sh; mkdir -p /tmp/cydpkg/apps/cydscreen/dist/shots; /tmp/cydpkg/apps/cydscreen/app/cydscreen-app --screenshots /tmp/cydpkg/apps/cydscreen/dist/shots >/dev/null; cp /tmp/cydpkg/apps/cydscreen/dist/*.deb ~/'
+    & ssh @SshOpts -p $c.port "$($c.user)@$($c.host)" 'set -e; rm -rf /tmp/cydpkg; mkdir -p /tmp/cydpkg; tar -xzf /tmp/cydpkg.tgz -C /tmp/cydpkg; sh /tmp/cydpkg/apps/cydscreen/packaging/build-deb.sh; mkdir -p /tmp/cydpkg/apps/cydscreen/dist/shots; /tmp/cydpkg/apps/cydscreen/app/cydscreen-app --screenshots /tmp/cydpkg/apps/cydscreen/dist/shots >/dev/null; mkdir -p ~/debs; cp /tmp/cydpkg/apps/cydscreen/dist/*.deb ~/debs/'
     if ($LASTEXITCODE) { Fail "build failed" }
     New-Item -ItemType Directory -Force (Join-Path $App 'dist') | Out-Null
     & scp @SshOpts -q -r -P $c.port "$($c.user)@$($c.host):/tmp/cydpkg/apps/cydscreen/dist/*" (Join-Path $App 'dist')

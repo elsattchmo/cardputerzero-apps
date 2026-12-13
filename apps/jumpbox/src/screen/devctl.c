@@ -36,7 +36,7 @@ void dev_tick(app_t *a, double now)
     if (a->pin_set && !a->locked && now - a->last_key >= a->pin_idle * 60.0) {
         a->locked = 1;
         a->pin_in[0] = 0;
-        a->ed.on = a->form = a->menu = a->wadd = a->pdet = 0;   /* nothing half-typed waits behind the lock */
+        a->ed.on = a->form = a->menu = a->wadd = a->tabed = a->pdet = 0;   /* nothing half-typed waits behind the lock */
     }
 }
 
@@ -129,7 +129,7 @@ int dev_key(app_t *a, int kind, char ch)
         if (kind == KEY_BACK) a->pin_old[0] = 0;
         return 0;
     }
-    if (a->ed.on || a->form || a->menu || a->wadd || a->pdet || a->call_screen || a->bl != a->bl_full) return 0;
+    if (a->ed.on || a->form || a->menu || a->wadd || a->tabed || a->pdet || a->call_screen || a->setup.screen || a->bl != a->bl_full) return 0;
     if (a->tab == TAB_SETTINGS && kind == KEY_OK && a->sel == SET_PIN) {
         a->pin_old[0] = 0;
         if (a->pin_set) pin_edit(a, "@pinold", "Current screen PIN", "To change or remove it. Forgot it? Reset it on the web (System)");

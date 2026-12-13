@@ -80,6 +80,65 @@ static void test_remote_keys(const char *dir)
     close(w);
 }
 
+static void tev(int type, int code, int value)
+{
+    struct input_event e = {.type = (unsigned short)type, .code = (unsigned short)code, .value = value};
+    if (write(wfd, &e, sizeof e) != (ssize_t)sizeof e) exit(1);
+}
+
+/* the touchscreen: ABS_X/ABS_Y/BTN_TOUCH, one event per SYN_REPORT; a keyboard stream gives none */
+static void test_touch_events(void)
+{
+    int d = -1, x = -1, y = -1, p[2];
+    if (pipe(p) || fcntl(p[0], F_SETFL, O_NONBLOCK)) exit(1);
+    int kw = wfd;
+    ts_fd = p[0];
+    wfd = p[1];
+    int fds[4], nf = plat_input_fds(fds, 4), has = 0;
+    for (int i = 0; i < nf; i++) has |= fds[i] == ts_fd;
+    CHECK(!has);                                  /* opt-in: not polled until the app asks about touch */
+    CHECK(plat_has_touch() == 1);
+    nf = plat_input_fds(fds, 4);
+    for (int i = 0; i < nf; i++) has |= fds[i] == ts_fd;
+    CHECK(has);
+    CHECK(plat_poll_touch(&d, &x, &y) == 0);
+    tev(EV_ABS, ABS_X, 10); tev(EV_ABS, ABS_Y, 20); tev(EV_KEY, BTN_TOUCH, 1); tev(EV_SYN, SYN_REPORT, 0);
+    CHECK(plat_poll_touch(&d, &x, &y) == 1 && d == 1 && x == 10 && y == 20);
+    tev(EV_ABS, ABS_X, 15); tev(EV_SYN, SYN_REPORT, 0);
+    CHECK(plat_poll_touch(&d, &x, &y) == 1 && d == 1 && x == 15 && y == 20);
+    tev(EV_KEY, BTN_TOUCH, 0); tev(EV_SYN, SYN_REPORT, 0);
+    CHECK(plat_poll_touch(&d, &x, &y) == 1 && d == 0 && x == 15 && y == 20);
+    tev(EV_KEY, KEY_A, 1); tev(EV_KEY, KEY_A, 0); tev(EV_SYN, SYN_REPORT, 0);
+    CHECK(plat_poll_touch(&d, &x, &y) == 0);
+    close(wfd);
+    close(ts_fd);
+    ts_fd = -1;
+    wfd = kw;
+    CHECK(plat_has_touch() == 0 && plat_poll_touch(&d, &x, &y) == 0);
+}
+
+/* the slot's touchscreen (cydscreen-touch) is opened only by an app drawing on the slot's cpzvfb framebuffer; the
+ * Cardputer's own LCD app leaves it alone */
+static void test_touch_slot_only(const char *dir)
+{
+    char p[300];
+    put(dir, "event3", "");
+    put(dir, "event3.name", "cydscreen-touch\n");
+    snprintf(p, sizeof p, "mkdir -p %s/sys/class/graphics/fb0 %s/sys/class/graphics/fb1", dir, dir);
+    if (system(p)) exit(1);
+    snprintf(p, sizeof p, "%s/sys/class/graphics/fb0/device", dir);
+    if (symlink("../../../devices/platform/cpzvfb.0", p)) exit(1);
+    snprintf(p, sizeof p, "%s/sys/class/graphics/fb1/device", dir);
+    if (symlink("../../../devices/platform/soc/spi0.0", p)) exit(1);
+    sys_root = dir;
+    int fd = open_touch(0);   /* the CYD slot's app: on cpzvfb.0 */
+    CHECK(fd >= 0);
+    if (fd >= 0) close(fd);
+    CHECK(open_touch(1) < 0);    /* the LCD (st7789 on SPI) */
+    CHECK(open_touch(-1) < 0);   /* not a framebuffer device */
+    sys_root = "";
+}
+
 int main(void)
 {
     int p[2];
@@ -120,6 +179,8 @@ int main(void)
     ev(KEY_LEFTSHIFT, 0);
     IS(KEY_EQUAL, KEY_CHAR, '=');
     test_remote_keys(dir);
+    test_touch_events();
+    test_touch_slot_only(dir);
 
     if (failures) { printf("%d failure(s)\n", failures); return 1; }
     printf("all key tests passed\n");

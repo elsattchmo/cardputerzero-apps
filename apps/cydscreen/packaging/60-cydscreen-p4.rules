@@ -1,0 +1,2 @@
+# cydscreen: the ESP32-P4 board (303a:82aa) to group plugdev, so the service opens its USB bulk interface without root
+SUBSYSTEM=="usb", ATTR{idVendor}=="303a", ATTR{idProduct}=="82aa", MODE="0660", GROUP="plugdev"

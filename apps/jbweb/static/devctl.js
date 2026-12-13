@@ -2,6 +2,7 @@
 // Device controls (core, mounted on System; GET /api/devctl): where the power comes from, the camera off switch,
 // low-power mode with its schedule, and the Cardputer screen PIN (set, idle minutes, Forgot PIN reset: each after your
 // web password again). True sleep, wake-on-LAN and timer wake can't be done on the CM0, so low-power mode is the most.
+jbw.LOWPOWER_ASK = "Start low-power mode? The Cardputer's screen goes off, the camera turns off, heavy modules pause and the CPU slows. A key on the Cardputer or this button ends it.";
 jbw.page("devctl", (root) => {
   const { h, api, ui } = jbw;
   let dead = false, st = null;
@@ -55,7 +56,7 @@ jbw.page("devctl", (root) => {
     const r = await api("/api/devctl/lowpower", { on: !st.lowpower }, { timeout: 60000 });
     await load();
     return r;
-  }, { confirm: () => (st.lowpower ? null : "Start low-power mode? The Cardputer's screen goes off, the camera turns off, heavy modules pause and the CPU slows. A key on the Cardputer or this button ends it."),
+  }, { confirm: () => (st.lowpower ? null : jbw.LOWPOWER_ASK),
     ok: "Start", busy: "Switching…", done: () => (render(), st.lowpower ? "Low-power mode on" : "Low-power mode off") });
 
   ui.action(lpSave, async () => {

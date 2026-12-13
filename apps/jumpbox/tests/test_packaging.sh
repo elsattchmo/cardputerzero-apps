@@ -35,11 +35,13 @@ done
 # the tmpfiles rule (group jumpbox may write the governor) applied as root before each start: cpufreq may
 # appear after systemd-tmpfiles-setup at boot; "-" so a box without cpufreq still starts
 check "unit: ExecStartPre tmpfiles" "grep -qxF 'ExecStartPre=-+/usr/bin/systemd-tmpfiles --create jumpbox-cpufreq.conf' '$U'"
-check "tmpfiles rule" "[ \"\$(cat '$PK/jumpbox-cpufreq.conf')\" = 'z /sys/devices/system/cpu/cpufreq/policy*/scaling_governor 0664 root jumpbox -' ]"
+check "tmpfiles rule" "[ \"\$(cat '$PK/jumpbox-cpufreq.conf')\" = \"\$(printf 'z /sys/devices/system/cpu/cpufreq/policy*/scaling_governor 0664 root jumpbox -\\nz /sys/class/rfkill/rfkill*/soft 0664 root jumpbox -')\" ]"
+# a bluetooth rfkill node that appears after jumpboxd starts: udev gives group jumpbox its soft, as tmpfiles does at start
+check "udev rfkill rule" "grep -qxF 'ACTION==\"add\", SUBSYSTEM==\"rfkill\", ATTR{type}==\"bluetooth\", RUN+=\"/bin/chgrp jumpbox /sys%p/soft\", RUN+=\"/bin/chmod 0664 /sys%p/soft\"' '$PK/71-jumpbox-rfkill.rules'"
 check "unit: no ProtectKernelTunables (sysctl writes /proc/sys/net)" "! grep -q '^ProtectKernelTunables' '$U'"
 check "dnsmasq drop-in is exactly two lines" \
     "[ \"\$(cat '$PK/dnsmasq-jumpbox.conf')\" = \"\$(printf 'bind-dynamic\nexcept-interface=ap0')\" ]"
-for a in network-control settings.modify.system wifi.share.protected wifi.share.open wifi.scan; do
+for a in network-control settings.modify.system wifi.share.protected wifi.share.open wifi.scan enable-disable-wifi; do
     check "polkit: $a" "grep -qF '\"org.freedesktop.NetworkManager.$a\"' '$PK/50-jumpbox.rules'"
 done
 check "polkit: only user jumpbox" "grep -qF 'subject.user == \"jumpbox\"' '$PK/50-jumpbox.rules' && [ \$(grep -c subject.user '$PK/50-jumpbox.rules') = 1 ]"
@@ -51,7 +53,7 @@ dpkg-deb -c "$DEB" >"$T/list" 2>/dev/null
 for p in ./usr/sbin/jumpboxd ./usr/share/APPLaunch/bin/jumpbox ./usr/lib/systemd/system/jumpboxd.service \
          ./usr/share/polkit-1/rules.d/50-jumpbox.rules ./etc/dnsmasq.d/jumpbox.conf \
          ./etc/sysctl.d/90-jumpbox-zram.conf ./usr/share/APPLaunch/applications/jumpbox.desktop \
-         ./usr/share/APPLaunch/share/images/jumpbox.png ./usr/lib/tmpfiles.d/jumpbox-cpufreq.conf \
+         ./usr/share/APPLaunch/share/images/jumpbox.png ./usr/lib/tmpfiles.d/jumpbox-cpufreq.conf ./usr/lib/udev/rules.d/71-jumpbox-rfkill.rules \
          ./usr/lib/systemd/system/cp0-guard.service ./usr/lib/systemd/system/cp0-sftp.service \
          ./usr/share/jumpbox/cp0-sftp.conf ./usr/sbin/jumpbox-fw ./etc/ssh/sshd_config.d/40-cp0-harden.conf \
          ./usr/share/doc/jumpbox/README.md ./usr/share/doc/jumpbox/copyright; do

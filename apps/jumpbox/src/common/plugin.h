@@ -25,7 +25,7 @@ typedef struct {
     char detail[64];
 } lv_t;
 
-typedef struct jb_tab {   /* an extra main tab, after the built-in ones; its number key follows theirs (8, 9) */
+typedef struct jb_tab {   /* an extra main tab, after the built-in ones; its number key follows theirs (9) */
     const char *title;
     int private_tag;                                  /* the title gets the Private chip */
     void (*init)(void *ctx, int demo);                /* optional: at app start (and each app_init) */

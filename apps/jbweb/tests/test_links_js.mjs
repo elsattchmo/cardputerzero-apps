@@ -177,3 +177,66 @@ test("Firewall limiting Cambium: a warning with Allow all; module off: one clear
   ({ page } = await go({ "POST /api/m/links/creds_get": { status: 404, body: { err: "not found" } } }));
   assert.match(text(page), /The Links module is off. Turn it on under Power./);
 });
+
+test("Link-local switch: shows the time left, counts down locally, refreshes every 30 s, turns off", async () => {
+  let ll = { on: true, left_s: 1500 };
+  const posts = [];
+  const { p, page } = await go({ "POST /api/m/links/linklocal": (b) => { posts.push(["linklocal", b]); if (b.set) ll = b.set === "on" ? { on: true, left_s: 1800 } : { on: false, left_s: 0 }; return ll; } });
+  const sw = page.find((e) => e.getAttribute && e.getAttribute("role") === "switch");
+  const row = sw.parentNode.parentNode;
+  assert.match(text(row), /Link-local 169\.254\.1\.250 on eth0/);
+  assert.equal(sw.checked, true);
+  assert.match(text(row), /off in 25:00/);
+  const real = Date.now, t0 = real();
+  let secs = 0;
+  Date.now = () => t0 + secs * 1000;   // the countdown reads the clock, not the tick count
+  const tick = async () => { secs++; const t = p.timers.filter((x) => x.ms === 1000).pop(); await t.f(); await settle(); };
+  try {
+  await tick();
+  assert.match(text(row), /off in 24:5\d/);
+  const n = posts.filter((x) => x[0] === "linklocal").length;
+  for (let i = 0; i < 29; i++) await tick();
+  assert.equal(posts.filter((x) => x[0] === "linklocal").length, n + 1, "status again after 30 s");
+  sw.checked = false;
+  await sw.dispatch("change");
+  await settle();
+  assert.deepEqual(posts.filter((x) => x[0] === "linklocal").pop(), ["linklocal", { set: "off" }]);
+  assert.match(text(row), /eth0 ?off$/);
+  assert.ok(!/off in/.test(text(row)));
+  } finally { Date.now = real; }
+});
+
+test("Link-local: a failed status read stays shown until one succeeds; the poll pauses while the page is hidden", async () => {
+  let fail = false, reads = 0;
+  const { p, page } = await go({ "POST /api/m/links/linklocal": () => { reads++; return fail ? { status: 503, body: { err: "jumpboxd not running" } } : { on: true, left_s: 600 }; } });
+  const row = page.find((e) => e.getAttribute && e.getAttribute("role") === "switch").parentNode.parentNode;
+  const tick = async () => { const t = p.timers.filter((x) => x.ms === 1000).pop(); await t.f(); await settle(); };
+  assert.match(text(row), /off in 10:00/);
+  fail = true;
+  for (let i = 0; i < 30; i++) await tick();
+  assert.match(text(row), /jumpboxd not running/);
+  await tick();
+  assert.match(text(row), /jumpboxd not running/, "the next tick keeps the error");
+  fail = false;
+  for (let i = 0; i < 29; i++) await tick();
+  assert.match(text(row), /off in \d+:\d\d/);
+  assert.ok(!/not running/.test(text(row)));
+  const n = reads;
+  p.doc.visibilityState = "hidden";
+  for (let i = 0; i < 60; i++) await tick();
+  assert.equal(reads, n, "no status reads while hidden");
+  p.doc.visibilityState = "visible";
+  for (let i = 0; i < 30; i++) await tick();
+  assert.equal(reads, n + 1, "polling again once visible");
+});
+
+test("Link-local: the first read failed and a switch fails too: the switch goes back to where it was", async () => {
+  const { page } = await go({ "POST /api/m/links/linklocal": () => ({ status: 503, body: { err: "jumpboxd not running" } }) });
+  const sw = page.find((e) => e.getAttribute && e.getAttribute("role") === "switch");
+  assert.equal(!!sw.checked, false);
+  sw.checked = true;
+  await sw.dispatch("change");
+  await settle();
+  assert.equal(!!sw.checked, false, "not left on: nothing was switched");
+  assert.equal(sw.disabled, false);
+});

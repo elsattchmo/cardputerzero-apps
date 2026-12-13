@@ -64,7 +64,7 @@ Package: jbweb
 Version: $VERSION
 Architecture: all
 Maintainer: elsattchmo <noreply@example.invalid>
-Depends: python3 (>= 3.11), jumpbox (>= 0.3.11), polkitd, procps, usbip, kmod, mount, util-linux, openssh-server, passwd, iproute2,
+Depends: python3 (>= 3.11), jumpbox (>= 0.9.0), polkitd, procps, usbip, kmod, mount, util-linux, openssh-server, passwd, iproute2,
  bluez, python3-dbus, python3-gi, dnsmasq-base, psmisc
 Recommends: nmap, dnsutils, mtr-tiny, whois, nbtscan, fping, curl, openssl
 Section: net

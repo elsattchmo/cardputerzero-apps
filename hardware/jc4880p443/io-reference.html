@@ -1,0 +1,253 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>P4 screen I/O reference</title>
+<meta name="claude:search" content="A reference sheet for the GUITION JC4880P443 ESP32-P4 4.3 inch screen board: a labelled drawing of the back of the board with arrows to every connector, an interactive drawing of its 2x13 JP1 expansion header with every pin explained, plus its connectors, USB ports, battery and power, and what the free pins can do. Like a pinout card or a hardware datasheet summary.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@300;600&family=Inter:wght@400;600&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:dark;--bg:#1a0f1f;--ink:#fff;--soft:#d9cfe0;--dim:#8f7aa8;--rose:#ff8fa3;--line:#3a2742;--card:#24162b;
+--pwr:#ff8fa3;--gnd:#6b5a75;--gpio:#7fd6c2;--adc:#ffd27a;--i2c:#8fb8ff;--c6:#b59adf;--strap:#ff6b6b}
+:root[data-theme=light],:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html,body{margin:0;background:var(--bg);color:var(--ink)}
+body{font:16px/1.55 Inter,system-ui,sans-serif;overflow-x:clip}
+.band{padding-block:clamp(28px,4vw,64px);padding-left:max(5vw,16px,env(safe-area-inset-left,0px));padding-right:max(5vw,16px,env(safe-area-inset-right,0px))}
+.wrap{max-width:1240px;margin:0 auto}
+h1,h2{font-family:"Inter Tight",Inter,sans-serif;line-height:1.05;margin:0 0 .4em}
+h1{font-weight:300;font-size:clamp(34px,5vw,52px)}
+h2{font-weight:600;font-size:clamp(24px,3vw,32px);margin-top:.2em}
+p{max-width:70ch;color:var(--soft)}
+a{color:var(--rose)}
+.scroll{overflow-x:auto;display:flex;gap:18px;padding-bottom:6px}
+.scroll a{flex:none;text-decoration:none;font-weight:600}
+.hero{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,1fr);gap:clamp(20px,4vw,56px);align-items:center}
+@media(max-width:820px){.hero{grid-template-columns:minmax(0,1fr)}}
+.lede{font-size:17px}
+.facts{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:2px;margin-top:22px;background:var(--line);border-radius:10px;overflow:hidden}
+.facts div{background:var(--card);padding:12px 14px}
+.facts b{display:block;font-family:"Inter Tight",sans-serif;font-size:24px;font-weight:600;color:var(--rose)}
+.facts span{font-size:14px;color:var(--soft)}
+.hdr{background:#120a16;border:1px solid var(--line);border-radius:16px;padding:18px}
+.hdr svg{width:100%;height:auto;display:block}
+.pin{cursor:pointer}
+.pin:focus{outline:none}.pin:focus circle,.pin:hover circle{stroke:#fff;stroke-width:3}
+.pin.on circle{stroke:#fff;stroke-width:4}
+#info{margin-top:14px;min-height:96px;background:var(--card);border-radius:10px;padding:12px 14px}
+#info b{font-family:"Inter Tight",sans-serif;font-size:20px}
+#info p{margin:.3em 0 0}
+.keys{display:flex;flex-wrap:wrap;gap:8px 16px;margin-top:12px;font-size:14px;color:var(--soft)}
+.keys i{display:inline-block;width:12px;height:12px;border-radius:50%;margin-right:6px;vertical-align:-1px}
+.alt{background:#211428}
+table{width:100%;border-collapse:collapse;margin-top:10px}
+th,td{text-align:left;padding:10px 12px;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-size:14px;color:var(--dim);font-weight:600}
+td b{color:#fff}
+.tbl{overflow-x:auto}
+.two{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));gap:clamp(18px,3vw,40px)}
+.card{background:var(--card);border-radius:12px;padding:16px 18px}
+.card h3{margin:0 0 .3em;font-family:"Inter Tight",sans-serif;font-size:20px}
+.card p{margin:.3em 0}
+ul{padding-left:1.2em;color:var(--soft)}li{margin:.25em 0}
+.warn{border-left:4px solid var(--strap);padding:10px 14px;background:#2a1520;border-radius:0 10px 10px 0;margin-top:14px}
+.ok{color:var(--gpio);font-weight:600}
+.no{color:var(--strap);font-weight:600}
+.bars div{display:grid;grid-template-columns:9em minmax(0,1fr) 6.5em;gap:10px;align-items:center;margin:8px 0;font-size:15px}
+.bars span.b{height:14px;border-radius:7px;background:var(--rose)}
+.bars em{font-style:normal;color:var(--soft);text-align:right}
+footer{color:var(--dim);font-size:14px}
+@media(max-width:600px){table{font-size:14px}.stack thead{display:none}.stack tr{display:grid;padding-block:10px;border-bottom:1px solid var(--line)}.stack td{display:flow-root;border:0;padding:3px 0;padding-inline-start:7.5em;text-align:start}.stack td::before{content:attr(data-l);float:inline-start;width:7em;margin-inline-start:-7.5em;color:var(--dim);font-size:13px}.stack td:empty{display:none}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+<script>new MutationObserver(()=>{for(const c of document.querySelectorAll('.stack td:not([data-l])')){let i=0,p=c;while(p=p.previousElementSibling)i+=p.colSpan;c.dataset.l=c.closest('table').rows[0].cells[i]?.textContent||''}}).observe(document,{childList:true,subtree:true})</script>
+</head>
+<body>
+<section class="band">
+<div class="wrap">
+<nav class="scroll" aria-label="Sections"><a href="#back">Back of the board</a><a href="#header">JP1 header</a><a href="#connectors">Connectors</a><a href="#usb">USB ports</a><a href="#power">Power &amp; battery</a><a href="#can">What the pins can do</a><a href="#inside">Used inside</a></nav>
+<div class="hero" style="margin-top:22px">
+<div>
+<h1>P4 screen I/O reference</h1>
+<p class="lede">GUITION JC4880P443 (open version): an ESP32-P4 with an ESP32-C6 radio, a 4.3" 800x480 touch screen, and a 2x13 expansion header with 11 free GPIO. Tap a pin on the header to see what it is and what it's safe to do with it.</p>
+<div class="facts">
+<div><b>11</b><span>free GPIO on JP1</span></div>
+<div><b>4</b><span>of them read analog (49-52)</span></div>
+<div><b>3.3 V</b><span>logic, not 5 V tolerant</span></div>
+<div><b>2 × USB-C</b><span>both USB 2.0, not the same</span></div>
+</div>
+</div>
+<div id="header" class="hdr">
+<svg id="jp1" viewBox="0 0 300 760" role="img" aria-label="JP1 2x13 header, pins 1 to 26"></svg>
+<div class="keys" id="keys"></div>
+<div id="info" aria-live="polite"><b>Pin 7 · GPIO52</b><p>Free GPIO, and analog input ADC2 channel 3.</p></div>
+</div>
+</div>
+</div>
+</section>
+
+
+<section class="band alt" id="back">
+<div class="wrap">
+<h2>The back of the board, every connector</h2>
+<p>Seen from the back, landscape, as Guition's labelled diagram shows it (redrawn; positions approximate). Confirm on the silkscreen before you wire anything, especially which USB-C is which.</p>
+<div class="hdr"><svg id="backsvg" viewBox="0 0 1000 560" role="img" aria-label="Back of the JC4880P443 board with each connector labelled"></svg></div>
+</div>
+</section>
+<section class="band alt" id="connectors">
+<div class="wrap">
+<h2>Every connector on the board</h2>
+<p>Pins as on Guition's schematic (JP4880P443 V1.0). Where each sits on the board isn't on the schematic: check the silkscreen.</p>
+<div class="tbl"><table class="stack">
+<thead><tr><th>Connector</th><th>What</th><th>Pins</th><th>Notes</th></tr></thead>
+<tbody id="conn"></tbody>
+</table></div>
+</div>
+</section>
+
+<section class="band" id="usb">
+<div class="wrap">
+<h2>The two USB-C ports are different</h2>
+<div class="two">
+<div class="card"><h3>High-speed port</h3><p><b>USB 2.0 High Speed, 480 Mbit/s</b> · the P4's own USB (OTG).</p><ul><li>Carries the picture, touch and settings to and from cp0 (303a:82aa). Plug this one into cp0.</li><li>Can later be a USB host (webcam) or appear as a USB network adapter (VNC over USB).</li><li>No log console on this port.</li></ul></div>
+<div class="card"><h3>Full-speed port</h3><p><b>USB 2.0 Full Speed, 12 Mbit/s</b> · the chip's built-in serial/JTAG (303a:1001).</p><ul><li>Flashing, the log console, and recovery if the firmware breaks.</li><li>Too slow for the picture. Plugged in here, the screen stays at "Waiting for the CardputerZero…".</li></ul></div>
+</div>
+<h2 style="margin-top:34px;font-size:22px">Measured over the high-speed port</h2>
+<div class="bars" id="speed"></div>
+<p>Full 800x480 frames uncompressed, cydscreen 0.26.0 and P4 firmware 1.1.5. With JPEG (decoded in hardware), 60 fps needs only about 3-6 MB/s. The limit for video is cp0's processor, not USB 2.0.</p>
+</div>
+</section>
+
+<section class="band alt" id="power">
+<div class="wrap">
+<h2>Power: a small battery on CN4 runs the screen</h2>
+<div class="two">
+<div class="card"><h3>The plan</h3><ul><li>A thin 1S Li-ion/LiPo (3.7 V) <b>with a protection circuit</b> on <b>CN4</b>. The board's IP5306 charges it from any 5 V input and runs the board from it.</li><li>It powers the screen only. cp0's battery lasts longer because cp0 no longer powers the screen.</li><li>The board then rides through cable pulls (the Wi-Fi fallback needs that) and full-brightness brown-outs stop.</li></ul></div>
+<div class="card"><h3>Check before you plug in</h3><ul><li><b>Polarity:</b> red/black on these small plugs is often swapped between suppliers. Match + and − to CN4's marks.</li><li><b>Charging current from cp0:</b> with a flat battery the IP5306 may pull more than cp0's port should give. Check with an inline USB meter; if high, give the board its own 5 V and use cp0's cable for data.</li><li>The battery sense (GPIO53) reads about 4.2 V even with no cell fitted.</li></ul></div>
+</div>
+<div class="tbl"><table class="stack">
+<thead><tr><th>5 V input</th><th>Feeds</th><th>Note</th></tr></thead>
+<tbody>
+<tr><td>Either USB-C</td><td>Board + battery charging</td><td>The high-speed port from cp0 does both power and data</td></tr>
+<tr><td>CN2 pin 1 (VIN)</td><td>Board + battery charging</td><td>5 V in, beside UART0</td></tr>
+<tr><td>CN4 battery</td><td>Board, through the IP5306</td><td>IP5306 tops out around 2.4 A for everything</td></tr>
+</tbody></table></div>
+<div class="warn">The board's port toward cp0 only takes power in: its battery can't top up cp0 through that cable. Feeding cp0 from the board's battery would need the JP1 5 V pins wired to cp0's charging input. Not planned for now; check the schematic first if that changes.</div>
+</div>
+</section>
+
+<section class="band" id="can">
+<div class="wrap">
+<h2>What the free pins can do</h2>
+<p>The P4 routes almost any function to any pin. These are the GPIO dashboard's starting points (planned: it will reuse jbweb Home's interactive I/O picture, with this board drawn in).</p>
+<div class="two" id="uses"></div>
+<div class="warn"><b>Limits:</b> 3.3 V logic only; never connect 5 V signals. Each pin drives only a few mA: use a transistor or relay board for anything bigger than an LED. The I2C bus is shared with the touch chip (GT911) and the audio codec (ES8311, 0x18): add-on devices must not use those addresses.</div>
+</div>
+</section>
+
+<section class="band alt" id="inside">
+<div class="wrap">
+<h2>Pins already used inside the board</h2>
+<div class="tbl"><table class="stack">
+<thead><tr><th>Part</th><th>GPIO</th><th>Note</th></tr></thead>
+<tbody id="used"></tbody>
+</table></div>
+<footer><p>From Guition's schematic and this project's bring-up notes (hardware/jc4880p443/README.md). GPIO35 on JP1 is a boot strap: leave it alone. The C6 pins on JP1 are for re-flashing the radio chip only.</p></footer>
+</div>
+</section>
+
+<script>
+{
+const T={pwr:"Power",gnd:"Ground",gpio:"Free GPIO",adc:"Free GPIO + analog",i2c:"I2C bus",c6:"C6 radio (flashing only)",strap:"Boot strap"};
+const P=[
+[1,"3V3","pwr","3.3 V out for sensors and small parts."],[2,"5V","pwr","5 V rail of the board."],
+[3,"3V3","pwr","3.3 V out."],[4,"5V","pwr","5 V rail of the board."],
+[5,"GND","gnd","Ground."],[6,"GND","gnd","Ground."],
+[7,"GPIO52","adc","Free GPIO, and analog input ADC2 channel 3."],[8,"GPIO33","gpio","Free GPIO."],
+[9,"GPIO51","adc","Free GPIO, and analog input ADC2 channel 2."],[10,"GPIO31","gpio","Free GPIO."],
+[11,"GPIO50","adc","Free GPIO, and analog input ADC2 channel 1."],[12,"GPIO30","gpio","Free GPIO."],
+[13,"GPIO49","adc","Free GPIO, and analog input ADC2 channel 0."],[14,"GPIO29","gpio","Free GPIO."],
+[15,"GPIO35 BOOT","strap","Boot strap: held low at power-up it enters download mode. Don't use."],[16,"GND","gnd","Ground."],
+[17,"GPIO34","gpio","Free GPIO."],[18,"3V3","pwr","3.3 V out."],
+[19,"GPIO32","gpio","Free GPIO."],[20,"C6 U0RXD","c6","The C6 radio chip's serial RX, for re-flashing it with a USB-UART adapter."],
+[21,"GPIO28","gpio","Free GPIO."],[22,"C6 U0TXD","c6","The C6's serial TX, for re-flashing it."],
+[23,"SDA (GPIO7)","i2c","I2C data, shared with touch (GT911) and the audio codec. Add I2C sensors here."],[24,"C6 IO9","c6","The C6's boot strap, for re-flashing it."],
+[25,"SCL (GPIO8)","i2c","I2C clock, shared with touch and the audio codec."],[26,"C6 CHIP_PU","c6","The C6's reset line. The P4 also drives it (GPIO54)."]];
+const col={pwr:"var(--pwr)",gnd:"var(--gnd)",gpio:"var(--gpio)",adc:"var(--adc)",i2c:"var(--i2c)",c6:"var(--c6)",strap:"var(--strap)"};
+const svg=document.getElementById("jp1"),info=document.getElementById("info");
+let s='<rect x="98" y="18" width="104" height="724" rx="10" fill="#0b070e" stroke="#3a2742"/>';
+s+=P.map(([n,name,k])=>{const r=Math.floor((n-1)/2),left=n%2===1,cx=left?126:174,cy=46+r*54,tx=left?86:214,anc=left?"end":"start";
+return `<g class="pin" tabindex="0" role="button" data-n="${n}" aria-label="Pin ${n} ${name}"><circle cx="${cx}" cy="${cy}" r="15" fill="${col[k]}"/><text x="${cx}" y="${cy+5}" text-anchor="middle" font-size="13" font-weight="700" fill="#1a0f1f">${n}</text><text x="${tx}" y="${cy+5}" text-anchor="${anc}" font-size="15" fill="#fff" font-family="Inter,sans-serif">${name}</text></g>`}).join("");
+s+='<rect x="111" y="31" width="30" height="30" fill="none" stroke="#fff" stroke-opacity=".5" rx="3"/><text x="150" y="12" text-anchor="middle" font-size="12" fill="#8f7aa8">JP1 · 2×13 · 2.54 mm · pin 1 square</text>';
+svg.innerHTML=s;
+const show=n=>{const [num,name,k,txt]=P[n-1];info.innerHTML="";const b=document.createElement("b");b.textContent=`Pin ${num} · ${name}`;const p=document.createElement("p");p.textContent=`${T[k]}. ${txt}`;info.append(b,p);
+svg.querySelectorAll(".pin").forEach(g=>g.classList.toggle("on",+g.dataset.n===n))};
+svg.addEventListener("click",e=>{const g=e.target.closest(".pin");if(g)show(+g.dataset.n)});
+svg.addEventListener("keydown",e=>{const g=e.target.closest(".pin");if(g&&(e.key==="Enter"||e.key===" ")){e.preventDefault();show(+g.dataset.n)}});
+show(7);
+document.getElementById("keys").innerHTML=Object.keys(T).map(k=>`<span><i style="background:${col[k]}"></i>${T[k]}</span>`).join("");
+
+
+const B=[ // name, x, y, w, h (fractions of the board), kind, label, side
+["mod",.34,.49,.24,.42,"mod","Core module (P4 + C6)","L"],
+["fpc",.19,.40,.03,.30,"fpc","Display ribbon","L"],
+["mic",.295,.07,.018,.03,"dot","Microphone","L"],
+["cn1",.41,.06,.04,.045,"jst","CN1 speaker","L"],
+["cn3",.342,.94,.05,.045,"jst","CN3 I2C","L"],
+["j4",.479,.94,.05,.045,"jst","J4 RS485","L"],
+["cn4",.76,.06,.04,.045,"jst","CN4 battery","R"],
+["sd",.585,.14,.12,.19,"sd","microSD","R"],
+["fs",.84,.32,.035,.12,"usb","USB-C full speed (log)","R"],
+["jp1",.90,.495,.045,.51,"hdr","JP1 GPIO header","R"],
+["hs",.84,.50,.035,.12,"usb","USB-C high speed (cp0)","R"],
+["cn2",.835,.73,.03,.07,"jst","CN2 UART0 + 5 V in","R"],
+["cam",.80,.86,.04,.05,"fpc2","Camera","R"],
+["j5",.617,.94,.05,.045,"jst","J5 UART1","R"]];
+{const X=x=>150+x*700,Y=y=>60+y*410,sv=document.getElementById("backsvg");
+let o='<defs><marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff8fa3"/></marker></defs>';
+o+='<rect x="140" y="50" width="720" height="430" rx="14" fill="#2a2a30" stroke="#55505e"/><rect x="150" y="60" width="700" height="410" rx="10" fill="#141016"/>';
+o+=[[.14,.06],[.70,.06],[.13,.92],[.70,.92]].map(([a,b])=>`<circle cx="${X(a)}" cy="${Y(b)}" r="11" fill="#c9a24a"/><circle cx="${X(a)}" cy="${Y(b)}" r="5" fill="#141016"/>`).join("");
+const fill={mod:"#b9bcc4",fpc:"#d98a1f",dot:"#666",jst:"#efe6d8",sd:"#9aa0a8",usb:"#c8ccd2",hdr:"#0c0c0c",fpc2:"#3a3a3a"};
+for(const [id,x,y,w,h,k] of B){const px=X(x-w/2),py=Y(y-h/2),pw=w*700,ph=h*410;
+ o+=`<rect x="${px}" y="${py}" width="${pw}" height="${ph}" rx="${k==="usb"?8:3}" fill="${fill[k]}" stroke="#000" stroke-opacity=".4"/>`;
+ if(k==="hdr")for(let r=0;r<13;r++)for(let c=0;c<2;c++)o+=`<circle cx="${px+pw*(c?.72:.28)}" cy="${py+ph*(r+.5)/13}" r="3.2" fill="#d8b45a"/>`;
+ if(k==="mod")o+=`<text x="${X(x)}" y="${Y(y)}" text-anchor="middle" font-size="15" fill="#333" font-family="Inter,sans-serif">ESP32-P4</text>`;}
+const side=s=>B.filter(b=>b[7]===s).sort((a,b)=>a[2]-b[2]);
+for(const s of ["L","R"]){const list=side(s);list.forEach((b,i)=>{const ly=58+i*(420/Math.max(list.length-1,1)),lx=s==="L"?138:862,tx=X(b[1]),ty=Y(b[2]);
+ o+=`<line x1="${lx}" y1="${ly}" x2="${tx}" y2="${ty}" stroke="#ff8fa3" stroke-width="1.6" marker-end="url(#ar)"/>`;
+ o+=`<text x="${s==="L"?lx-6:lx+6}" y="${ly+5}" text-anchor="${s==="L"?"end":"start"}" font-size="24" fill="#fff" font-family="Inter,sans-serif">${b[6]}</text>`;});}
+sv.setAttribute("viewBox","-170 30 1340 500");sv.innerHTML=o;}
+const C=[["JP1","Expansion header, 2x13, 2.54 mm","3V3, 5V, GND, 11 GPIO, I2C, C6 flashing","See the drawing above"],
+["CN2","Power + UART0 in, MX1.25 4-pin","1 VIN (5 V in) · 2 TXD GPIO37 · 3 RXD GPIO38 · 4 GND","Free UART: serial console viewer, Grove-style cable link"],
+["J5","UART1 (TTL), 4-pin","1 USB 5 V · 2 TX1 GPIO26 · 3 RX1 GPIO27 · 4 GND","Shares GPIO26/27 with the RS485 chip"],
+["J4","RS485 (MAX485, auto direction), 4-pin","1 USB 5 V · 2 A · 3 B · 4 GND","Powered from USB 5 V only: doesn't work on battery alone"],
+["CN3","I2C, 4-pin","1 GND · 2 3V3 · 3 SCL GPIO8 · 4 SDA GPIO7","Same bus as JP1 23/25, touch and codec"],
+["CN4","Battery (IP5306 charger)","1 BAT+ · 2 BAT−","1S Li-ion/LiPo; sense on GPIO53"],
+["CN1","Speaker (NS4150 amp)","1 SPK+ · 2 SPK−","Amp enable GPIO11; ES8311 codec with a mic"],
+["microSD","Card slot, 4-bit SDMMC","CLK 43 · CMD 44 · D0-D3 39-42","Card power from the P4's LDO channel 4"],
+["Camera","MIPI-CSI connector","SCCB control at 0x36 on the I2C bus","Needs a compatible MIPI camera module"]];
+document.getElementById("conn").innerHTML=C.map(r=>`<tr><td><b>${r[0]}</b></td><td>${r[1]}</td><td>${r[2]}</td><td>${r[3]}</td></tr>`).join("");
+
+const S=[["USB link (raw)",43.7,"43.7 MB/s"],["Full frames, raw",22.4,"29.8 fps"],["Wi-Fi (C6, TCP)",3,"2-4 MB/s"]];
+document.getElementById("speed").innerHTML=S.map(([a,v,t])=>`<div><span>${a}</span><span class="b" style="width:${v/43.7*100}%"></span><em>${t}</em></div>`).join("");
+
+const U=[["Read and set pins","Live high/low, switch outputs, drive a relay board: power-cycle a stuck router or radio from the Cardputer."],
+["Analog in (GPIO49-52)","0-3.3 V on four channels: battery and supply checks, sensors, live graphs."],
+["PWM","Dim LEDs, drive servos and fans."],
+["Pulse count and frequency","Fan speed, flow meters, anemometers, signal frequency."],
+["Logic analyser","Capture several pins at MHz rates and draw the waveforms on the big screen."],
+["I2C sensors","Scan the bus; temperature/humidity, current and power monitors, extra ADC or GPIO."],
+["LEDs and infrared","Addressable WS2812 strips; IR send and receive."],
+["1-Wire and CAN","DS18B20 temperature probes; CAN bus with a small transceiver board."]];
+document.getElementById("uses").innerHTML=U.map(([h,t])=>`<div class="card"><h3>${h}</h3><p>${t}</p></div>`).join("");
+
+const I=[["Display (MIPI-DSI, ST7701S)","LCD reset 5, backlight 23","Panel 480x800 shown landscape"],["Touch (GT911)","I2C 7/8, INT 21","Reset/INT handshake not used"],
+["ESP32-C6 radio (SDIO)","CLK 18, CMD 19, D0-D3 14-17, reset 54","Wi-Fi + Bluetooth via esp_hosted"],["microSD","39-44",""],
+["Audio (ES8311 + amp)","MCLK 13, BCLK 12, LRCK 10, DOUT 9, DIN 48, amp 11","I2C 0x18"],["Battery sense","53 (ADC2 ch 4)","Divider ×1.68"],
+["USB full speed","24/25","Serial/JTAG"],["UARTs","37/38 (CN2), 26/27 (J5, RS485)","Free for our own use"]];
+document.getElementById("used").innerHTML=I.map(r=>`<tr><td><b>${r[0]}</b></td><td>${r[1]}</td><td>${r[2]}</td></tr>`).join("");
+}
+</script>
+</body>
+</html>

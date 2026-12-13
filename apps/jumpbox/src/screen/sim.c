@@ -32,6 +32,8 @@ void sim_demo(sim_t *s)
     net(&s->saved[1], "Work-Corp", "Phone", 2, "in range");
     net(&s->saved[2], "Home", "", -1, "3 d ago");
     net(&s->saved[3], "Site-Mast-2", "", 1, "in range");
+    for (int i = 0; i < 4; i++) s->saved[i].autojoin = 1;
+    s->wifi_radio = s->bt_radio = 1;
     s->n_saved = 4;
     net(&s->scan[0], "Cafe-Guest", "", 2, "in range");
     net(&s->scan[1], "DIRECT-printer", "", 1, "in range");
@@ -41,14 +43,21 @@ void sim_demo(sim_t *s)
     s->ts = TS_UP;
     snprintf(s->ts_addr, sizeof s->ts_addr, "100.64.0.2");
     snprintf(s->tailnet, sizeof s->tailnet, "example-tailnet.ts.net");
-    static const struct { const char *n, *a; int on; } peers[] = {
-        {"phone", "100.64.0.5", 1}, {"laptop", "100.64.0.3", 0}, {"site-nvr", "100.64.0.7", 1}};
-    for (int i = 0; i < 3; i++) {
-        snprintf(s->peer[i].name, sizeof s->peer[i].name, "%s", peers[i].n);
+    snprintf(s->ts_host, sizeof s->ts_host, "jumpbox-demo");
+    s->ts_routes = s->ts_dns = 1;
+    static const struct { const char *n, *a; int on, exit; } peers[] = {
+        {"phone", "100.64.0.5", 1, 0}, {"laptop", "100.64.0.3", 0, 1}, {"site-nvr", "100.64.0.7", 1, 0},
+        {"office-gateway-long-name-1", "100.64.0.9", 1, 1}};
+    for (int i = 0; i < 4; i++) {
+        snprintf(s->peer[i].name, sizeof s->peer[i].name, "%.15s", peers[i].n);   /* as app_ts_parse cuts it */
         snprintf(s->peer[i].addr, sizeof s->peer[i].addr, "%s", peers[i].a);
         s->peer[i].online = peers[i].on;
+        snprintf(s->ipeer[i].name, sizeof s->ipeer[i].name, "%s", peers[i].n);
+        snprintf(s->ipeer[i].addr, sizeof s->ipeer[i].addr, "%s", peers[i].a);
+        s->ipeer[i].online = peers[i].on;
+        s->ipeer[i].exit = peers[i].exit;
     }
-    s->n_peer = 3;
+    s->n_peer = s->n_ipeer = 4;
     sim_ports(s, 0);
 }
 
@@ -82,18 +91,73 @@ void sim_tick(sim_t *s, double now)
     }
 }
 
+static const char *b01(int v) { return v < 0 ? "-" : v ? "1" : "0"; }
+
+/* "ts <verb> [<arg>]" as jumpboxd takes them (ctl.h), answered at once */
+static int sim_ts(sim_t *s, double now, const char *v, const char *arg, char *r, size_t n)
+{
+    int on = !strcmp(arg, "1") || !strcmp(arg, "on"), off = !strcmp(arg, "0") || !strcmp(arg, "off");
+    int *sw = !strcmp(v, "offer-exit") ? &s->ts_offer : !strcmp(v, "accept-routes") ? &s->ts_routes
+            : !strcmp(v, "accept-dns") ? &s->ts_dns : !strcmp(v, "serve") ? &s->ts_serve : NULL;
+    if (!strcmp(v, "up")) {
+        ts_start(s, now);
+    } else if (!strcmp(v, "down")) {
+        s->ts = TS_OFF;
+    } else if (!strcmp(v, "login") || !strcmp(v, "logout")) {   /* login: the link to approve on the phone */
+        s->ts = TS_LOGIN;
+        snprintf(s->ts_url, sizeof s->ts_url, "%s", v[5] ? "" : "https://login.tailscale.com/a/1a2b3c4d5e6f");
+    } else if (sw && (on || off)) {
+        *sw = on;
+    } else if (!strcmp(v, "hostname") && arg[0]) {
+        snprintf(s->ts_host, sizeof s->ts_host, "%s", arg);
+    } else if (!strcmp(v, "exit") && off) {
+        s->ts_exit[0] = 0;
+    } else if (!strcmp(v, "exit") && arg[0]) {
+        int i = 0;
+        while (i < s->n_ipeer && strcmp(s->ipeer[i].name, arg) && strcmp(s->ipeer[i].addr, arg)) i++;
+        if (i == s->n_ipeer) return snprintf(r, n, "no such peer"), -1;
+        if (!s->ipeer[i].exit) return snprintf(r, n, "%s offers no exit node", s->ipeer[i].name), -1;
+        snprintf(s->ts_exit, sizeof s->ts_exit, "%s", s->ipeer[i].name);
+    } else if (!strcmp(v, "ping") && arg[0]) {
+        snprintf(r, n, "12 direct 192.0.2.5:41641");
+    } else if (!strcmp(v, "info")) {   /* the demo's names are bare ctl words */
+        snprintf(r, n, "%s %s %s %s %s %d - jumpbox-demo.tail-demo.ts.net", s->ts_host[0] ? s->ts_host : "-", s->ts_exit[0] ? s->ts_exit : "-",
+                 b01(s->ts_offer), b01(s->ts_routes), b01(s->ts_dns), s->ts_serve);
+        for (int i = 0; i < s->n_ipeer; i++)
+            snprintf(r + strlen(r), n - strlen(r), " %s %s %d %d", s->ipeer[i].name, s->ipeer[i].addr,
+                     s->ipeer[i].online, s->ipeer[i].exit);
+    } else {
+        return snprintf(r, n, "unknown command"), -1;
+    }
+    return 0;
+}
+
 /* the ctl lines jumpboxd takes, names as ctl words (a password after "wifi add" is accepted and ignored) */
 int sim_cmd(sim_t *s, double now, const char *line, char *r, size_t n)
 {
-    char a[8] = "", b[8] = "", name[40] = "", via[64] = "";
+    char a[8] = "", b[16] = "", name[64] = "", via[64] = "";
     const char *p = line;
     if (ctl_word(&p, a, sizeof a) && ctl_word(&p, b, sizeof b) && ctl_word(&p, name, sizeof name))
         ctl_word(&p, via, sizeof via);
     int i = sim_find(s, name);
     r[0] = 0;
-    if (!strcmp(a, "ts") && (!strcmp(b, "up") || !strcmp(b, "down"))) {
-        if (b[0] == 'u') ts_start(s, now);
-        else s->ts = TS_OFF;
+    if (!strcmp(a, "ts")) return sim_ts(s, now, b, name, r, n);
+    if (!strcmp(a, "setup")) {   /* jbweb's: a new token each time; the demo's phone ticks off a step every 3 s */
+        static const char *const steps[] = {"link", "password", "bluetooth", "wifi", "tailscale", "order", "autofind"};
+        if (!strcmp(b, "token")) {
+            if (!s->setup_tokens++) s->setup_at = now;
+            return snprintf(r, n, "demo%d-q3Xv9KpL2mWz8RtY4nBcJ7hD", s->setup_tokens % 1000), 0;
+        }
+        if (strcmp(b, "progress")) return snprintf(r, n, "expected setup token|progress"), -1;
+        int k = s->setup_tokens ? (int)((now - s->setup_at) / 3) : 0;
+        snprintf(r, n, "%s", k ? "" : "-");
+        for (int i = 0; i < k && i < 7; i++) snprintf(r + strlen(r), n - strlen(r), "%s%s", i ? "," : "", steps[i]);
+        return 0;
+    }
+    if (!strcmp(a, "radio")) {   /* radio wifi|bt on|off: name holds on|off */
+        int wifi = !strcmp(b, "wifi"), on = !strcmp(name, "on");
+        if ((!wifi && strcmp(b, "bt")) || (!on && strcmp(name, "off"))) return snprintf(r, n, "radio wifi|bt on|off"), -1;
+        *(wifi ? &s->wifi_radio : &s->bt_radio) = on;
         return 0;
     }
     if (strcmp(a, "wifi")) return snprintf(r, n, "unknown command"), -1;
@@ -139,6 +203,11 @@ int sim_cmd(sim_t *s, double now, const char *line, char *r, size_t n)
         for (int j = 0; j < s->n_saved; j++)
             if (!strcmp(s->saved[j].via, name)) s->saved[j].via[0] = 0;   /* nothing joins via a forgotten one */
         memmove(&s->saved[i], &s->saved[i + 1], (size_t)(--s->n_saved - i) * sizeof *s->saved);
+        return 0;
+    }
+    if (!strcmp(b, "auto") && (!strcmp(via, "0") || !strcmp(via, "1"))) {
+        if (s->saved[i].via[0]) return snprintf(r, n, "joins through %s: connect by hand", s->saved[i].via), -1;
+        s->saved[i].autojoin = via[0] == '1';
         return 0;
     }
     if (!strcmp(b, "via") && via[0]) {

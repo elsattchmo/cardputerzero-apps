@@ -50,11 +50,17 @@ int  jbd_test_real_internet(const char *dev);                         /* the rea
 void jbd_test_internet_target(const char *ip, int port, double limit); /* instead of 1.1.1.1:443, 2 s */
 void jbd_test_ip_forward_path(const char *path);   /* instead of /proc/sys/net/ipv4/ip_forward */
 void jbd_test_ipv4_conf_dir(const char *dir);      /* instead of /proc/sys/net/ipv4/conf */
+void jbd_test_udc_dir(const char *dir);            /* instead of /sys/class/udc (status usb=) */
+void jbd_test_net_dir(const char *dir);            /* instead of /sys/class/net (the phone-bt tether's bnep*) */
+void jbd_test_rfkill_dir(const char *dir);         /* instead of /sys/class/rfkill (a dry run without it never
+                                                      writes it) */
 void jbd_test_cpufreq_dir(const char *dir);        /* instead of /sys/devices/system/cpu/cpufreq (a dry run without
                                                       it never writes the governor) */
 int  jbd_test_governor_writes(void);               /* write() calls on scaling_governor files so far */
 int  jbd_test_real_reach(int trace, const char *ip, const char *dev, int *fd);   /* the real runner */
 void jbd_test_peer_uid(jbd_t *, int uid);
+struct lk *jbd_test_lk(jbd_t *);                  /* its links (lk_test_finish) */
+void jbd_test_ssh(int n);                          /* n SSH sessions (-1: the real count, none in a dry run) */
 void jbd_test_try_expire(jbd_t *);                 /* an opted-in try: its deadline now */         /* the uid jbd_command runs as (a socket client: SO_PEERCRED) */
 #endif
 

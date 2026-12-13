@@ -31,6 +31,11 @@ void plat_shutdown(void);
 /* Raw EV_KEY events from the same keyboard (+ jbweb remote keys) plat_poll_key reads. 1 if one was returned.
  * Don't mix with plat_poll_key in one app. */
 int plat_poll_raw(int *code, int *value);
+/* Touchscreen (JumpBox's screen app; LinkProbe doesn't call these). 1 if an event was returned: *down 1 on press and
+ * while moving, 0 on release; x, y in the panel's units (cydscreen-touch: 0..319, 0..169). Simulator: left mouse button. */
+int plat_poll_touch(int *down, int *x, int *y);
+int plat_has_touch(void);   /* 1 when a touchscreen is open. Opt-in: plat_input_fds lists the touch fd only once this has
+                             * been called, so apps that never poll touch (terminal, LinkProbe) never spin on its events. */
 /* The open input fds (for poll()); returns how many written, max n. */
 int plat_input_fds(int *fds, int n);
 /* The framebuffer's current size (FBIOGET_VSCREENINFO each call, cheap). 0 on success. */

@@ -344,7 +344,8 @@ class JumpBoxTest(Base):
         st, s = await jcall(self.port, "GET", "/api/m/jumpbox/settings")
         self.assertEqual(st, 200)
         self.assertEqual(s["values"]["ssid"], "val-ssid")
-        self.assertEqual(s["defs"]["uplink"]["choices"], ["auto", "wired", "wifi"])
+        # the legacy "Hotspot clients' internet from" is gone: it would overwrite the Connect wizard's uplink order
+        self.assertNotIn("uplink", s["defs"])
         self.fake.got.clear()
         st, b = await jcall(self.port, "POST", "/api/m/jumpbox/settings", {"ssid": "Van-1", "tailscale": True, "idle_off_min": 30})
         self.assertEqual(st, 200)
@@ -354,6 +355,43 @@ class JumpBoxTest(Base):
             st, _ = await jcall(self.port, "POST", "/api/m/jumpbox/settings", bad)
             self.assertEqual(st, 400, bad)
         self.assertEqual(self.lines(), [])
+
+    async def test_via_wait_setting(self):
+        st, s = await jcall(self.port, "GET", "/api/m/jumpbox/settings")
+        d = s["defs"]["via_wait"]
+        self.assertEqual((d["type"], d["min"], d["max"], d["label"]), ("int", 5, 300, "Via wait (s)"))
+        self.fake.got.clear()
+        self.assertEqual((await jcall(self.port, "POST", "/api/m/jumpbox/settings", {"via_wait": 90}))[0], 200)
+        self.assertIn("set via_wait 90", self.lines())
+        for bad in (4, 301):
+            self.assertEqual((await jcall(self.port, "POST", "/api/m/jumpbox/settings", {"via_wait": bad}))[0], 400, bad)
+
+    async def test_tabs(self):
+        saved = ["-"]   # jumpboxd's unset: every available tab
+
+        def reply(line):
+            if line.startswith("set tabs "):
+                if "status" not in line:
+                    return b"ERR tabs: bad list\n"
+                saved[0] = line[9:]
+                return b"OK\n"
+            return ("OK %s\n" % saved[0]).encode() if line == "get tabs" else JumpBoxTest.reply(self, line)
+        self.reply = reply
+        st, b, l = await self.act("tabs")
+        self.assertEqual((st, b, l), (200, {"tabs": []}, ["get tabs"]))   # unset: an empty list
+        self.assertEqual([r for r in self.store.log_get() if "tabs" in r["text"]], [])   # a read is not logged
+        st, b, l = await self.act("tabs", {"tabs": ["conn", "status", "ports", "wifi", "ts", "join", "vlans", "settings"]})
+        self.assertEqual((st, b["tabs"], l), (200, ["conn", "status", "ports", "wifi", "ts", "join", "vlans", "settings"],
+                                              ["set tabs conn,status,ports,wifi,ts,join,vlans,settings", "get tabs"]))   # exact
+        self.assertEqual(len([r for r in self.store.log_get() if "tabs" in r["text"]]), 1)   # a save is
+        st, b, l = await self.act("tabs", {"tabs": ["conn", "wifi", "status", "cyd", "settings"]})
+        self.assertEqual((st, b["tabs"], l), (200, ["conn", "wifi", "status", "cyd", "settings"],
+                                              ["set tabs conn,wifi,status,cyd,settings", "get tabs"]))
+        st, b, l = await self.act("tabs", {"tabs": ["conn", "ports", "settings"]})
+        self.assertEqual((st, b["err"]), (409, "tabs: bad list"))   # jumpboxd's refusal, inline
+        for bad in ("conn,status", ["conn", "nope"], ["conn", "conn"], ["conn", 5], ["conn,status"]):
+            st, _, l = await self.act("tabs", {"tabs": bad})
+            self.assertEqual((st, l), (400, []), bad)
 
     async def test_jumpboxd_error_on_set_is_inline(self):
         self.reply = lambda line: b"ERR ssid must be 1-32 characters\n"

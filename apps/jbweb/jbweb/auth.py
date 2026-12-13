@@ -35,13 +35,21 @@ def _cookie_name(req):
     return TLS_COOKIE if _via_tls(req) else COOKIE
 
 
+LOOPBACK = ("127.0.0.1", "::1")   # tailscale serve proxies from here: the one proxy trusted
+
+
 def client_ip(req):
     ip = req.peer[0] if req.peer else "?"
-    if ip == "127.0.0.1":  # trusted proxy (tailscale serve): the client is its last hop
+    if ip in LOOPBACK:  # trusted proxy (tailscale serve): the client is its last hop
         xff = req.headers.get("x-forwarded-for", "").split(",")[-1].strip()
         if xff:
             ip = xff
     return ip
+
+
+def via_serve(req):
+    """Reached through tailscale serve: tailscaled proxies it from loopback and adds X-Forwarded-For."""
+    return bool(req.peer and req.peer[0] in LOOPBACK and req.headers.get("x-forwarded-for", "").strip())
 
 
 def hash_pw(pw):
@@ -214,6 +222,11 @@ class Auth:
         bad = await self._verify(req)
         if bad:
             return bad
+        _, csrf, cookie = self.new_session(req)
+        return Response.json({"csrf": csrf}, headers=[("Set-Cookie", cookie)])
+
+    def new_session(self, req):
+        """A new session for this browser: (token, csrf, Set-Cookie value). /api/login and the setup module's sign-in."""
         self.store.sessions().expire(self.clock())
         tok, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
         self.store.sessions().put(tok, csrf, self.clock() + IDLE)
@@ -221,7 +234,7 @@ class Auth:
             req.headers.get("x-forwarded-proto", "").lower() == "https"
         cookie = "%s=%s; HttpOnly; SameSite=Strict; Path=/%s" % (_cookie_name(req), tok,
                                                                  "; Secure" if via_proxy or _via_tls(req) else "")
-        return Response.json({"csrf": csrf}, headers=[("Set-Cookie", cookie)])
+        return tok, csrf, cookie
 
     def logout(self, req):
         self.store.sessions().delete(req.session["token"])

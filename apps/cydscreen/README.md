@@ -1,37 +1,148 @@
-# cydscreen: a Cheap Yellow Display as a second screen
+# CYD Screen (cydscreen): a second screen for the CardputerZero
 
-Shows the CardputerZero's screen on a **Cheap Yellow Display** (ESP32-2432S028, the "CYD"), live, with a row of touch
-keys under it (Esc, arrows, OK) that work like the CardputerZero's own keys.
+CYD Screen gives the CardputerZero a second, touch screen. It works with two boards:
 
-```
- CYD, 320x240 landscape
-+--------------------------------+
-|                                |
-|  CardputerZero screen 320x170  |
-|                                |
-+--------------------------------+
-| cp0   14:32   bat 87%          |  status line
-| [Esc] [<] [^] [v] [>] [OK]     |  touch keys
-+--------------------------------+
-```
+- the classic **Cheap Yellow Display** (ESP32-2432S028, "the CYD", 320x240), over Grove, USB serial or Wi-Fi;
+- the **P4 big screen** (GUITION JC4880P443, ESP32-P4 + C6, 800x480), over high-speed USB or Wi-Fi. Its own guide:
+  [hardware/jc4880p443/docs/GUIDE.md](../../hardware/jc4880p443/docs/GUIDE.md).
 
-What it does:
+<table>
+<tr>
+<td width="50%"><img src="docs/shots/cyd-home.png" alt="CYD: Home in Apps mode"></td>
+<td width="50%"><img src="docs/shots/p4-home.png" alt="P4: the big-screen Home"></td>
+</tr>
+<tr>
+<td align="center">The CYD in Apps mode: Home</td>
+<td align="center">The P4 big screen: Home</td>
+</tr>
+</table>
 
-- **Mirror**: the CYD shows what the CardputerZero shows.
-- **Extend**: the CYD is a second screen of its own; apps can open on it while the CardputerZero's screen keeps its own.
-- **Swap**: put an app on the CYD and the Menu on the CardputerZero, or the other way round.
-- **Apps mode**: the CYD shows **Home** (gauges for CPU, memory, temperature and more, with three stats and four quick
-  actions you pick) and an **app grid** of the apps installed on the CardputerZero. Hold a tile to pin an app.
-  Sort the grid A-Z or by recent.
-- **Touch keys** under the picture send the same keys as the built-in keyboard, so the launcher and any app react.
-- **Sleep**: the CYD's backlight follows the CardputerZero's. Touching the dark CYD wakes the CardputerZero and types
-  nothing.
+In this README, "cp0" means the CardputerZero, and "the board" means either screen.
 
-In this README, "cp0" means the CardputerZero.
+## What it does
+
+- **Mirror**: the board shows what cp0 shows, live, with a row of touch keys under it (Esc, arrows, OK) that work
+  like cp0's own keys.
+- **Extend**: the board is a second screen of its own; apps can open on it while cp0's screen keeps its own.
+- **Swap**: an app on the board and the Menu on cp0, or the other way round.
+- **Apps mode**: the board is a touch desktop for cp0's apps. **Home** shows the clock, battery, three stats with
+  2-minute graphs, the network and four quick actions you pick (hotspot, Tailscale, any app). The **app grid** lists
+  the apps installed on cp0: tap to open one on the board, hold to pin it, sort A-Z or by recent. **☰ Menu** sets the
+  picture (1:1, Fill screen, Zoom, Full screen for apps that can use the whole screen) and opens Home or CYD settings.
+- **Big-screen UI on the P4**: in Apps mode an 800x480 screen gets its own layout, drawn natively: a rail with
+  **Home** (connections, live CPU, memory and network graphs, quick actions), **Apps** (5 across), **Net**, **Tools**
+  (Cast, Wi-Fi scan, Bluetooth scan, Ping, Reach test) and **Settings**.
+- **Sleep**: the board's backlight follows cp0's, and it sleeps after the time you set (shorter on battery) or below
+  a battery level. Touching the dark board wakes cp0 and types nothing.
+
+### Per board
+
+| | Classic CYD | P4 big screen |
+|---|---|---|
+| Link | Grove UART (1.5 Mbaud, 2.5 with the PL011 overlay), USB serial (about 50 KB/s), Wi-Fi when the cable is out and it has its own power | USB high-speed bulk (about 28 full 800x480 frames a second, raw, no CRC); USB serial if libusb or permission is missing; Wi-Fi when the cable is out |
+| Picture | 1:1, stretched or zoomed onto 320x240; JPEG or lossless compression | cp0's screen scaled by the board's 2D engine; the big-screen UI at 800x480 |
+| Apps mode | Home and the 8-tile app grid (classic layout) | The big-screen cockpit (Layout: Auto or Big screen), or the classic layout (Layout: Classic) |
+| Radio | Wi-Fi scan; listen-only Wi-Fi monitor (pcap) | Wi-Fi and Bluetooth switches; Wi-Fi scan; Bluetooth LE scan |
+| Cast | - | **Cast**: a PC or phone running a VNC server shows on the board, its touch the mouse, cp0's keys forwarded (Fn+Del = Ctrl+Alt+Del). **Accept casts**: a PC or phone starts the cast to port 5500; a new device gets an approve prompt (Deny, Allow this time, Always allow) |
+| Storage | - | microSD card: kept by the board, handed to cp0 as a USB drive on the same cable, or switched off to swap it |
+| Power | From cp0 (Grove 5V or USB) or its own supply | About 1.6 W from USB; a LiPo on its IP5306 charger keeps it going without the cable. Sleeps at low battery |
+| Diagnostics | `DIAG` (reset reason, loop stalls, crashes) | The board log survives a restart and records why it restarted |
+
+Screenshots of the cp0 app's pages and what you can do over each connection: [the JumpBox guide](../jumpbox/docs/GUIDE.md).
+More screenshots of the big screen are in the [P4 screen guide](../../hardware/jc4880p443/docs/GUIDE.md).
+
+## Settings
+
+Every setting is in `~/.config/cydscreen/settings.conf` (mode 0600; the service rereads it). Change them in any of
+these places; all of them write the same settings and the service applies them live:
+
+- **The CYD Screen app on cp0**: pages **Pic**, **Conn**, **Touch** and **Power** (arrow keys: left/right for the
+  page, up/down for the row, Enter to change). The P4-only rows show only while a board that has them is linked.
+- **The big screen's Settings** (P4, Apps mode): the radios, the microSD card, the app order and the four quick
+  actions. **Accept casts** is the switch on **Tools > Cast**.
+- **jbweb's CYD page** (Settings), through the control socket below. It shows every setting, in the sections in the
+  table.
+- On the board in Apps mode, **☰ Menu** sets the Picture, and **Customise Home** (CYD) picks Home's stats, quick
+  actions and the grid's order (`home_stats`, `home_actions`, `app_order`); holding a tile pins an app (`app_pins`).
+
+<!-- generated from SCHEMA, DEFAULTS and GROUPS in host/cydscreen.py and PAGE_OPTS in app/main.c -->
+| Setting (key) | Choices | Default | CYD Screen app page | Big screen | jbweb CYD page | Boards |
+|---|---|---|---|---|---|---|
+| Setup (`setup`) | Grove, USB, Grove power + Wi-Fi picture, Own power + Wi-Fi | Grove | Conn | - | Connection | both (P4: USB) |
+| Grove speed (`baud`) | Auto, 1.5 Mbaud, 2 Mbaud, 2.5 Mbaud | Auto | Conn | - | Connection | CYD (Grove) |
+| Wi-Fi network name (SSID) (`wifi_ssid`) | text, up to 32 bytes | (empty) | Conn (Wi-Fi network row) | - | Connection | both |
+| Wi-Fi password (`wifi_pass`) | text, up to 64 bytes | (empty) | Conn (Wi-Fi network row) | - | Connection | both |
+| Wi-Fi radio (`wifi_radio`) | On, Off | On | Conn | Settings | Connection | P4 |
+| Bluetooth radio (`bt_radio`) | On, Off | On | Conn | Settings | Connection | P4 |
+| SD card (`sd_mode`) | Board, cp0 drive, Off | Board | Conn | Settings | Connection | P4 |
+| Mode (`mode`) | Mirror, Extend, Swap, Apps, Off | Mirror | Pic | - | Picture | both |
+| Picture (`fill`) | 1:1, Fill screen, Zoom, Full screen | 1:1 | Pic | - | Picture | both |
+| Layout (`layout`) | Auto, Big screen, Classic | Auto | Pic | - | Picture | P4 (a CYD always gets the classic layout) |
+| Encoding (`codec`) | Auto, Lossless, JPEG | Auto | Pic | - | Picture | both (P4: over Wi-Fi only; USB sends raw pixels) |
+| JPEG quality (`quality`) | 60, 70, 80, 90 | 80 | Pic | - | Picture | both (P4: over Wi-Fi only) |
+| CYD board (`board`) | Auto, 2-USB ST7789, 2-USB ILI9341, Original, ESP32-P4 4.3in | Auto | Conn | - | Picture | both |
+| Brightness (`brightness`) | 25%, 40%, 60%, 80%, 100% | 60% | Power | - | Display | both |
+| Follow the screen (`follow_backlight`) | On, Off | On | Power | - | Display | both |
+| Key bar (`key_bar`) | Shown, Hidden | Shown | Pic | - | Display | both |
+| Status line (`status_line`) | Shown, Hidden | Shown | Pic | - | Display | both |
+| Touch keys (`keys`) | On, Off | On | Touch | - | Touch | both |
+| Touch to cp0 (`touch`) | Off, On | Off | Touch | - | Touch | both |
+| Wake on touch (`wake_touch`) | On, Off | On | Power | - | Touch | both |
+| Sleep after dark (plugged in) (`sleep_after`) | Never, 30 s, 1 min, 5 min, 15 min | 1 min | Power | - | Power | both |
+| Sleep on battery (`battery_sleep_after`) | Never, 30 s, 1 min, 5 min, 15 min | 30 s | Power | - | Power | both |
+| Screensaver (`screensaver`) | Off, Maze | Off | Power | - | Power | both |
+| On battery (`battery_brightness`) | 20%, 30%, 40%, 60% | 40% | Power | - | Power | both |
+| Battery low sleep (`battery_low`) | Off, <10%, <15%, <25% | <15% | Power | - | Power | both |
+| Accept casts (`cast_accept`) | On, Off | Off | - | Tools > Cast (the switch) | Cast card | P4 |
+
+Notes:
+
+- **Setup** says how the CYD is powered and where the picture goes. A P4 board uses **USB**; with its Wi-Fi radio on
+  and a Wi-Fi network set, the picture goes on over Wi-Fi when the cable is pulled, and back to USB bulk when it is
+  plugged in. Switching a CYD to a Wi-Fi setup checks first that it joins the network.
+- **SD card**: unmount the drive on cp0 before leaving **cp0 drive**; until then the board keeps it as a drive, and
+  board firmware updates are refused.
+- The control socket never returns the Wi-Fi password (it says only whether one is set).
+
+## The control socket
+
+The service listens on `/run/cydscreen/app.sock` (one JSON object a line in, one out; group `cydnet`). jbweb uses it;
+nothing needs it. The full list and replies are in [jbweb control socket](#jbweb-control-socket-0110) below and in
+[JBWEB.md](JBWEB.md).
+
+| Commands | Do |
+|---|---|
+| `status`, `settings`, `set` | the link, board, firmware, fps, mode, radios, SD card and cast state; every setting with its schema; change one |
+| `scan`, `ble-scan` | a Wi-Fi scan by the board; a Bluetooth LE scan (P4) |
+| `sd` | the P4's microSD card: state, filesystem, size, free space |
+| `cast-scan`, `cast-start`, `cast-stop`, `cast-resume` | Cast (P4): find VNC sources, start one (host, port, optional password), stop, resume the last |
+| `cast-accept`, `cast-approve`, `cast-forget` | Accept casts (P4): the switch; answer a cast that is asking (deny, once, always, with a password if its server asks); forget allowed devices |
+| `monitor`, `monitor-stop`, `monitor-state`, `captures`, `capture-read`, `capture-delete` | the CYD's Wi-Fi monitor and its pcap files |
+| `firmware`, `firmware-update`, `bench`, `diag` | the bundled firmware and an update over the cable; a speed test; the CYD's diagnostics |
+| `video`, `video-stop`, `video-state`, `video-pause`, `video-mute`, `video-volume`, `videos`, `sinks` | the video test |
+| `screens`, `screens-keyboard`, `screens-close`, `screens-open`, `screens-move-up`, `top-key` | Apps mode: which app is where, the keyboard, open and close apps |
+| `frame`, `touch` | what the board shows, and taps on it (jbweb's mirror) |
+
+Try it on cp0: `echo '{"cmd":"status"}' | socat - UNIX-CONNECT:/run/cydscreen/app.sock`.
+
+## Firmware for both boards
+
+Both boards' firmware is **bundled in the package** (`/usr/share/cydscreen/firmware/`): CYD firmware for the three
+CYD builds, and P4 firmware 1.2.4. There is nothing to build.
+
+- **Update**: the CYD Screen app's **Tools > Firmware** row (or jbweb's CYD page, or `cydscreen --update-firmware`)
+  sends the bundled firmware over the live cable link (Grove or USB) when the board runs older firmware. Not on
+  battery and not over Wi-Fi.
+- **First flash**: a board without our firmware is flashed over USB with `esptool` (`sudo apt install esptool`). Set
+  the **CYD board** row first. A P4 board is flashed through its **full-speed** USB-C (USB-Serial/JTAG); after that it
+  runs on the high-speed port and updates over it.
+- A package upgrade brings new firmware; the Firmware row then offers it.
 
 ## What you need
 
 - A **CardputerZero** (M5Stack) with the stock launcher (APPLaunch) and the user `pi`.
+- A **P4 big screen** (GUITION JC4880P443) and a USB-C data cable to its high-speed port: see
+  [its guide](../../hardware/jc4880p443/docs/GUIDE.md). Or:
 - A **CYD**, ESP32-2432S028. Which `platformio.ini` env fits which board:
 
   | Your board | Env |
@@ -49,7 +160,7 @@ In this README, "cp0" means the CardputerZero.
 On the CardputerZero, with the .deb from the GitHub Releases page:
 
 ```sh
-sudo apt install ./cydscreen_0.20.1_arm64.deb
+sudo apt install ./cydscreen_0.27.0_arm64.deb
 ```
 
 - The package builds the **virtual-screen module** (`cpzvfb`) for the running kernel, so the kernel headers
@@ -59,6 +170,8 @@ sudo apt install ./cydscreen_0.20.1_arm64.deb
   so log out and in again (or reboot) after the first install.
 - It installs the **CYD Screen** app into the CardputerZero's menu and a small background service (a systemd user
   unit that talks to the CYD).
+- A udev rule lets group `plugdev` open the P4 board's fast USB bulk link; the user that runs cydscreen must be in
+  `plugdev` (pi is by default). Without it the board still works over its USB serial link, more slowly.
 - The **CYD's firmware** is in the package. The app flashes it to the CYD for you (Tools page, Firmware row); there is nothing to build.
 
 ## First use
@@ -204,8 +317,8 @@ The firmware listens on USB and on Grove at once, and uses whichever link the ho
 The CYD keeps showing the CardputerZero's screen when its cable (USB or Grove) is unplugged but it still has power
 (a USB charger or power bank), and its touch keys keep working.
 
-1. In the CYD Screen app, page **Input**: **Wi-Fi network**, Enter, type the network name, Enter, its password, Enter.
-   Then **Wi-Fi fallback: On** (jbweb: CYD page, Settings, Connection). Use a network the CardputerZero is on too (its own hotspot, or the Wi-Fi it uses).
+1. In the CYD Screen app, page **Conn**: **Wi-Fi network**, Enter, type the network name, Enter, its password, Enter.
+   Then **Setup: Grove power + Wi-Fi picture** or **Own power + Wi-Fi** (jbweb: CYD page, Settings, Connection). Use a network the CardputerZero is on too (its own hotspot, or the Wi-Fi it uses).
 2. While the CYD is on a cable, the service hands it the network and a pairing token (`WIFI_SET`, once per change).
    Firmware 0.12 adds an optional last byte, `flags`; `CYD_WIFI_KEEP_OFF` (1) saves the network but leaves the radio off
    now and at boot (a cable setup: Wi-Fi activity was losing Grove serial bytes). `WIFI_INFO` then says OFF and still
@@ -217,7 +330,7 @@ The CYD keeps showing the CardputerZero's screen when its cable (USB or Grove) i
    same packets go over TCP, sent after the token. Plug a USB cable back in and the service goes back to the wire.
    If the stored address doesn't answer, it asks avahi (`avahi-resolve-host-name -4 cyd-xxxxxx.local`) when it is
    installed.
-4. **Wi-Fi fallback: Off** makes the CYD forget the network and switch its Wi-Fi off (the next time it is linked).
+4. Back to a cable setup (**Grove** or **USB**) keeps the network on the CYD but switches its Wi-Fi off; an empty network name makes it forget the network (the next time it is linked).
 
 - The Status page's Link row shows `Wi-Fi -58 dBm` while on Wi-Fi.
 - Over Wi-Fi the CYD is not put into deep sleep: nothing but a touch could wake it (no reset line, no Grove wire).
@@ -241,7 +354,7 @@ The CYD keeps showing the CardputerZero's screen when its cable (USB or Grove) i
     and writes `~/.cache/cydscreen/scan.json` (format and use for a jbweb card: [JBWEB.md](JBWEB.md)).
   - Command line, service stopped: `cydscreen --scan-wifi` prints `WIFI <bssid> <rssi> <channel> <auth> <ssid>` per
     network, strongest first, then `OK n networks`.
-- **Raw touch:** with **Touch to cp0: On** (page Input, setting `touch`), touches on the picture go to cp0 as x,y in
+- **Raw touch:** with **Touch to cp0: On** (page Touch, setting `touch`), touches on the picture go to cp0 as x,y in
   the CYD's screen coordinates (`TOUCH`, moves at most every 30 ms) instead of keys; the key bar still sends keys
   (with the bar hidden, the whole screen is picture). The service puts the last one in its status file
   (`touch_x`, `touch_y`, `touch_down`); no app uses it yet.
@@ -341,6 +454,28 @@ EXCCAUSE, u32 EXCVADDR, the task name (16 bytes), u8 backtrace depth, u8 corrupt
 - 0.18.5: cp0 Menu on the CYD runs cp0's own launcher there, so its built-in CLI, Python, Settings, SSH and games work on the CYD too.
 - 0.18.6: the keyboard works in cp0 Menu on the CYD (the slot names its keyboard the way udev does, for libinput).
 - 0.20.1: public release: licences, documentation addresses.
+- 0.21.0: `frame` and `touch` on the control socket: jbweb's mirror shows what the CYD shows, in every mode, and its taps are the touchscreen.
+- 0.22.0: Home stats for the CYD link, frame rate and uptime; reads (status, settings, frame, diag) no longer keep the CYD awake (only commands and `"use": true` do), and a **Sleep on battery** setting (default 30 s) on the Power page, while "Sleep after dark" is the plugged-in time.
+- 0.22.1: the shared CYD pages have a Settings page that a host can turn on (JumpBox's CYD tab does); the CYD Screen app is unchanged.
+- 0.22.2: the shared Settings page keeps its rows through a slow settings read and says where a setting with no choices (the SSID) is set; the CYD Screen app is unchanged.
+- 0.23.0: the GUITION JC4880P443 (ESP32-P4, 4.3" 800x480) works as a cydscreen device over USB: found as 303a:82aa, mirror at 800x480, firmware updates over the link; its firmware (1.0.1) ships in the package.
+- 0.23.1: on the P4 board the picture is scaled to its 800x480 screen (the board's 2D engine; firmware 1.0.2): fitted by default, or stretched with Picture: Fill screen; taps follow the scaling.
+- 0.24.0: on 800x480 screens (the P4 board) a new Apps-mode layout: a rail with Home, Apps, Net, Tools and Settings; Home with connections, live CPU, memory and network graphs and quick actions; a 5-across Apps grid. It is drawn natively at full resolution with pycairo and sent as raw pixels over high-speed USB (board firmware 1.0.4). A new Layout setting (Auto, Big screen, Classic). The CYD is unchanged; its next firmware build picks up cydproto.h's faster CRC (identical output) and drops the unused cyd_feed_buf.
+- 0.25.0: the P4 board's picture goes over a USB vendor bulk interface instead of its serial tty when its firmware has one (1.0.5, CAPS "bulk"; libusb via ctypes, the .deb now depends on libusb-1.0-0 and installs a udev rule for group plugdev); without libusb or permission it stays on the tty. `--bench-all` says which one it used. The P4 firmware 1.0.5 ships in the package.
+- 0.25.1: faster picture to the P4 board over USB bulk: with firmware 1.0.9 (CAPS "no_crc") that link drops cydproto's CRC both ways (USB checks every packet itself), and raw pictures are cut into packet-sized bands in one step. The CDC tty, Wi-Fi and the CYD keep their CRC. The P4 firmware 1.0.9 ships in the package.
+- 0.25.2: bundles P4 firmware 1.0.11: the board takes in pictures while it updates its panel (full 800x480 frames about 28 fps over USB bulk, from 23), and keeps the faster CRC-less session across USB suspend/resume.
+- 0.26.0: the P4 board's radios (firmware 1.1.5, CAPS "radio" / "ble_scan"). New **Wi-Fi radio** and **Bluetooth radio** settings (Connection page, big Settings page, jbweb), sent to the board on link and when changed. In the USB setup with the Wi-Fi radio on and a network set, the board joins it: when the USB cable is pulled the picture goes on over Wi-Fi (also after a restart with the cable out: the board is remembered, and its name is looked up over mDNS when its address changed, avahi's tools not needed), and back to USB bulk when it is plugged in again. A Bluetooth LE scan: `cydscreen --scan-ble [SECONDS]`, the control socket's `ble-scan`, and Tools › Bluetooth scan on the big screen (the strongest 10, with name, MAC, signal and company id). `status` says `radio` and `ble_scan`. The P4 firmware 1.1.5 ships (OTA now erases as the image arrives) in the package. The CYD is unchanged.
+- 0.26.1: the P4 board sleeps at low battery as a CYD does (firmware 1.1.8, CAPS "sleep": panel, backlight and radio co-processor off; woken by the screen coming on, a packet, or a touch), also when its picture goes over USB bulk. Before, it kept drawing full power until the CardputerZero browned out. The CYD is unchanged.
+- 0.26.2: the P4 board's microSD card (firmware 1.1.9, CAPS "sd"). The board mounts it and reports it (size, filesystem, free space): `cydscreen --sd-info`, the control socket's `sd`, `status` `sd`, and the big screen's Tools title. A new **Share SD card** setting (Connection page, only for a board that has the slot) hands the card to cp0 as a USB drive on the same cable (a mass-storage interface beside the picture link, "no medium" while not shared, so the picture never drops); the board leaves the card alone meanwhile and mounts it again when sharing ends. The CYD is unchanged.
+- 0.26.3: a P4 board unplugged while asleep is looked for again at once instead of waited on (P4 firmware 1.1.10 also tightens its sleep: the C6 always held while asleep, no stray wake key, SLEEP refused over Wi-Fi). The CYD is unchanged.
+- 0.26.4: the microSD slot can be turned off: **Share SD card** becomes **SD card** (Board, cp0 drive, Off; also on the big Settings page). Off unmounts the card, releases the slot and cuts its power, so it can be swapped. The board keeps the mode across restarts (P4 firmware 1.1.11). Leaving "cp0 drive", and a board firmware update, are refused while cp0 still has the drive mounted: the reason is logged and shown in `status`; unmount it first. The CYD is unchanged.
+- 0.26.6: bundles P4 firmware 1.1.17. Switching the radios off and on, and sleep, no longer restart the C6 (esp_hosted is never torn down once up: its 38 + 48 KB DMA pools could not be re-allocated after the SD card work, and the board crashed); a low-memory start ends as "radios failed" instead of a crash, with a 45 s watchdog. The board log survives a restart and records why it restarted. microSD: 512-byte sectors (every card was refused before), long file names, and GPT-partitioned cards. The CYD is unchanged.
+- 0.27.0: Cast (P4 firmware 1.2.0, CAPS "vnc"): a PC or phone running a VNC server shows on the board over Wi-Fi, its touch the mouse, the Cardputer's keys forwarded (Fn+Del = Ctrl+Alt+Del). Tools › Cast on the big screen (sources the board finds over mDNS, saved ones, Add host[:port] and password, Resume last, Turn Wi-Fi on), the control socket's cast-scan / cast-start / cast-stop / cast-resume, status.cast. The password is never kept on cp0; the board keeps it only when asked. The P4 firmware 1.2.4 ships in the package (1.2.1: esp_hosted buffers in PSRAM; 1.2.2: JPEG size padding, incoming-cast passwords, listening while asleep; 1.2.3: app rollback, clean USB detach before restarts, saved incoming passwords bound to the device's MAC; 1.2.4: two requests in flight or ContinuousUpdates, Wi-Fi power save off while casting, cast stats in the board log). The CYD is unchanged.
+- 0.27.0: Accept casts (P4 firmware 1.2.0, CAPS "vnc_listen"): the PC or phone starts the cast (VNC's reverse connection: droidVNC-NG "reverse connection", TightVNC "attach listening viewer", x11vnc -connect) to the board's port 5500. Setting `cast_accept` (off by default; the switch on the Cast page and jbweb's Cast card), sent to the board at link and on change. A device not allowed yet gets an approve prompt on the board (Deny / Allow this time / Always allow, 20 s, then denied); one allowed always (its address and desktop name: a convenience, not a proof of who it is) starts at once; the Cast page's Allowed devices and jbweb forget them. Control socket: cast-accept, cast-approve, cast-forget; status.cast gains `accept`, `allowed`, `incoming` and the state `asking`. Also: closing the CYD's app during a cast reports success; a Cast row that needs a password opens Add with its address; "Board Wi-Fi off" only when it is.
+- 0.27.0 (with P4 firmware 1.2.2): an incoming cast whose server asks for its VNC password (droidVNC-NG does, reverse connection or not) no longer fails: the board uses the one it saved for that address, else asks (status.cast `needs_password`; type it on the Cardputer, masked on the board's prompt, Enter allows, Esc denies; or cast-approve's new `password` and `save`, saved on the board only with "always"). The password is passed on, never logged or kept on cp0. An idle sleep with Accept casts on keeps the board's Wi-Fi and listener up (screen off only) and a cast coming in wakes it; a low-battery sleep still pauses everything. The board's JPEG fix (sizes the decoder refused; a refused JPEG now turns JPEG off for that cast instead of ending it) ships in the bundled firmware.
+- 0.27.0 (with P4 firmware 1.2.3): cast-accept and the other cast ops answer "no board linked" instead of failing when no board is linked. The bundled firmware rolls back a bad update by itself (once its bootloader is flashed over the serial port), uses a saved incoming-cast password only for an allowed device at the MAC it was saved from (never through a relay), and needs a password before Allow.
+- 0.26.5: `cydscreen --ota` (service stopped) also refuses while cp0 has the board's microSD drive mounted. P4 firmware 1.1.12: a microSD slot that failed to start is tried again (SD card setting sent again, or a re-probe at most every 5 s). The CYD is unchanged.
+- 0.25.3: bundles P4 firmware 1.0.12: a quiet USB bulk link keeps its CRC-less session (no more "bad CRC" refusals after 3 s without a picture), and a cydscreen killed mid-picture no longer leaves the board deaf to the next one until it is replugged. The host writes the USB end-of-transfer marker for full-speed packet sizes too, says "bulk" instead of a baud rate for that link, and gives up at once when the board is unplugged during the handshake. The CYD is unchanged; its next firmware build picks up the table CRC in cydproto.h (identical results).
 - 0.20.0: Home, revision 3: pick its 3 stats and 4 quick actions (hotspot, Tailscale, any app) in Menu › Customise Home; buttons look pressable, information flat; no battery gauge; pin apps (hold a tile) and sort the grid A–Z or by recent.
 - 0.19.2: Python opens on the CYD (the launcher refused an app whose command has arguments); a CYD badge marks the apps that are on the CYD only.
 - 0.19.1: an upgrade unloads the old virtual-screen module, so the new build is the one that runs.
@@ -425,7 +560,7 @@ EXCCAUSE, u32 EXCVADDR, the task name (16 bytes), u8 backtrace depth, u8 corrupt
 
 In Apps mode the CYD is a second desktop for cp0's apps. It opens on **Home** (revision 3, app 0.20): the clock and
 battery, three stats (CPU, temperature and free memory by default, each with a graph of the last 2 minutes; load and
-uptime can be picked too), one network line (Wi-Fi, Tailscale, Ethernet) and four quick actions. What you can press is a
+uptime, and since 0.22 the CYD link, its frame rate and its uptime, can be picked too), one network line (Wi-Fi, Tailscale, Ethernet) and four quick actions. What you can press is a
 raised button (a panel with an accent bar along its bottom); information is flat. The quick actions default to the
 JumpBox hotspot and Tailscale (lit while on; turning either off asks first; dim when jumpboxd isn't running) and the
 JumpBox and LinkProbe apps. Menu › **Customise Home** changes each stat and action slot (a tap steps to the next
@@ -450,7 +585,9 @@ the launcher's floor; 80 C). Missing data shows a dash, never an old value.
   stops it, except a tap on the FPS counter in its top-right corner, which sets the frame cap: 5 (default), 10,
   unlocked. It never starts while an app is open on the CYD.
 - **Screensaver** (Power page of cp0's app, and `screensaver` in the settings): `off` (default) or `maze`. With `maze`
-  the maze starts after half of "Sleep after dark" without any touch, and the CYD then sleeps as usual. With "Sleep after dark" set to Never it never starts.
+  the maze starts after half of "Sleep after dark (plugged in)" ("Sleep on battery" while cp0 runs on battery) without any touch, and the CYD then sleeps as usual. With it set to Never it never starts.
+  Only commands keep the CYD awake: reads (status, settings, frame, diag, ...) count only with `"use": true` (jbweb's CYD
+  page and the screen mirror send it; Home's and JumpBox's polls don't), so a dark CardputerZero lets the CYD sleep.
 
 Firmware 0.15.10 is the one that hides and shows the button bar with one packet (`CYD_BAR 0x18`, answered with an ACK)
 without touching the picture mode or the touch mode. On older firmware Apps mode still works, but hiding the bar
@@ -628,9 +765,10 @@ One JSON object a line in, one a line out, in order, many per connection. Every 
 
 | cmd | does |
 |---|---|
-| `status` | version, link (usb/grove/wifi/none), port, fw, fw_bundled, board, screen, fps, mode, busy (none/scan/monitor/firmware/bench), on_battery, touch, firmware (OTA progress) |
+| `status` | version, link (usb/grove/wifi/none), port, fw, fw_bundled, board, screen, fps, mode, busy (none/scan/ble-scan/monitor/firmware/bench), on_battery, touch, firmware (OTA progress), radio, ble_scan |
 | `settings` / `set` (`key`, `value`) | every setting of the app's pages with a schema (choices and the app's names); set is checked as the app's saves are and applied live. The Wi-Fi password comes back as `""` with `"set": true/false` in its schema entry |
 | `scan` | a Wi-Fi scan by the CYD on the live link; replies with the networks (up to 8 s) |
+| `ble-scan` (`seconds` 1-30, default 10) | a Bluetooth LE scan by the board (CAPS `ble_scan`, the P4); replies after it with `at` (unix time) and `devices`, strongest first: `mac` ("aa:bb:..", as written), `addr_type` (public/random), `rssi`, `company` (id or null), `name` ("" none). `status` has `radio` and `ble_scan` (true when the linked board has them); the radio switches are the settings `wifi_radio` and `bt_radio` |
 | `monitor` (`hop`, `channel`, `seconds` 10-3600, `full`), `monitor-stop`, `monitor-state` | a capture on the cable link, as from the Tools page; on setup `wifi` stored on the CYD and fetched when it is back (`state`: `stored` with `back_at`, or `lost` with `msg`) |
 | `captures`, `capture-read` (`name`, `offset`, `len` up to 65536: base64), `capture-delete` | `~/captures`; names `cyd-YYYYmmdd-HHMMSS.pcap` only |
 | `firmware`, `firmware-update` (`force`) | the bundled firmware over the live cable link (not on battery, not over Wi-Fi, not when current unless `force`); progress in `status` |
@@ -642,6 +780,8 @@ One JSON object a line in, one a line out, in order, many per connection. Every 
 | `screens` | mode Apps: `apps_mode`, `keyboard` (cp0/cyd), `top` (`app`, `id`, `frozen`: the CYD not connected), `cp0` (`app`), `apps` (`id`, `name`: the CYD's list), `error` |
 | `screens-keyboard` (`to` cp0/cyd/toggle), `screens-close` (`which` cp0/cyd/both), `screens-open` (`id`), `screens-move-up` | the keyboard to a screen; close an app (SIGTERM, SIGKILL after 3 s: unsaved work is lost; replies at once); open an app on the CYD (refused with one open there); close the cp0 app and open it on the CYD (refused when it isn't in the CYD's list) |
 | `top-key` (`code` 1-767, `value` 0/1/2) | an evdev key event to the app on the CYD |
+| `cast-scan` (`seconds` 1-10, default 3), `cast-start` (`host`, `port` default 5900, `password` optional, `save`), `cast-stop`, `cast-resume` | Cast (the P4, CAPS `vnc`): scan replies `at`, `sources` (`name`, `host`, `ip`, `port`), `saved` (`host`, `port`, `name`) and `network` (`state`, `ssid`, `ip`; no scan while not joined). Errors: `this board has no Cast`, `a cast is on: stop it first`. The password goes to the board only (kept there with `save`), never logged, saved or returned. `status` has `vnc` and `cast` (`state` idle/connecting/on/failed/asking, `why`, `reason`, `host`, `port`, `name`, `w`, `h`, `saved_pw`, `saved`; null without Cast) |
+| `cast-accept` (`on`), `cast-approve` (`answer` deny/once/always), `cast-forget` (`addr` and `name` as listed, or `all`: true) | Accept casts (the P4, CAPS `vnc_listen`): the setting `cast_accept`; the answer to an incoming cast that is `asking` (as on the board's prompt); forgetting devices allowed always (replies `allowed`). Errors: `this board can't accept casts`, `no cast is asking`, `no such device`. `status.cast` has `accept` (null when the board can't), `listening` (the board listens now: not while its Wi-Fi is down, it sleeps or it is short of memory), `allowed` (`addr`, `name`), `incoming` (the cast came in: `host` is its address, `port` 0) and the state `asking` |
 
 Try it on cp0: `echo '{"cmd":"status"}' | socat - UNIX-CONNECT:/run/cydscreen/app.sock`.
 

@@ -13,6 +13,8 @@ function loadPage({ status = { viewers: 0, max: 2, keys: true } } = {}) {
     const e = { tag, attrs, kids, hidden: "hidden" in attrs, textContent: attrs.text || "", listeners: {}, width: 0, height: 0,
       disabled: false, classList: { toggle() {} },
       addEventListener(t, f) { this.listeners[t] = f; }, append() {}, focus() {} };
+    if (tag === "canvas") Object.assign(e, { getBoundingClientRect: () => ({ left: 0, top: 0, width: 2 * e.width, height: 2 * e.height }),
+      setPointerCapture() {} });   // drawn at twice its pixels
     if (tag === "canvas") e.getContext = () => ({
       createImageData: (w, hh) => ({ width: w, height: hh, data: new Uint8ClampedArray(w * hh * 4) }),
       putImageData: (img) => drawn.push(img),
@@ -89,6 +91,27 @@ test("take control, keypad presses and releases, typed keys while focused", asyn
   assert.equal(stopped, 3);
   p.button("Release control").listeners.click();
   assert.deepEqual(sent(ws).at(-1), { control: false });
+});
+
+test("on the CYD, the controller's pointer is its touchscreen, in the picture's pixels", async () => {
+  const p = loadPage();
+  p.start();
+  const ws = p.sockets[0];
+  ws.onopen();
+  ws.onmessage(ctrl({ size: [10, 8], control: null, keys: true, apps: true, screen: "cp0" }));
+  const c = p.canvas(), at = (x, y, t = 0) => ({ clientX: x, clientY: y, timeStamp: t, pointerId: 1, type: "pointerdown", preventDefault() {} });
+  c.listeners.pointerdown(at(4, 4));   // no control: nothing
+  p.button("Take control").listeners.click();
+  ws.onmessage(ctrl({ control: "you" }));
+  c.listeners.pointerdown(at(4, 4));   // cp0 shown: nothing (its keys only)
+  ws.onmessage(ctrl({ screen: "cyd", size: [10, 8] }));
+  const n = ws.sent.length;
+  c.listeners.pointerdown(at(5, 7, 100));
+  c.listeners.pointermove({ ...at(9, 7, 110), type: "pointermove" });   // within 40 ms: skipped
+  c.listeners.pointermove({ ...at(99, 7, 200), type: "pointermove" });  // off the picture: clamped to its edge
+  c.listeners.pointerup({ ...at(99, 7, 210), type: "pointerup" });
+  c.listeners.pointerup({ ...at(1, 1, 300), type: "pointerup" });   // no touch down: nothing
+  assert.deepEqual(sent(ws).slice(n), [{ touch: [2, 3, true] }, { touch: [9, 3, true] }, { touch: [9, 3, false] }]);
 });
 
 test("keys are not sent without control", async () => {

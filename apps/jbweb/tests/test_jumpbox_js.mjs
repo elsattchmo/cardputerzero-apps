@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { boot, settle, byText } from "./dom.mjs";
 
 const text = (e) => (e.tagName === "#TEXT" ? e._text : e.all((x) => x.tagName === "#TEXT").map((x) => x._text).join(" ")).replace(/\s+/g, " ").trim();
-const net = (ssid, via, signal, age) => ({ ssid, via, signal, age });
+const net = (ssid, via, signal, age, prio = 0, extra = {}) => Object.assign({ ssid, via, signal, age, prio, auto: true }, extra);
 const WF = (o = {}) => Object.assign({
   state: "up", ssid: "Home", signal: 72, step: "idle", to: "", via: "", note: "No Tailscale: stayed on Home",
   nets: [net("Home", "-", 72, 5), net("Van", "Home", -1, 7300), net("Shed", "-", 40, -1)], ts: { state: "Running", addr: "100.64.0.2" } }, o);
@@ -14,6 +14,7 @@ const WF = (o = {}) => Object.assign({
 async function open(o = {}) {
   const posts = [];
   let cur = WF(), answers = {};
+  const aj = { wifi: { state: "idle", name: "", on: true, order_set: true, hotspot: "Pixel" }, bt: { state: "idle", name: "", on: true } };
   const post = (name, ans) => (b) => { posts.push([name, b]); return answers[name] ? answers[name](b) : ans; };
   const p = boot({ scripts: ["mod/jumpbox.js"], routes: Object.assign({
     "/api/status": { service: "up", host: "cp0" }, "/api/session": { csrf: "tok" },
@@ -25,13 +26,17 @@ async function open(o = {}) {
     "POST /api/m/jumpbox/wifi-connect": post("connect", { ok: true }),
     "POST /api/m/jumpbox/wifi-forget": post("forget", { ok: true }),
     "POST /api/m/jumpbox/wifi-via": post("via", { ok: true }),
+    "POST /api/m/jumpbox/radio": post("radio", { ok: true, note: "" }),
+    "POST /api/m/jumpbox/wifi-order": post("order", { ok: true }),
+    "POST /api/m/jumpbox/wifi-auto": post("auto", { ok: true }),
+    "POST /api/m/jumpbox/autojoin": (b) => { if (b && Object.keys(b).length) posts.push(["autojoin", b]); if (answers.autojoin) return answers.autojoin(b); if (b && "wifi" in b) aj.wifi.on = b.wifi; return aj; },
   }, o) });
   await settle();
   await p.go("#m/jumpbox");
   await settle();
   const page = p.doc.getElementById("page");
   const card = page.find((e) => e.tagName === "SECTION" && e.find((x) => x.tagName === "H2" && text(x) === "cp0's Wi-Fi"));
-  return { p, page, card, posts, answers, set: (w) => { cur = w; }, reload: async () => { await p.timers[p.timers.length - 1].f(); await settle(); } };
+  return { p, page, card, posts, answers, aj, set: (w) => { cur = w; }, reload: async () => { await p.timers[p.timers.length - 1].f(); await settle(); } };
 }
 const save = (card) => card.find((e) => e.tagName === "FORM").dispatch("submit");   // Save is the form's submit button
 const dialog = (p) => p.doc.body.find((e) => e.tagName === "DIALOG" && e.open);
@@ -227,4 +232,198 @@ test("Scan entries with control characters or bad UTF-8 are listed but can't be 
   assert.match(text(card), /Ok Net 50% Secured/);
   assert.equal((text(card).match(/can't be added from here/g) || []).length, 2);
   assert.equal(card.all((e) => e.tagName === "BUTTON" && /name/.test(text(e))).length, 0);
+});
+
+// ---- Screen tabs editor ----
+async function tabsPage({ saved = "", cyd = false, installed = cyd, edition = "public" } = {}) {   // "": jumpboxd's "-", unset
+  const posts = [];
+  let cur = saved ? saved.split(",") : [];
+  const r = await open({
+    "/api/status": { service: "up", host: "cp0", edition },
+    "/api/modules": [{ id: "jumpbox", title: "JumpBox", enabled: true, status: {} }, { id: "cyd", title: "CYD screen", enabled: true, status: cyd ? { running: true } : { running: false, installed } }],
+    "POST /api/m/jumpbox/tabs": (b) => { posts.push(b); if (b.tabs) cur = b.tabs; return { tabs: cur }; } });
+  const card = r.page.find((e) => e.tagName === "SECTION" && e.find((x) => x.tagName === "H2" && text(x) === "Screen tabs"));
+  const row = (label) => card.find((e) => /\bli\b/.test(e.attributes.class || "") && e.find((x) => x.tagName === "SPAN" && x.attributes.class === "t" && text(x) === label));
+  const box = (label) => row(label).find((e) => e.tagName === "INPUT");
+  const labels = () => card.all((e) => e.tagName === "SPAN" && e.attributes.class === "t").map(text);
+  return Object.assign(r, { tcard: card, row, box, labels, tposts: posts });
+}
+
+test("Screen tabs: the saved order with show/hide; Connect and Settings fixed; CYD and Mesh only when present", async () => {
+  const t = await tabsPage({ saved: "conn,wifi,status,settings" });
+  assert.deepEqual(t.labels(), ["Connect", "Wi-Fi", "Status", "Settings", "Ports", "Tailscale", "Join", "VLANs"]);
+  assert.deepEqual(["Connect", "Settings"].map((l) => [t.box(l).checked, t.box(l).disabled]), [[true, true], [true, true]]);
+  assert.equal(t.box("Ports").checked, false);
+  assert.ok(!t.labels().includes("CYD") && !t.labels().includes("Mesh"));
+  t.box("Ports").checked = true;
+  await t.box("Ports").dispatch("change");
+  t.box("Status").checked = false;
+  await t.box("Status").dispatch("change");
+  await t.row("Ports").find((e) => e.getAttribute("aria-label") === "Move Ports up").click();
+  assert.equal(t.row("Wi-Fi").find((e) => e.getAttribute("aria-label") === "Move Wi-Fi up").disabled, true, "nothing goes above Connect");
+  await byText(t.tcard, "button", "Save tabs").click();
+  await settle();
+  assert.deepEqual(t.tposts.pop(), { tabs: ["conn", "wifi", "ports", "settings"] });
+});
+
+test("Screen tabs: unset shows every tab here, CYD when it runs and Mesh with the add-on; saved ids stay", async () => {
+  let t = await tabsPage({ cyd: true, edition: "private" });
+  assert.deepEqual(t.labels(), ["Connect", "Status", "Ports", "Wi-Fi", "Tailscale", "Join", "VLANs", "CYD", "Settings", "Mesh"]);
+  assert.ok(t.labels().every((l) => t.box(l).checked));
+  // hiding only CYD and Mesh sends the 8 built-ins, exact (jumpboxd keeps that list, the screen shows just those)
+  t.box("CYD").checked = false;
+  t.box("Mesh").checked = false;
+  await t.box("CYD").dispatch("change");
+  await t.box("Mesh").dispatch("change");
+  await byText(t.tcard, "button", "Save tabs").click();
+  await settle();
+  assert.deepEqual(t.tposts.pop(), { tabs: ["conn", "status", "ports", "wifi", "ts", "join", "vlans", "settings"] });
+  assert.deepEqual([t.box("CYD").checked, t.box("Mesh").checked, t.box("Settings").checked], [false, false, true]);
+  assert.doesNotMatch(text(t.tcard), /every tab/);
+  t = await tabsPage({ saved: "conn,cyd,mesh,settings" });
+  assert.deepEqual(t.labels().slice(0, 4), ["Connect", "CYD", "Mesh", "Settings"]);
+  // installed but not running right now (the screen's /run/cydscreen is there): CYD is listed, and an unset save keeps it
+  t = await tabsPage({ installed: true });
+  assert.deepEqual(t.labels(), ["Connect", "Status", "Ports", "Wi-Fi", "Tailscale", "Join", "VLANs", "CYD", "Settings"]);
+  await byText(t.tcard, "button", "Save tabs").click();
+  await settle();
+  assert.deepEqual(t.tposts.pop(), { tabs: ["conn", "status", "ports", "wifi", "ts", "join", "vlans", "cyd", "settings"] });
+});
+
+test("Screen tabs: Connect and Settings are always on, even if a saved list lacks them", async () => {
+  const t = await tabsPage({ saved: "wifi,status" });
+  assert.deepEqual(["Connect", "Settings"].map((l) => [t.box(l).checked, t.box(l).disabled]), [[true, true], [true, true]]);
+  await byText(t.tcard, "button", "Save tabs").click();
+  await settle();
+  const sent = t.tposts.pop().tabs;
+  assert.ok(sent.includes("conn") && sent.includes("settings"), sent.join(","));
+});
+
+// ---- Wi-Fi radio switch and Preferred networks ----
+const PN = (o = {}) => WF(Object.assign({ nets: [net("Home", "-", 72, 5, 30), net("Van", "Home", -1, 7300, 20), net("Shed", "-", 40, -1, 10), net("Pixel", "-", -1, 100, 0)] }, o));
+const swOf = (card, label) => card.find((e) => e.tagName === "INPUT" && e.attributes.role === "switch" && e.getAttribute("aria-label") === label);
+const names = (card) => card.all((e) => e.tagName === "SPAN" && e.attributes.class === "t" && /\bli\b/.test((e.parentNode.parentNode.attributes || {}).class || "")).map((e) => text(e).replace(/ \(connected\)$/, ""));
+let pn = PN();   // what wifi-state answers in these tests
+const withWifi = (o = {}) => { pn = PN(); return open(Object.assign({ "/api/m/jumpbox/status": { service: "up", ap: 0, profiles: [], clients_list: [], wifi_radio: 1 }, "POST /api/m/jumpbox/wifi-state": () => pn }, o)); };
+const youWifi = { service: "up", host: "cp0", you: { zone: "wifi", name: "Wi-Fi" }, eth: { up: false } };
+
+test("Radio: On by default; Off over Wi-Fi alone asks first, Cancel posts nothing, OK posts radio off", async () => {
+  const w = await withWifi({ "/api/status": youWifi });
+  const sw = swOf(w.card, "Wi-Fi");
+  assert.equal(sw.checked, true);
+  sw.checked = false;
+  sw.dispatch("change");
+  await settle();
+  assert.match(text(dialog(w.p)), /You're connected over Wi-Fi: this page will stop working\. No other way in is up: the only way back is the Cardputer's screen\./);
+  await byText(dialog(w.p), "button", "Cancel").click();
+  await settle();
+  assert.equal(w.posts.filter((x) => x[0] === "radio").length, 0);
+  assert.equal(sw.checked, true, "back to on");
+  sw.checked = false;
+  sw.dispatch("change");
+  await settle();
+  const ok = byText(dialog(w.p), "button", "Turn Wi-Fi off");
+  assert.match(ok.className, /danger/);
+  await ok.click();
+  await settle();
+  assert.deepEqual(w.posts.filter((x) => x[0] === "radio"), [["radio", { radio: "wifi", on: false }]]);
+});
+
+test("Radio: no risk means no question; the note shows; off shows 'Wi-Fi is off' with Turn on and no list", async () => {
+  const w = await withWifi({
+    "/api/m/jumpbox/status": { service: "up", ap: 0, profiles: [], clients_list: [], wifi_radio: 0 } });
+  assert.match(text(w.card), /Wi-Fi is off/);
+  assert.equal(names(w.card).length, 0);
+  assert.equal(swOf(w.card, "Wi-Fi").checked, false);
+  await byText(w.card, "button", "Turn on").click();
+  await settle();
+  assert.deepEqual(w.posts.filter((x) => x[0] === "radio"), [["radio", { radio: "wifi", on: true }]]);
+  const w2 = await withWifi();
+  w2.answers.radio = () => ({ ok: true, note: "the hotspot is off too" });
+  const sw = swOf(w2.card, "Wi-Fi");
+  sw.checked = false;
+  sw.dispatch("change");
+  await settle();
+  assert.equal(dialog(w2.p), undefined);
+  assert.deepEqual(w2.posts.filter((x) => x[0] === "radio"), [["radio", { radio: "wifi", on: false }]]);
+  assert.match(text(w2.p.doc.body), /the hotspot is off too/);
+});
+
+test("Preferred networks: rows in priority order, hotspot placed by Uplink order, via rows' Auto-join disabled", async () => {
+  const w = await withWifi();
+  assert.match(text(w.card), /Preferred networks/);
+  assert.deepEqual(names(w.card), ["Home", "Van", "Shed", "Pixel"]);
+  assert.equal(rowOf(w.card, "Pixel").all((e) => e.tagName === "BUTTON" && /^Move/.test(e.getAttribute("aria-label") || "")).length, 0);
+  assert.match(text(rowOf(w.card, "Pixel")), /placed by Uplink order/);
+  assert.equal(rowOf(w.card, "Home").find((e) => e.getAttribute("aria-label") === "Move Home up").disabled, true);
+  assert.equal(swOf(w.card, "Auto-join Van").disabled, true);
+  assert.match(text(rowOf(w.card, "Van")), /joins through Home: connect by hand/);
+  assert.equal(swOf(w.card, "Auto-join Shed").disabled, false);
+  assert.equal(swOf(w.card, "Auto-join Shed").checked, true);
+  assert.doesNotMatch(text(w.card), /No order set/);
+  w.aj.wifi.order_set = false;
+  await w.reload();
+  assert.match(text(w.card), /No order set: NetworkManager's own choice/);
+});
+
+test("Preferred networks: Move up saves the full list minus the hotspot at once; Auto-join and the master switch post", async () => {
+  const w = await withWifi();
+  await rowOf(w.card, "Van").find((e) => e.getAttribute("aria-label") === "Move Van up").click();
+  await settle();
+  assert.deepEqual(w.posts.filter((x) => x[0] === "order"), [["order", { ssids: ["Van", "Home", "Shed"] }]]);
+  await rowOf(w.card, "Shed").find((e) => e.getAttribute("aria-label") === "Move Shed up").click();
+  await settle();
+  assert.deepEqual(w.posts.filter((x) => x[0] === "order")[1], ["order", { ssids: ["Home", "Shed", "Van"] }]);
+  const sh = swOf(w.card, "Auto-join Shed");
+  sh.checked = false;
+  sh.dispatch("change");
+  await settle();
+  assert.deepEqual(w.posts.filter((x) => x[0] === "auto"), [["auto", { ssid: "Shed", on: false }]]);
+  const m = swOf(w.card, "Auto-join preferred networks");
+  m.checked = false;
+  m.dispatch("change");
+  await settle();
+  assert.deepEqual(w.posts.filter((x) => x[0] === "autojoin").pop(), ["autojoin", { wifi: false }]);
+});
+
+test("Preferred networks: a refused order shows jbweb's words; the state line follows autojoin; SSIDs stay text", async () => {
+  const w = await withWifi({ "POST /api/m/jumpbox/wifi-order": { status: 400, body: { err: "too many long network names to save at once" } } });
+  await rowOf(w.card, "Van").find((e) => e.getAttribute("aria-label") === "Move Van up").click();
+  await settle();
+  assert.match(text(w.p.doc.body), /too many long network names to save at once/);
+  const states = [[{ state: "joining", name: "Shed" }, "Joining Shed…"], [{ state: "waiting" }, "Waiting: the link is in use"], [{ state: "off" }, "Off"],
+    [{ state: "no-order" }, "No order set: NetworkManager's own choice"], [{ state: "idle" }, "Idle"], [{ state: "radio-off" }, "Wi-Fi is off"]];
+  for (const [s, t] of states) { Object.assign(w.aj.wifi, s); await w.reload(); assert.ok(text(w.card).includes(t), t); }
+  pn = (PN({ nets: [net("<img src=x onerror=alert(1)>", "-", 50, 5, 5)] }));
+  await w.reload();
+  assert.equal(w.card.all((e) => e.tagName === "IMG").length, 0);
+  assert.match(text(w.card), /<img src=x onerror=alert\(1\)>/);
+});
+
+test("A failed row switch (409) comes back: Auto-join is re-enabled and unchecked-back; so is the via select", async () => {
+  const w = await withWifi();
+  w.answers.auto = () => ({ status: 409, body: { err: "joins through Home: connect by hand" } });
+  const sh = swOf(w.card, "Auto-join Shed");
+  sh.checked = false;
+  await sh.dispatch("change");
+  await settle();
+  const again = swOf(w.card, "Auto-join Shed");
+  assert.deepEqual([again.checked, again.disabled], [true, false]);
+  assert.match(text(w.p.doc.body), /connect by hand/);
+  w.answers.via = () => ({ status: 409, body: { err: "busy connecting: wait" } });
+  const sel = rowOf(w.card, "Shed").find((e) => e.tagName === "SELECT");
+  sel.value = "Van";
+  await sel.dispatch("change");
+  await settle();
+  const sel2 = rowOf(w.card, "Shed").find((e) => e.tagName === "SELECT");
+  assert.deepEqual([sel2.value, sel2.disabled], ["", false]);
+});
+
+test("The order note shows only while auto-join can act (idle, joining, waiting), not for Off", async () => {
+  const w = await withWifi();
+  w.aj.wifi.order_set = false;
+  for (const [s, note] of [["off", false], ["idle", true], ["joining", true], ["waiting", true]]) {
+    w.aj.wifi.state = s; w.aj.wifi.name = "Shed"; await w.reload();
+    assert.equal(/· No order set/.test(text(w.card)), note, s);
+  }
 });

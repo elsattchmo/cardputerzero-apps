@@ -1,0 +1,44 @@
+{
+	"ControlURL": "https://controlplane.tailscale.com",
+	"RouteAll": true,
+	"ExitNodeID": "nExample4CNTRL",
+	"ExitNodeIP": "",
+	"AutoExitNode": "",
+	"InternalExitNodePrior": "",
+	"ExitNodeAllowLANAccess": false,
+	"CorpDNS": false,
+	"RunSSH": false,
+	"RunWebClient": false,
+	"WantRunning": true,
+	"LoggedOut": false,
+	"ShieldsUp": false,
+	"AdvertiseTags": null,
+	"Hostname": "cp0",
+	"NotepadURLs": false,
+	"AdvertiseRoutes": [
+		"192.0.2.0/24"
+	],
+	"AdvertiseServices": null,
+	"NoSNAT": false,
+	"NoStatefulFiltering": true,
+	"NetfilterMode": 2,
+	"AutoUpdate": {
+		"Check": true,
+		"Apply": null
+	},
+	"AppConnector": {
+		"Advertise": false
+	},
+	"PostureChecking": false,
+	"NetfilterKind": "",
+	"DriveShares": null,
+	"RelayServerPort": null,
+	"AllowSingleHosts": true,
+	"Config": {
+		"PrivateMachineKey": "privkey:0000000000000000000000000000000000000000000000000000000000000000",
+		"PrivateNodeKey": "privkey:0000000000000000000000000000000000000000000000000000000000000000",
+		"OldPrivateNodeKey": "privkey:0000000000000000000000000000000000000000000000000000000000000000",
+		"Provider": "",
+		"LoginName": "user@example.com"
+	}
+}

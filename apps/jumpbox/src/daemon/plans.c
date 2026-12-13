@@ -110,7 +110,7 @@ int jb_plan_arp_ignore_on(const char *dev, nc_step_t *out, int max)
     /* no '.': sysctl reads it as '/', so "all..x" would reach conf/all */
     if (!ifname_ok(dev) || strchr(dev, '.') || !strcmp(dev, "all") || !strcmp(dev, "default") || !(a = next(out, &n, max)) ||
         nc_cmd_set(&a->do_, "sysctl -w net.ipv4.conf.%s.arp_ignore=1", dev) ||
-        nc_cmd_set(&a->undo, "sysctl -w net.ipv4.conf.%s.arp_ignore=0", dev))
+        nc_cmd_set(&a->undo, "sysctl -e -w net.ipv4.conf.%s.arp_ignore=0", dev))   /* -e: eth0 is gone in USB device mode, and the setting with it */
         return -1;
     a->undo_valid = 1;
     return n;
@@ -154,33 +154,35 @@ static void put_set(text_t *o, const char *const *v, int n, const char *a, const
     put(o, " }");
 }
 
-int jb_nft_ruleset(const jb_settings_t *s, const char *wired_dev, const char *station_dev, const char *uplink_dev,
+int jb_nft_ruleset(const jb_settings_t *s, const char *wired_dev, const char *station_dev, const char *const *up_devs, int n_up,
                    const char *const *vlan_devs, int n, char *buf, size_t bn)
 {
     char gw[24];   /* subnet goes into the ruleset: digits, dots and a slash only, and must parse */
-    if (!ifname_ok(wired_dev) || !ifname_ok(station_dev) || (uplink_dev && !ifname_ok(uplink_dev)) || n < 0 || !bn ||
+    const char *out[LAN_MAX_PROFILES + 4];   /* where ap0 may forward: the VLANs, then the uplinks */
+    if (!ifname_ok(wired_dev) || !ifname_ok(station_dev) || n < 0 || n > LAN_MAX_PROFILES || n_up < 0 || n_up > 4 || !bn ||
         strspn(s->subnet, "0123456789./") != strlen(s->subnet) || gateway(s->subnet, gw, sizeof gw))
         return -1;
-    for (int i = 0; i < n; i++)
-        if (!ifname_ok(vlan_devs[i])) return -1;
-    /* uplink only with passthrough: without NAT, client packets must not leave unmasqueraded */
-    const char *up = s->internet_passthrough ? uplink_dev : NULL;
+    for (int i = 0; i < n + n_up; i++)
+        if (!ifname_ok(out[i] = i < n ? vlan_devs[i] : up_devs[i - n])) return -1;
+    /* uplinks only with passthrough: without NAT, client packets must not leave unmasqueraded */
+    int nu = s->internet_passthrough ? n_up : 0;
     text_t o = { buf, bn, 0, 0 };
     /* create-then-delete makes `nft -f` an atomic replace whether or not the table exists.
      * Base chains keep policy accept: a drop policy would also drop forwarding other tables allow (Tailscale). */
     put(&o, "table inet jumpbox\ndelete table inet jumpbox\ntable inet jumpbox {\n"
             "\tchain forward {\n\t\ttype filter hook forward priority 0; policy accept;\n"
             "\t\tct state established,related accept\n\t\tct state invalid drop\n\t\tiifname ");
-    /* nothing new forwarded from VLANs, wired or station (to ap0 or between them): not an open router.
-     * Tailscale enters on tailscale0, and its replies are established. */
-    put_set(&o, vlan_devs, n, wired_dev, station_dev);
-    put(&o, " ct state new drop\n");
+    /* nothing new forwarded from VLANs, wired, station or any uplink (to ap0 or between them): not an open router.
+     * Every bnep* too: the phone-bt tether whatever its number. jbweb-btd's NAP ports are bridged, so what
+     * they forward arrives as pan0 and is not matched here. Tailscale enters on tailscale0; its replies are established. */
+    put_set(&o, out, n + n_up, wired_dev, station_dev);
+    put(&o, " ct state new drop\n\t\tiifname \"bnep*\" ct state new drop\n");
     for (int i = 0; i < n; i++) put(&o, "\t\tiifname \"ap0\" oifname \"%s\" accept\n", vlan_devs[i]);
-    if (up) put(&o, "\t\tiifname \"ap0\" oifname \"%s\" accept\n", up);
+    for (int i = 0; i < nu; i++) put(&o, "\t\tiifname \"ap0\" oifname \"%s\" accept\n", up_devs[i]);
     /* explicit: NM's shared mode forwards and NATs the hotspot on its own */
-    if (n || up) {
+    if (n || nu) {
         put(&o, "\t\tiifname \"ap0\" oifname != ");
-        put_set(&o, vlan_devs, n, up, NULL);
+        put_set(&o, out, n + nu, NULL, NULL);
         put(&o, " drop\n");
     } else {
         put(&o, "\t\tiifname \"ap0\" drop\n");
@@ -188,7 +190,7 @@ int jb_nft_ruleset(const jb_settings_t *s, const char *wired_dev, const char *st
     put(&o, "\t}\n\tchain postrouting {\n\t\ttype nat hook postrouting priority 100; policy accept;\n");
     /* only hotspot clients are NATed */
     for (int i = 0; i < n; i++) put(&o, "\t\tip saddr %s oifname \"%s\" masquerade\n", s->subnet, vlan_devs[i]);
-    if (up) put(&o, "\t\tip saddr %s oifname \"%s\" masquerade\n", s->subnet, up);
+    for (int i = 0; i < nu; i++) put(&o, "\t\tip saddr %s oifname \"%s\" masquerade\n", s->subnet, up_devs[i]);
     /* no input chain: what reaches the device is the always-on guard's job (guard.c, table inet cp0_guard), so
      * the hotspot can never open (or close) a port the guard decides */
     put(&o, "\t}\n}\n");
@@ -205,6 +207,9 @@ int jb_undo_line_ok(const char *line)
     static const char arp[] = "sysctl -w net.ipv4.conf.", arp_end[] = ".arp_ignore=0";
     for (size_t i = 0; i < sizeof own / sizeof *own; i++)
         if (!strcmp(line, own[i])) return 1;
+    char plain[96];   /* the plan's "sysctl -e -w" (since 0.8.5) checked as the older "sysctl -w" a state file may hold */
+    if (!strncmp(line, "sysctl -e -w ", 13) && snprintf(plain, sizeof plain, "sysctl -w %s", line + 13) < (int)sizeof plain)
+        line = plain;
     size_t l = strlen(line);
     if (!strncmp(line, arp, sizeof arp - 1) && l > sizeof arp + sizeof arp_end - 2 &&
         !strcmp(line + l - (sizeof arp_end - 1), arp_end)) {

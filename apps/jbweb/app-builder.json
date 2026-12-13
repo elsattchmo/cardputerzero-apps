@@ -2,7 +2,7 @@
   "app_name": "JumpBox Web",
   "package_name": "jbweb",
   "bin_name": "jbweb",
-  "version": "0.10.0",
+  "version": "0.16.0",
   "description": "A phone-friendly web hub for the CardputerZero and its JumpBox hotspot",
 
   "store": {

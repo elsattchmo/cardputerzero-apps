@@ -130,11 +130,212 @@ static void test_overlap(void)
     CHECK_STR(msg, "198.51.100.0/24 already on VLAN native");
 }
 
+static void test_tabs_parse(void)
+{
+    char o[96];
+    CHECK(jb_tabs_parse("status,bogus,wifi", o, sizeof o) == 0);
+    CHECK_STR(o, "conn,status,wifi,settings");
+    jb_tabs_parse("settings,conn,ts,ts", o, sizeof o);
+    CHECK_STR(o, "conn,settings,ts");
+    jb_tabs_parse("", o, sizeof o);
+    CHECK_STR(o, "");   /* empty = unset (every available tab) */
+    jb_tabs_parse("-,bogus", o, sizeof o);
+    CHECK_STR(o, "");
+    jb_tabs_parse(JB_TAB_IDS, o, sizeof o);
+    CHECK_STR(o, JB_TAB_IDS);   /* the 8 built-ins alone: kept exact, not unset */
+    jb_tabs_parse("cyd,mesh", o, sizeof o);
+    CHECK_STR(o, "conn,cyd,mesh,settings");
+    jb_tabs_parse(" WiFi ,\tTS", o, sizeof o);
+    CHECK_STR(o, "conn,wifi,ts,settings");
+    {   /* the file: round trip (set and unset), and a file without tabs= is unset */
+        jb_settings_t b; char buf[1024];
+        const uint8_t mac[6] = { 1, 2, 3, 4, 5, 6 };
+        jb_settings_default(&b, mac);
+        CHECK_STR(b.tabs, "");
+        CHECK(jb_settings_format(&b, buf, sizeof buf) > 0);
+        jb_settings_default(&s, mac);
+        CHECK(jb_settings_set(&s, "tabs", "ts", err, sizeof err) == 0);
+        CHECK(jb_settings_parse(buf, &s, err, sizeof err) == 0);
+        CHECK_STR(s.tabs, "");
+        CHECK(jb_settings_set(&b, "tabs", "mesh,cyd", err, sizeof err) == 0);
+        CHECK_STR(b.tabs, "conn,mesh,cyd,settings");
+        CHECK(jb_settings_format(&b, buf, sizeof buf) > 0);
+        jb_settings_default(&s, mac);
+        CHECK(jb_settings_parse(buf, &s, err, sizeof err) == 0);
+        CHECK_STR(s.tabs, "conn,mesh,cyd,settings");
+        jb_settings_default(&s, mac);
+        CHECK(jb_settings_parse("ssid=Zed\n", &s, err, sizeof err) == 0);
+        CHECK_STR(s.tabs, "");
+    }
+}
+
+static void test_uplink_order_parse(void)
+{
+    char o[64];
+    CHECK(jb_uplink_order_parse(" WiFi, ethernet,wifi,bogus", o, sizeof o) == 0);
+    CHECK_STR(o, "wifi,ethernet");
+    CHECK(jb_uplink_order_parse("", o, sizeof o) == 0);
+    CHECK_STR(o, JB_UPLINK_IDS);
+    CHECK(jb_uplink_order_parse(",,bogus", o, sizeof o) == 0);
+    CHECK_STR(o, JB_UPLINK_IDS);
+    CHECK(jb_uplink_order_parse("\twifi\t,\tphone-bt ", o, sizeof o) == 0);
+    CHECK_STR(o, "wifi,phone-bt");
+    CHECK(jb_uplink_order_parse("phone-bt", o, sizeof o) == 0);
+    CHECK_STR(o, "phone-bt");
+    CHECK(jb_uplink_order_parse("phone-bt,phone-hotspot,phone-bt", o, sizeof o) == 0);
+    CHECK_STR(o, "phone-bt,phone-hotspot");
+    CHECK(set("uplink_order", "WIFI , nope") == 0);
+    CHECK_STR(s.uplink_order, "wifi");
+}
+
+static void test_settings_migrate_uplink(void)
+{
+    const uint8_t mac[6] = { 0 };
+    jb_settings_t a;
+    jb_settings_default(&a, mac);
+    CHECK(jb_settings_parse("uplink=wired\n", &a, err, sizeof err) == 0);
+    CHECK_STR(a.uplink_order, "ethernet");
+    CHECK(jb_settings_parse("uplink=wifi\n", &a, err, sizeof err) == 0);
+    CHECK_STR(a.uplink_order, "wifi");
+    CHECK(jb_settings_parse("uplink=auto\n", &a, err, sizeof err) == 0);
+    CHECK_STR(a.uplink_order, JB_UPLINK_IDS);
+    CHECK(jb_settings_parse("uplink=wired\nuplink_order=wifi,ethernet\n", &a, err, sizeof err) == 0);
+    CHECK_STR(a.uplink_order, "wifi,ethernet");   /* a file with the key keeps it */
+    CHECK(jb_settings_parse("ssid=Q\n", &a, err, sizeof err) == 0);
+    CHECK_STR(a.uplink_order, "wifi,ethernet");   /* no uplink either: untouched */
+}
+
+static void test_settings_ranges(void)
+{
+    const uint8_t mac[6] = { 0 };
+    jb_settings_default(&s, mac);
+    CHECK(s.autofind == 1 && s.autofind_every == 60 && s.autofind_preempt == 0 && s.setup_done == 0);
+    CHECK_STR(s.phone_bt, ""); CHECK_STR(s.phone_hotspot, "");
+    CHECK(set("autofind_every", "10") == -1 && set("autofind_every", "601") == -1 && s.autofind_every == 60);
+    CHECK(set("autofind_every", "30") == 0 && set("autofind_every", "600") == 0 && s.autofind_every == 600);
+    CHECK(set("autofind", "2") == -1 && set("autofind", "0") == 0 && s.autofind == 0);
+    CHECK(set("autofind_preempt", "1") == 0 && s.autofind_preempt == 1 && s.autofind == 0);
+    CHECK(set("setup_done", "1") == 0 && s.setup_done == 1 && s.autofind_preempt == 1);
+    CHECK(set("phone_bt", "zz") == -1 && set("phone_bt", "AA:BB:CC:DD:EE:F") == -1);
+    CHECK(set("phone_bt", "AA:BB:CC:DD:EE:FF") == 0);
+    CHECK_STR(s.phone_bt, "aa:bb:cc:dd:ee:ff");
+    CHECK(set("phone_bt", "AA-BB-CC-DD-EE-FF") == -1);
+    CHECK_STR(s.phone_bt, "aa:bb:cc:dd:ee:ff");   /* untouched on error */
+    CHECK(set("phone_bt", "") == 0 && !s.phone_bt[0]);
+    CHECK(set("phone_hotspot", "not-a-uuid") == -1);
+    CHECK(set("phone_hotspot", "12345678-1234-1234-1234-12345678901g") == -1);
+    CHECK(set("phone_hotspot", "12345678-1234-1234-1234-123456789ABC") == 0);
+    CHECK_STR(s.phone_hotspot, "12345678-1234-1234-1234-123456789abc");
+    CHECK(set("phone_hotspot", "") == 0 && !s.phone_hotspot[0]);
+    {   /* bad file lines: "line N" error, settings untouched */
+        jb_settings_t b = s, keep = s;
+        CHECK(jb_settings_parse("ssid=Zed\nphone_bt=zz\n", &b, err, sizeof err) == -1);
+        CHECK(strncmp(err, "line 2:", 7) == 0 && !memcmp(&b, &keep, sizeof b));
+        CHECK(jb_settings_parse("# c\nphone_hotspot=nope\n", &b, err, sizeof err) == -1);
+        CHECK(strncmp(err, "line 2:", 7) == 0 && !memcmp(&b, &keep, sizeof b));
+    }
+    {   /* round trip */
+        jb_settings_t b; char buf[1024];
+        set("phone_bt", "aa:bb:cc:dd:ee:ff"); set("uplink_order", "phone-bt,wifi"); set("setup_done", "1");
+        CHECK(jb_settings_format(&s, buf, sizeof buf) > 0);
+        jb_settings_default(&b, mac);
+        CHECK(jb_settings_parse(buf, &b, err, sizeof err) == 0);
+        CHECK_STR(b.uplink_order, "phone-bt,wifi"); CHECK_STR(b.phone_bt, "aa:bb:cc:dd:ee:ff");
+        CHECK(b.setup_done == 1 && b.autofind_every == 600);
+    }
+}
+
+static void test_radio_settings(void)
+{
+    const uint8_t mac[6] = { 1, 2, 3, 4, 5, 6 };
+    jb_settings_t b;
+    char buf[1024];
+    jb_settings_default(&s, mac);
+    CHECK(s.wifi_radio == 1 && s.bt_radio == 1);
+    CHECK(set("bt_radio", "off") == 0 && s.bt_radio == 0 && s.wifi_radio == 1);
+    CHECK(set("wifi_radio", "0") == 0 && s.wifi_radio == 0);
+    CHECK(set("wifi_radio", "2") == -1);
+    CHECK(jb_settings_format(&s, buf, sizeof buf) > 0);
+    CHECK(strstr(buf, "\ntabs=\nwifi_radio=0\nbt_radio=0\n") != NULL);
+    jb_settings_default(&b, mac);
+    CHECK(jb_settings_parse(buf, &b, err, sizeof err) == 0 && b.wifi_radio == 0 && b.bt_radio == 0);
+    jb_settings_default(&b, mac);
+    CHECK(jb_settings_parse("ssid=Zed\n", &b, err, sizeof err) == 0 && b.wifi_radio == 1 && b.bt_radio == 1);
+}
+
+/* the preferred Wi-Fi order: up to 16 NetworkManager uuids, top first; "" unset. Auto-join on by default */
+static void test_wifi_order_settings(void)
+{
+    const uint8_t mac[6] = { 1, 2, 3, 4, 5, 6 };
+    jb_settings_t b;
+    char buf[2048], list[17 * 37 + 1] = "";
+    jb_settings_default(&s, mac);
+    CHECK_STR(s.wifi_order, "");
+    CHECK(s.wifi_autojoin == 1);
+    CHECK(set("wifi_order", "AAAAAAAA-1111-4222-8333-944455556666,0b4c3c1e-1111-4222-8333-944455556667") == 0);
+    CHECK_STR(s.wifi_order, "aaaaaaaa-1111-4222-8333-944455556666,0b4c3c1e-1111-4222-8333-944455556667");
+    CHECK(set("wifi_order", "not-a-uuid") == -1);
+    CHECK(set("wifi_order", "aaaaaaaa-1111-4222-8333-944455556666,") == -1);
+    for (int i = 0; i < 17; i++)
+        snprintf(list + strlen(list), sizeof list - strlen(list), "%saaaaaaaa-1111-4222-8333-9444555566%02d", i ? "," : "", i);
+    CHECK(set("wifi_order", list) == -1);   /* 17 */
+    *strrchr(list, ',') = 0;
+    CHECK(set("wifi_order", list) == 0 && !strcmp(s.wifi_order, list));   /* 16: a 600-byte line */
+    CHECK(set("wifi_autojoin", "2") == -1);
+    CHECK(set("wifi_autojoin", "0") == 0 && s.wifi_autojoin == 0);
+    CHECK(jb_settings_format(&s, buf, sizeof buf) > 0);
+    CHECK(strstr(buf, "\nbt_radio=1\nwifi_order=aaaaaaaa-1111-4222-8333-944455556600,") != NULL);
+    CHECK(strstr(buf, "\nwifi_autojoin=0\n") != NULL);
+    jb_settings_default(&b, mac);
+    CHECK(jb_settings_parse(buf, &b, err, sizeof err) == 0 && !strcmp(b.wifi_order, list) && b.wifi_autojoin == 0);
+    CHECK(set("wifi_order", "") == 0 && !s.wifi_order[0]);
+}
+
+/* preferred phones: "mac:0|1,..." up to 8, a repeated MAC dropped; the old autofind and phone_bt migrate */
+static void test_bt_pref_settings(void)
+{
+    const uint8_t mac[6] = { 1, 2, 3, 4, 5, 6 };
+    jb_settings_t b;
+    char buf[2048], list[8 * 20 + 20] = "";
+    jb_settings_default(&s, mac);
+    CHECK_STR(s.bt_pref, "");
+    CHECK(s.bt_autojoin == 1);
+    CHECK(set("bt_pref", "AA:BB:CC:DD:EE:FF:1,11:22:33:44:55:66:0,aa:bb:cc:dd:ee:ff:0") == 0);
+    CHECK_STR(s.bt_pref, "aa:bb:cc:dd:ee:ff:1,11:22:33:44:55:66:0");   /* the repeat dropped */
+    CHECK(set("bt_pref", "aa:bb:cc:dd:ee:ff:2") == -1 && set("bt_pref", "aa:bb:cc:dd:ee:ff") == -1);
+    CHECK(set("bt_pref", "aa:bb:cc:dd:ee:ff:1,") == -1);
+    for (int i = 0; i < 9; i++)
+        snprintf(list + strlen(list), sizeof list - strlen(list), "%s00:00:00:00:00:0%d:1", i ? "," : "", i);
+    CHECK(set("bt_pref", list) == -1);   /* a 9th */
+    *strrchr(list, ',') = 0;
+    CHECK(set("bt_pref", list) == 0 && !strcmp(s.bt_pref, list));
+    CHECK(set("bt_autojoin", "2") == -1 && set("bt_autojoin", "0") == 0 && s.bt_autojoin == 0);
+    CHECK(jb_settings_format(&s, buf, sizeof buf) > 0 && strstr(buf, "\nbt_autojoin=0\n") != NULL);
+    jb_settings_default(&b, mac);
+    CHECK(jb_settings_parse(buf, &b, err, sizeof err) == 0 && !strcmp(b.bt_pref, list) && b.bt_autojoin == 0);
+    /* an old file: bt_autojoin follows autofind, the phone becomes the one preferred phone */
+    jb_settings_default(&b, mac);
+    CHECK(jb_settings_load("autofind=0\nphone_bt=AA:BB:CC:DD:EE:FF\n", &b, err, sizeof err) == 0);
+    CHECK(b.bt_autojoin == 0 && !strcmp(b.bt_pref, "aa:bb:cc:dd:ee:ff:1"));
+    jb_settings_default(&b, mac);
+    CHECK(jb_settings_load("autofind=0\nbt_autojoin=1\nphone_bt=aa:bb:cc:dd:ee:ff\nbt_pref=\n", &b, err, sizeof err) == 0);
+    CHECK(b.bt_autojoin == 1 && !b.bt_pref[0]);   /* the new keys win */
+    jb_settings_default(&b, mac);
+    CHECK(jb_settings_load("ssid=Zed\n", &b, err, sizeof err) == 0 && b.bt_autojoin == 1 && !b.bt_pref[0]);
+    /* an import parses line by line over the live settings: no migration, absent keys keep their value */
+    jb_settings_default(&b, mac);
+    CHECK(jb_settings_parse("bt_autojoin=0\n", &b, err, sizeof err) == 0 && jb_settings_parse("ssid=Zed\n", &b, err, sizeof err) == 0);
+    CHECK(b.bt_autojoin == 0);
+    CHECK(jb_settings_parse("bt_pref=aa:bb:cc:dd:ee:ff:1,11:22:33:44:55:66:0\n", &b, err, sizeof err) == 0);
+    CHECK(jb_settings_parse("phone_bt=77:88:99:aa:bb:cc\n", &b, err, sizeof err) == 0);
+    CHECK_STR(b.bt_pref, "aa:bb:cc:dd:ee:ff:1,11:22:33:44:55:66:0");
+}
+
 static void test_settings_roundtrip(void)
 {
     const uint8_t mac[6] = { 0, 0, 0, 0, 0x12, 0x34 };
     jb_settings_t a, b;
-    char buf[512], buf2[512];
+    char buf[1024], buf2[1024];
     jb_settings_default(&a, mac);
     strcpy(a.psk, "A.b_c/d:e=f-9");
     a.uplink = JB_UPLINK_WIRED; a.tailscale = 1; a.idle_off_min = 0; a.screen_timeout = 120;
@@ -197,6 +398,13 @@ int main(void)
     test_psk_rules();
     test_set_validation();
     test_overlap();
+    test_uplink_order_parse();
+    test_tabs_parse();
+    test_settings_migrate_uplink();
+    test_settings_ranges();
+    test_radio_settings();
+    test_wifi_order_settings();
+    test_bt_pref_settings();
     test_settings_roundtrip();
     test_last_roundtrip();
     if (failures) { printf("%d failure(s)\n", failures); return 1; }

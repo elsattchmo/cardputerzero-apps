@@ -22,6 +22,7 @@ from test_cydscreen import FakeCYD, FakePort, Source, cz, frame, linked_cyd  # n
 from test_video import FFMPEG, tool, wait_for  # noqa: E402
 
 import cydbar  # noqa: E402
+import cydbig  # noqa: E402
 import cydhome  # noqa: E402
 import cydtop  # noqa: E402
 import cydvideo  # noqa: E402
@@ -442,6 +443,42 @@ class Apps(unittest.TestCase):
         with open(self.svc.cfg.path) as f:
             self.assertIn("app_pins=notes", f.read())   # kept in settings.conf
 
+    def test_battery_caps_home_not_video(self):
+        self.apps()
+        top, m = self.svc.top, self.m
+        base = (m.period, m.fast_period)
+        top.home.hud = {"battery": 50, "charging": False}
+        self.svc.frame_cap(m)
+        self.assertEqual((m.period, m.fast_period), base)   # a CYD (HomeSource) keeps today's rates
+        if not cydbig.available():
+            return
+        top.set_screen(800, 480, "auto")
+        self.assertIsInstance(top.home, cydbig.BigSource)
+        top.home.hud = {"battery": 50, "charging": False}
+        self.svc.frame_cap(m)
+        self.assertGreaterEqual(min(m.period, m.fast_period), 0.2)   # Home, menus and apps: at most 5 fps
+        top.home.hud["charging"] = True
+        self.svc.frame_cap(m)
+        self.assertEqual((m.period, m.fast_period), base)
+        top.home.hud["charging"] = False
+        with mock.patch.object(self.svc.ctl, "vsrc", object()):   # a video keeps its own rate
+            self.svc.frame_cap(m)
+            self.assertEqual((m.period, m.fast_period), base)
+        top.home.view = "maze"   # and so does the maze
+        self.svc.frame_cap(m)
+        self.assertEqual((m.period, m.fast_period), base)
+
+    def test_scan_label_only_on_the_big_screen(self):
+        self.apps()
+        top = self.svc.top
+        self.svc.on_scan(0, None)   # a failed scan (nothing written)
+        self.assertIsNone(top.src.label)   # the CYD's screen as today
+        if not cydbig.available():
+            return
+        top.set_screen(800, 480, "auto")
+        self.svc.on_scan(0, None)
+        self.assertEqual(top.src.label, "Wi-Fi scan failed")
+
     # ---- the slot ----
     def test_apps_mode_starts_and_stops_slot(self):
         self.apps()
@@ -692,7 +729,7 @@ class Apps(unittest.TestCase):
         m = types.SimpleNamespace(last_change=1000.0, link=types.SimpleNamespace(
             request=lambda cmd, data=b"", *a: sent.append((cmd, data))), info=self.m.info, view_h=0, src=None,
             screen_to_source=self.m.screen_to_source, set_source=self.m.set_source, set_fill=self.m.set_fill,
-            set_status=self.m.set_status, zoom=False, vh=170)
+            set_status=self.m.set_status, zoom=False, vh=170, period=0.1, fast_period=0.03)
 
         def run(t0, t1):
             t = t0
@@ -1979,6 +2016,174 @@ class HomeActions(unittest.TestCase):
         self.assertEqual((t.cfg.get("app_order"), h.order), ("recent", "recent"))
         t._press("back", 0.0)
         self.assertEqual(h.view, "home")
+
+
+@unittest.skipUnless(cydbig.available(), "pycairo and numpy")
+class BigScreen(unittest.TestCase):
+    """The 800x480 UI (cydbig.BigSource) in Apps mode: Top picks it, its rail, Tools and the grid's hold-to-pin."""
+
+    def setUp(self):
+        self.apps = [dict(a, any_size=False) for a in __import__("test_home").APPS]
+        for target, name, v in ((cydtop, "desktop_apps", lambda d=None: self.apps), (cydhome, "hud_read", dict),
+                                (cydhome, "net_rates", dict), (cydhome, "ip_addrs", dict)):
+            p = mock.patch.object(target, name, v)
+            p.start()
+            self.addCleanup(p.stop)
+        self.opened = []
+        self.top = cydtop.Top(launcher=types.SimpleNamespace(open=lambda id_: {"ok": True}))
+        self.top._bg = lambda fn: fn()
+        self.top._open_id = self.opened.append
+        self.top.set_screen(800, 480, "auto")
+        self.top.show("home")
+        self.m = types.SimpleNamespace(src=None, screen_to_source=lambda x, y: (x, y), view_h=0, zoom=False, vh=480,
+                                       info={})
+
+    def test_big_source_on_a_big_screen(self):
+        t = self.top
+        self.assertIsInstance(t.home, cydbig.BigSource)
+        t.show("grid")
+        t.home.hist.add({"cpu_pct": 42}, 1.0)
+        with self.assertLogs("cydscreen", "WARNING") as cm:
+            for args, cls in (((320, 240, "auto"), cydhome.HomeSource), ((320, 240, "big"), cydhome.HomeSource),
+                              ((320, 240, "big"), cydhome.HomeSource), ((800, 480, "big"), cydbig.BigSource),
+                              ((800, 480, "classic"), cydhome.HomeSource), ((800, 480, "auto"), cydbig.BigSource)):
+                t.set_screen(*args)
+                self.assertIs(type(t.home), cls, args)
+                self.assertEqual(t.home.view, "grid")   # the state goes with it
+                self.assertIn(42, t.home.hist.get("cpu_pct"))   # and the graphs
+        self.assertEqual(len(cm.output), 1)   # "big" on a 320x240 CYD: classic, said once
+        self.assertIn("big screen UI off: screen too small", cm.output[0])
+        self.assertIn(42, t.home._small.hist.get("cpu_pct"))
+        t.show("net")
+        t.set_screen(320, 240, "auto")
+        self.assertEqual(t.home.view, "home")   # the classic screens have no Net page
+
+    def test_no_cairo_falls_back_to_classic(self):
+        t = cydtop.Top()
+        with mock.patch.object(cydbig, "available", lambda: False), self.assertLogs("cydscreen", "WARNING") as cm:
+            t.set_screen(800, 480, "auto")
+            t.set_screen(800, 480, "big")
+        self.assertIs(type(t.home), cydhome.HomeSource)
+        self.assertEqual([ln for ln in cm.output if "big screen UI off: pycairo missing" in ln], cm.output[:1])
+        self.assertEqual(len(cm.output), 1)
+
+    def test_rail_switches_views(self):
+        t, h = self.top, self.top.home
+        t._press("rail_net", 0.0)
+        self.assertEqual(h.view, "net")
+        t._press("rail_apps", 0.0)
+        self.assertEqual((h.view, [a["id"] for a in h.apps]), ("grid", ["calc", "gps", "notes"]))
+        t._press("rail_tools", 0.0)
+        t._press("rail_settings", 0.0)
+        self.assertEqual(h.view, "custom")
+        self.assertNotIn("cs0", h.layout())   # big Home's tiles are fixed: no Stat rows
+        t.last_app, h.view = "Notes", "app"
+        t._press("rail_home", 0.0)   # the app runs on: Home offers the way back
+        self.assertEqual((h.view, h.back_app), ("home", "Notes"))
+        self.assertIn("back", h.layout())
+        t._press("back", 0.0)
+        self.assertEqual(h.view, "app")
+        h.view = "home"
+        t._press("net", 0.0)   # the Connections card
+        self.assertEqual(h.view, "net")
+
+    def test_tools(self):
+        t, h = self.top, self.top.home
+        t.show("tools")
+        t._press("tool_ping", 0.0)
+        self.assertEqual((self.opened, t.src.label), ([], "LinkProbe isn't installed"))
+        self.apps.append({"id": "linkprobe", "name": "LinkProbe", "icon": "", "any_size": False})
+        t.refresh_home()
+        t._press("tool_reach", 0.0)
+        self.assertEqual(self.opened, ["linkprobe"])
+        asked = []
+        t.scan = lambda: asked.append(1)
+        t._press("tool_scan", 0.0)
+        self.assertEqual((asked, t.src.label), ([1], "Wi-Fi scan…"))
+        self.assertEqual(h.view, "tools")
+        t.ble_scan = lambda: asked.append(2)
+        t._press("tool_ble", 0.0)
+        self.assertEqual((asked, h.view, h.ble), ([1, 2], "ble", None))   # the Bluetooth page, scanning
+        t.ble_done([{"mac": "00:11:22:33:44:55", "addr_type": "public", "rssi": -48, "company": 76, "name": "phone"}])
+        self.assertEqual(h.ble[0]["name"], "phone")
+        t._press("rail_tools", 0.0)
+        self.assertEqual(h.view, "tools")
+
+    def test_bluetooth_page_gives_up(self):
+        t, h = self.top, self.top.home
+        t.ble_scan = lambda: None
+        t.show("tools")
+        t._press("tool_ble", 100.0)
+        t.tick([], 114.0, self.m)
+        self.assertIsNone(h.ble)   # still scanning 14 s on
+        t.tick([], 115.0, self.m)   # the scan's 10 s + 5: no answer
+        self.assertEqual(h.ble, "scan failed")
+        t._press("tool_ble", 200.0)
+        t.ble_failed()   # the link went (Service.session)
+        self.assertEqual(h.ble, "scan failed")
+        t.ble_done([])
+        t.ble_failed()   # an answered scan stays answered
+        self.assertEqual(h.ble, [])
+
+    def test_prefs_default_on_only_for_the_radios(self):
+        p = cydtop._Prefs()
+        self.assertEqual((p.get("wifi_radio"), p.get("bt_radio")), ("on", "on"))
+        with self.assertRaises(KeyError):
+            p.get("no_such_setting")
+
+    def test_big_settings_radio_rows(self):
+        t, h = self.top, self.top.home
+        t._press("rail_settings", 0.0)
+        self.assertEqual(h.radios, {"wifi_radio": "on", "bt_radio": "on"})
+        t._press("bt_radio", 0.0)
+        self.assertEqual((t.cfg.get("bt_radio"), h.radios["bt_radio"]), ("off", "off"))
+        t._press("bt_radio", 0.0)
+        self.assertEqual(t.cfg.get("bt_radio"), "on")
+
+    def test_big_settings_sd_row(self):
+        """0.26.4: the microSD row only once the board reported a slot; a tap steps board -> cp0 -> off -> board."""
+        t, h = self.top, self.top.home
+        t._press("rail_settings", 0.0)
+        self.assertNotIn("sd_mode", h.layout())
+        h.sd = "microSD 32.0 GB FAT32, 10.0 GB free"
+        self.assertIn("sd_mode", h.layout())
+        for want in ("cp0", "off", "board"):
+            t._press("sd_mode", 0.0)
+            self.assertEqual((t.cfg.get("sd_mode"), h.sd_mode), (want, want))
+        h.read()   # drawn with the row
+
+    def test_big_grid_hold_pins(self):
+        t = self.top
+        t._press("rail_apps", 0.0)
+        x, y, w, hh = t.home.layout()["cell2"][0]
+        cx, cy = x + w // 2, y + hh // 2
+        t.tick([(cx, cy, True)], 1.0, self.m)
+        t.tick([], 1.7, self.m)   # held 0.6 s: pinned
+        t.tick([(cx, cy, False)], 1.8, self.m)
+        self.assertEqual((t.cfg.get("app_pins"), t.src.label, self.opened), ("notes", "Pinned", []))
+        self.assertEqual(t.home.apps[0]["id"], "notes")
+
+    def test_hud_refreshes_on_the_grid(self):
+        t = self.top
+        t._press("rail_apps", 0.0)
+        t.tick([], 5.0, self.m)
+        self.assertEqual(t.hud_at, 5.0)   # the battery state for the frame cap, as on Home
+        t._press("rail_settings", 0.0)
+        t.tick([], 6.0, self.m)
+        self.assertEqual(t.hud_at, 6.0)
+
+    def test_app_touch_on_the_big_screen(self):
+        t, touches = self.top, []
+        t.slot = types.SimpleNamespace(proc=None, touch=lambda x, y, down: touches.append((x, y, down)))
+        t.home.view = "app"
+        x, y = cydbig.SMALL_X + 2 * 100, 2 * (cydhome.APP_Y + 50)   # the app drawn 2x, centred
+        t.tick([(x, y, True)], 1.0, self.m)
+        t.tick([(x, y, False)], 1.05, self.m)
+        t.tick([], 2.0, self.m)
+        self.assertEqual(touches, [(100, 50, True), (100, 50, False)])
+        t.tick([(30, 40, True)], 3.0, self.m)   # the rail beside it: Home
+        t.tick([(30, 40, False)], 3.05, self.m)
+        self.assertEqual((t.home.view, touches[2:]), ("home", []))
 
 
 if __name__ == "__main__":

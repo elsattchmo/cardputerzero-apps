@@ -72,6 +72,7 @@ jbw.page("links", (root) => {
   const findBtn = ui.btn("Find radio", "primary"), readBtn = ui.btn("Read");
   ui.action(findBtn, async () => {
     const r = await call("detect", { cred: cred() });
+    llTicks = 0;   // detect turned the address on: ask again at the next tick
     if (!r.ok) return r;
     const j = r.j;
     radioLine.textContent = (j.link ? "Ethernet link up" : "No Ethernet link: plug cp0 into the radio's LAN (PoE injector's LAN port)")
@@ -101,8 +102,35 @@ jbw.page("links", (root) => {
     ccCur.textContent = x.color_code == null ? "Current color code: unknown" : "Current color code on " + (x.name || x.ip) + ": " + x.color_code;
     ccCard.hidden = false;
   }
+  // ---- jumpboxd's temporary 169.254.1.250 on eth0: a switch with its time left (ticks here, asked again every 30 s) ----
+  const llSw = h("input", { type: "checkbox", role: "switch", "aria-label": "Link-local 169.254.1.250 on eth0" });
+  const llLeft = h("span", { class: "s muted" });
+  let ll = null, llAt = 0, llTimer = null, llTicks = 0, llErr = "";
+  function llDraw() {
+    if (llErr) { llLeft.textContent = llErr; return; }   // a failed status read stays shown until one succeeds
+    if (!ll) return;
+    const left = Math.max(0, ll.left_s - Math.floor((Date.now() - llAt) / 1000));
+    llSw.checked = ll.on;
+    llLeft.textContent = ll.on ? "off in " + Math.floor(left / 60) + ":" + String(left % 60).padStart(2, "0") : "off";
+  }
+  const llSet = (r) => { if (r.ok) { ll = r.j; llAt = Date.now(); llErr = ""; llDraw(); } else llLeft.textContent = ui.errText(r); return r; };
+  async function llTick() {
+    if (dead) return;
+    if (document.visibilityState === "hidden") { /* the status poll pauses while the page is hidden */ }
+    else if (llTicks++ % 30 === 0) { const r = llSet(await call("linklocal")); if (!r.ok) llErr = ui.errText(r); }
+    else llDraw();
+    if (!dead) llTimer = setTimeout(llTick, 1000);
+  }
+  llSw.addEventListener("change", async () => {
+    const was = !llSw.checked;
+    llSw.disabled = true;
+    const r = llSet(await call("linklocal", { set: llSw.checked ? "on" : "off" }));
+    llSw.disabled = false;
+    if (!r.ok) { ui.toast(ui.errText(r), "bad"); llSw.checked = ll ? ll.on : was; llDraw(); }   // back to the last known state
+  });
+  const llRow = h("div", { class: "li" }, h("label", { class: "grow" }, llSw, " Link-local 169.254.1.250 on eth0"), llLeft);
   const radioCard = ui.card("Direct radio", h("p", { class: "note", text: "Plug cp0's Ethernet into the radio's LAN side. A factory SM is 169.254.1.1 (mask 255.255.0.0): cp0 adds 169.254.1.250 for 30 min while it looks." }),
-    ui.field("Credentials", credSel), h("div", { class: "btns" }, findBtn), radioLine, found,
+    llRow, ui.field("Credentials", credSel), h("div", { class: "btns" }, findBtn), radioLine, found,
     h("div", { class: "row" }, ipIn, readBtn), info);
 
   // ---- alignment ----
@@ -278,6 +306,7 @@ jbw.page("links", (root) => {
   root.append(head, offCard, fwWarn, cnSlot, radioCard, alCard, ccCard, credCard);
   (async () => {
     if (!(await loadCreds())) return;
+    llTick();
     await addCn();
     const f = await api("/api/firewall");
     if (!dead && f.ok) fwWarn.hidden = ((f.j.switches || []).find((s) => s.id === "cambium") || {}).on !== false;
@@ -287,6 +316,7 @@ jbw.page("links", (root) => {
   return () => {
     dead = true;
     stopPoll();
+    clearTimeout(llTimer);
     if (cn) cn.stop();
     document.removeEventListener("visibilitychange", onVis);
     if (tone) { try { tone.osc.stop(); tone.ctx.close(); } catch (e) { /* already closed */ } }

@@ -1,0 +1,394 @@
+{
+ "setup": {
+  "type": "choice",
+  "choices": [
+   "grove",
+   "usb",
+   "grove_wifi",
+   "wifi"
+  ],
+  "names": [
+   "Grove",
+   "USB",
+   "Grove power + Wi-Fi picture",
+   "Own power + Wi-Fi"
+  ],
+  "label": "Setup",
+  "group": "Connection",
+  "help": [
+   "cp0 powers the CYD and sends the picture through the Grove cable. Fastest and most reliable.",
+   "cp0 powers the CYD and sends the picture through USB. Slower (about 50 KB/s).",
+   "cp0 powers the CYD through Grove; the picture goes over Wi-Fi. Grove is used for updates, scans and monitor.",
+   "The CYD runs on its own charger or power bank; everything goes over Wi-Fi. No firmware updates without a cable."
+  ]
+ },
+ "baud": {
+  "type": "choice",
+  "choices": [
+   "auto",
+   "1500000",
+   "2000000",
+   "2500000"
+  ],
+  "names": [
+   "Auto",
+   "1.5 Mbaud",
+   "2 Mbaud",
+   "2.5 Mbaud"
+  ],
+  "label": "Grove speed",
+  "group": "Connection"
+ },
+ "wifi_ssid": {
+  "type": "str",
+  "min": 0,
+  "max": 32,
+  "label": "Wi-Fi network name (SSID)",
+  "group": "Connection"
+ },
+ "wifi_pass": {
+  "type": "str",
+  "min": 0,
+  "max": 64,
+  "label": "Wi-Fi password",
+  "group": "Connection"
+ },
+ "wifi_radio": {
+  "type": "choice",
+  "choices": [
+   "on",
+   "off"
+  ],
+  "names": [
+   "On",
+   "Off"
+  ],
+  "label": "Wi-Fi radio",
+  "group": "Connection",
+  "help": [
+   "Boards with radio switches only (the ESP32-P4 board): its Wi-Fi is on. On USB it joins the network, and the picture goes over Wi-Fi while the cable is out.",
+   "Its Wi-Fi is off. A CYD ignores this setting."
+  ]
+ },
+ "bt_radio": {
+  "type": "choice",
+  "choices": [
+   "on",
+   "off"
+  ],
+  "names": [
+   "On",
+   "Off"
+  ],
+  "label": "Bluetooth radio",
+  "group": "Connection",
+  "help": [
+   "Boards with radio switches only (the ESP32-P4 board): Bluetooth is on, for the Bluetooth scan.",
+   "Bluetooth is off. A CYD ignores this setting."
+  ]
+ },
+ "sd_mode": {
+  "type": "choice",
+  "choices": [
+   "board",
+   "cp0",
+   "off"
+  ],
+  "names": [
+   "Board",
+   "cp0 drive",
+   "Off"
+  ],
+  "label": "SD card",
+  "group": "Connection",
+  "help": [
+   "Boards with a microSD slot only (the ESP32-P4 board): the board keeps its card.",
+   "The board hands its microSD card to cp0 as a USB drive (USB link only) and leaves it alone meanwhile. Unmount it on cp0 before changing this: until then the board keeps it as a drive.",
+   "The slot is off and the card unpowered: safe to take out or swap. A CYD ignores this setting."
+  ]
+ },
+ "mode": {
+  "type": "choice",
+  "choices": [
+   "mirror",
+   "extend",
+   "swap",
+   "apps",
+   "off"
+  ],
+  "names": [
+   "Mirror",
+   "Extend",
+   "Swap",
+   "Apps",
+   "Off"
+  ],
+  "label": "Mode",
+  "group": "Picture"
+ },
+ "fill": {
+  "type": "choice",
+  "choices": [
+   "off",
+   "on",
+   "zoom",
+   "full"
+  ],
+  "names": [
+   "1:1",
+   "Fill screen",
+   "Zoom",
+   "Full screen"
+  ],
+  "label": "Picture",
+  "group": "Picture"
+ },
+ "layout": {
+  "type": "choice",
+  "choices": [
+   "auto",
+   "big",
+   "classic"
+  ],
+  "names": [
+   "Auto",
+   "Big screen",
+   "Classic"
+  ],
+  "label": "Layout",
+  "group": "Picture"
+ },
+ "codec": {
+  "type": "choice",
+  "choices": [
+   "auto",
+   "zlib",
+   "jpeg"
+  ],
+  "names": [
+   "Auto",
+   "Lossless",
+   "JPEG"
+  ],
+  "label": "Encoding",
+  "group": "Picture"
+ },
+ "quality": {
+  "type": "choice",
+  "choices": [
+   "60",
+   "70",
+   "80",
+   "90"
+  ],
+  "names": [
+   "60",
+   "70",
+   "80",
+   "90"
+  ],
+  "label": "JPEG quality",
+  "group": "Picture"
+ },
+ "board": {
+  "type": "choice",
+  "choices": [
+   "auto",
+   "cyd2usb",
+   "cyd2usb-ili",
+   "cyd",
+   "p4"
+  ],
+  "names": [
+   "Auto",
+   "2-USB ST7789",
+   "2-USB ILI9341",
+   "Original",
+   "ESP32-P4 4.3in"
+  ],
+  "label": "CYD board",
+  "group": "Picture"
+ },
+ "brightness": {
+  "type": "choice",
+  "choices": [
+   "25",
+   "40",
+   "60",
+   "80",
+   "100"
+  ],
+  "names": [
+   "25%",
+   "40%",
+   "60%",
+   "80%",
+   "100%"
+  ],
+  "label": "Brightness",
+  "group": "Display"
+ },
+ "follow_backlight": {
+  "type": "choice",
+  "choices": [
+   "on",
+   "off"
+  ],
+  "names": [
+   "On",
+   "Off"
+  ],
+  "label": "Follow the screen",
+  "group": "Display"
+ },
+ "key_bar": {
+  "type": "choice",
+  "choices": [
+   "on",
+   "off"
+  ],
+  "names": [
+   "Shown",
+   "Hidden"
+  ],
+  "label": "Key bar",
+  "group": "Display"
+ },
+ "status_line": {
+  "type": "choice",
+  "choices": [
+   "on",
+   "off"
+  ],
+  "names": [
+   "Shown",
+   "Hidden"
+  ],
+  "label": "Status line",
+  "group": "Display"
+ },
+ "keys": {
+  "type": "choice",
+  "choices": [
+   "on",
+   "off"
+  ],
+  "names": [
+   "On",
+   "Off"
+  ],
+  "label": "Touch keys",
+  "group": "Touch"
+ },
+ "touch": {
+  "type": "choice",
+  "choices": [
+   "off",
+   "on"
+  ],
+  "names": [
+   "Off",
+   "On"
+  ],
+  "label": "Touch to cp0",
+  "group": "Touch"
+ },
+ "wake_touch": {
+  "type": "choice",
+  "choices": [
+   "on",
+   "off"
+  ],
+  "names": [
+   "On",
+   "Off"
+  ],
+  "label": "Wake on touch",
+  "group": "Touch"
+ },
+ "sleep_after": {
+  "type": "choice",
+  "choices": [
+   "0",
+   "30",
+   "60",
+   "300",
+   "900"
+  ],
+  "names": [
+   "Never",
+   "30 s",
+   "1 min",
+   "5 min",
+   "15 min"
+  ],
+  "label": "Sleep after dark (plugged in)",
+  "group": "Power"
+ },
+ "battery_sleep_after": {
+  "type": "choice",
+  "choices": [
+   "0",
+   "30",
+   "60",
+   "300",
+   "900"
+  ],
+  "names": [
+   "Never",
+   "30 s",
+   "1 min",
+   "5 min",
+   "15 min"
+  ],
+  "label": "Sleep on battery",
+  "group": "Power"
+ },
+ "screensaver": {
+  "type": "choice",
+  "choices": [
+   "off",
+   "maze"
+  ],
+  "names": [
+   "Off",
+   "Maze"
+  ],
+  "label": "Screensaver",
+  "group": "Power"
+ },
+ "battery_brightness": {
+  "type": "choice",
+  "choices": [
+   "20",
+   "30",
+   "40",
+   "60"
+  ],
+  "names": [
+   "20%",
+   "30%",
+   "40%",
+   "60%"
+  ],
+  "label": "On battery",
+  "group": "Power"
+ },
+ "battery_low": {
+  "type": "choice",
+  "choices": [
+   "0",
+   "10",
+   "15",
+   "25"
+  ],
+  "names": [
+   "Off",
+   "<10%",
+   "<15%",
+   "<25%"
+  ],
+  "label": "Battery low sleep",
+  "group": "Power"
+ }
+}

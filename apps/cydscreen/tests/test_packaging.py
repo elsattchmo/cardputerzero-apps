@@ -22,7 +22,7 @@ class Packaging(unittest.TestCase):
         # not setuid in the archive: postinst sets 4750 once group cydnet exists
         self.assertIn('install -D -m 0750 "$HERE/screens/cpzs-slot" "$STAGE/usr/lib/cydscreen/cpzs-slot"', d)
         self.assertIn('install -D -m 0755 "$HERE/screens/cyd-launcher" "$STAGE/usr/lib/cydscreen/cyd-launcher"', d)
-        for f in ("cydbar.py", "cydtop.py", "cydhome.py", "cydmaze.py"):   # cydscreen imports them
+        for f in ("cydbar.py", "cydtop.py", "cydhome.py", "cydmaze.py", "cydcast.py"):   # cydscreen imports them
             self.assertIn('install -D -m 0644 "$HERE/host/%s" "$STAGE/usr/lib/cydscreen/%s"' % (f, f), d)
         for f in ("cpzvfb.c", "cpzvfb_modes.h", "Kbuild"):   # cpzvfb.c includes the header
             self.assertIn('"$HERE/screens/kmod/%s" "$STAGE/usr/src/cpzvfb-$VERSION/%s"' % (f, f), d)
@@ -114,8 +114,24 @@ class Packaging(unittest.TestCase):
 
     def test_version_matches(self):
         v = re.search(r'"version": *"([^"]+)"', read("app-builder.json")).group(1)
-        self.assertEqual(v, "0.20.1")
+        self.assertEqual(v, "0.27.0")
         self.assertIn('VERSION = "%s"' % v, read("host", "cydscreen.py"))
+
+    def test_p4_bulk_udev_rule(self):   # 0.25.0: the service opens the P4 board's bulk interface without root
+        self.assertIn('"$HERE/packaging/60-cydscreen-p4.rules" "$STAGE/usr/lib/udev/rules.d/60-cydscreen-p4.rules"', self.deb)
+        self.assertIn('SUBSYSTEM=="usb", ATTR{idVendor}=="303a", ATTR{idProduct}=="82aa", MODE="0660", GROUP="plugdev"',
+                      read("packaging", "60-cydscreen-p4.rules"))
+        self.assertIn("libusb-1.0-0", re.search(r"^Depends: (.*)$", self.deb, re.M).group(1))
+        post = self.deb[self.deb.index("DEBIAN/postinst"):self.deb.index("DEBIAN/preinst")]
+        self.assertIn("udevadm control --reload-rules && udevadm trigger --subsystem-match=usb --attr-match=idVendor=303a",
+                      post)
+        self.assertIn("plugdev", read("README.md"))
+
+    def test_deb_depends_on_cairo_and_fonts(self):
+        dep = re.search(r"^Depends: (.*)$", self.deb, re.M).group(1)
+        self.assertIn("python3-cairo", dep)
+        self.assertIn("fonts-dejavu-core", dep)
+        self.assertIn('"$HERE/host/cydbig.py" "$STAGE/usr/lib/cydscreen/cydbig.py"', self.deb)
 
     def test_readme_for_someone_new(self):
         r = read("README.md")

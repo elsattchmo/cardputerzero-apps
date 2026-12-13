@@ -157,6 +157,18 @@ class AdapterTest(unittest.TestCase):
                                     ' {"dst": "10.77.0.3", "state": ["FAILED"]}]'), {"10.77.0.9": "aa:bb:cc:00:11:22"})
         self.assertEqual(neighbours("nope"), {})
 
+    def test_phone_zone(self):
+        """jumpbox's phone zone: cp0's Bluetooth tethering (bnep*), and wlan0 while it is on the phone's hotspot (wifi/-)."""
+        self.assertEqual(connection_of(("10.80.0.2", 8780), "10.80.0.1", {"bnep0": ["10.80.0.2"]})["zone"], "phone")
+        z = "wifi/-,eth/eth0+eth0.*,hotspot/ap0,tailscale/tailscale0,bluetooth/pan0,phone/bnep*+wlan0,other/*"
+        fw = fwstatus.parse(True, "guard=1 zones=%s rules=phone/jbweb/tcp/8780/open/0 drops=phone/2" % z)
+        zones = {x["id"]: x for x in fw["zones"]}
+        self.assertEqual((zones["wifi"]["patterns"], zones["phone"]["patterns"], zones["phone"]["blocked"]), ([], ["bnep*", "wlan0"], 2))
+        self.assertEqual((zones["phone"]["name"], [s["name"] for s in zones["phone"]["services"]]), ("Phone", ["Web"]))
+        self.assertLess([x["id"] for x in fw["zones"]].index("phone"), [x["id"] for x in fw["zones"]].index("other"))
+        pats = {x["id"]: x["patterns"] for x in fw["zones"] if x["patterns"]}   # as Firewall keeps them
+        self.assertEqual(connection_of(("192.0.2.20", 8780), "192.0.2.1", {"wlan0": ["192.0.2.20"]}, pats)["zone"], "phone")
+
     def test_helpers(self):
         self.assertEqual(addresses(IP_JSON)["eth0.20"], ["10.20.0.250"])
         self.assertEqual(addresses("not json"), {})

@@ -167,9 +167,11 @@ static void test_lock_screen(void)
     app_key(&a, KEY_CHAR, 'a');                 /* A (Links' Alignment view): nothing while locked */
     CHECK(a.locked && !a.align.screen);
     app_key(&a, KEY_CHAR, 'h');                 /* H: the hotspot, PIN or not */
+    if (ap == 1 && a.st.clients > 0) app_key(&a, KEY_CHAR, 'h');   /* off with clients: asks first */
     app_tick(&a, 7001.6);
     CHECK(a.locked && a.st.ap != ap);
     app_key(&a, KEY_CHAR, 'H');
+    if (ap != 1 && a.st.clients > 0) app_key(&a, KEY_CHAR, 'H');
     app_tick(&a, 7002.7);
     CHECK(a.st.ap == ap);
     /* wrong tries: the 5th starts the delay, and inside it the right PIN waits too */
@@ -197,7 +199,7 @@ static void test_lock_screen(void)
     for (const char *c = pin; *c; c++) app_key(&a, KEY_CHAR, *c);
     app_key(&a, KEY_OK, 0);
     CHECK(!a.locked && !strcmp(a.msg, "Unlocked") && !a.pin_in[0]);
-    app_key(&a, KEY_CHAR, '7');
+    app_key(&a, KEY_CHAR, '8');
     CHECK(a.tab == TAB_SETTINGS);
     while (a.sel < SET_PIN) app_key(&a, KEY_DOWN_, 0);
     ui_draw(&a);
@@ -252,7 +254,7 @@ static void test_low_power(void)
     CHECK(!a.lowpower && a.tab == tab && power_backlight_get() == 100 && got_has(got, "lowpower off\n"));
     app_tick(&a, 9003);
     CHECK(!a.lowpower && power_backlight_get() == 100);
-    app_key(&a, KEY_CHAR, '7');
+    app_key(&a, KEY_CHAR, '8');
     while (a.sel < SET_LOWPOWER) app_key(&a, KEY_DOWN_, 0);
     app_key(&a, KEY_OK, 0);              /* Settings > Low power */
     CHECK(got_has(got, "lowpower on\n") && a.lowpower);

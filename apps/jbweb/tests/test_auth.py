@@ -112,6 +112,11 @@ class LoginTest(AuthBase):
         mk = lambda ip, xff: type("R", (), {"peer": (ip, 1), "headers": {"x-forwarded-for": xff}})()
         self.assertEqual(self.auth._ip(mk("10.77.0.5", "203.0.113.9")), "10.77.0.5")  # spoofable peer: ignored
         self.assertEqual(self.auth._ip(mk("127.0.0.1", "203.0.113.1, 203.0.113.9")), "203.0.113.9")
+        # IPv6 loopback is the same proxy: client_ip and via_serve agree on it
+        from jbweb.auth import client_ip, via_serve
+        for ip in ("127.0.0.1", "::1"):
+            self.assertEqual((client_ip(mk(ip, "100.64.0.9")), via_serve(mk(ip, "100.64.0.9"))), ("100.64.0.9", True), ip)
+        self.assertEqual((client_ip(mk("10.77.0.5", "100.64.0.9")), via_serve(mk("10.77.0.5", "100.64.0.9"))), ("10.77.0.5", False))
 
     async def test_scrypt_one_at_a_time_and_queue_capped(self):
         # C1: each scrypt holds 16 MB; parallel logins from many addresses must not run them side by side
@@ -408,6 +413,31 @@ class PasswdCliTest(unittest.TestCase):
             files = {os.path.basename(c[0][0]) for c in ch.call_args_list}
             self.assertIn("jbweb.db", files)
             self.assertTrue(all(c[0][1:] == (77, 78) for c in ch.call_args_list))
+
+
+class SetupSignInTest(AuthBase):
+    """The Connect wizard's /setup?t= sign-in makes the same session /api/login does."""
+
+    async def test_setup_session_works_like_a_login_session(self):
+        from jbweb.modules import KNOWN, Modules
+        mods = Modules(self.app, known={"setup": KNOWN["setup"][:2]})
+        mods.load()
+        try:
+            t = self.auth.handle("setup token")[3:]
+            st, h, _ = await raw(self.port, get("/setup?t=" + t))
+            self.assertEqual(st, 303)
+            cookie = h["set-cookie"]
+            _, c2, _ = await self.login()
+            self.assertEqual([p.strip() for p in cookie.split(";")[1:]], [p.strip() for p in c2.split(";")[1:]])   # same attributes
+            ck = cookie.split(";")[0]
+            st, _, body = await raw(self.port, get("/api/session", "Cookie: %s\r\n" % ck))
+            self.assertEqual(st, 200)
+            csrf = json.loads(body)["csrf"]
+            st, _, _ = await raw(self.port, post("/api/logout", {}, "Cookie: %s\r\nX-JBW-CSRF: %s\r\n" % (ck, csrf)))
+            self.assertEqual(st, 200)
+            self.assertEqual((await raw(self.port, get("/api/session", "Cookie: %s\r\n" % ck)))[0], 401)
+        finally:
+            mods.close()
 
 
 if __name__ == "__main__":

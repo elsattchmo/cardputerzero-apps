@@ -6,7 +6,25 @@
 // USB/IP, Open files, Eject, Open console, Scan I2C, Cap Detect, Open Sub-GHz, Camera off/on, Backup server), the
 // battery bar, and the EXT 14-pin map and Grove wires (docs/HARDWARE.md, with the live 5 V and mode). Two layers:
 // Connectivity, and I/O & Buses. Reads every 5 s while the page is visible. jbw.homePick (from #io/<port>) picks a port.
-(window.jbw = window.jbw || {}).deviceView = (root) => {   // loaded before app.js: jbw's kit is there by the time Home calls it
+// Where an interface's settings live: {href, want?, onclick?} or null. enabled(id): the module is on; d.cap: /api/io/cap.
+const SETTINGS_OF = (id, d, enabled) => {
+  const usb = enabled("usbip") ? "#m/usbip" : enabled("files") ? "#m/files" : null;
+  switch (id) {
+    case "wifi": return { href: "#m/jumpbox", want: "jumpbox:wifi" };
+    case "eth": return { href: "#m/jumpbox" };
+    case "usba": case "usbc1": return usb && { href: usb };
+    case "usbc2": return { href: "#", onclick: () => jbw.usbHelp && jbw.usbHelp() };
+    case "cap": return !d.cap.stale && (d.cap.cap || {}).name ? { href: "#m/subghz" } : null;
+    case "bt": return { href: "#bluetooth" };
+    case "console": return enabled("serial") ? { href: "#m/serial" } : null;
+    case "cam": return enabled("camera") ? { href: "#m/camera" } : null;
+    case "sd": return enabled("files") ? { href: "#m/files" } : null;
+    case "power": return { href: "#power" };
+    default: return null;
+  }
+};
+(window.jbw = window.jbw || {}).homeSettingsOf = SETTINGS_OF;
+jbw.deviceView = (root) => {   // loaded before app.js: jbw's kit is there by the time Home calls it
   const { h, api, ui } = jbw;
   const NS = "http://www.w3.org/2000/svg";
   const S = (tag, a, ...kids) => {
@@ -69,6 +87,7 @@
   const withMasks = (s) => String(s || "").replace(/(\d{1,3}(?:\.\d{1,3}){3})\/(\d{1,2})\b/g, (_, a, n) => a + " mask " + mask(+n));
   const deviceMode = () => ["usba", "usbc1", "eth"].some((n) => /device mode/.test((P(n) || {}).sum || "")) || /gadget/.test((P("usbc2") || {}).sum || "");
   const capRails = () => { const c = P("cap"); return { v5: det(c, "5V OUT"), usb: /^USB/.test(det(c, "Pins 1/3")) }; };
+  const capName = () => d.cap.stale ? null : (d.cap.cap || {}).name;   // a result from before this boot names nothing: the hat may be gone
   const grove = () => { const g = P("grove"); return { i2c: /^I2C/.test((g || {}).sum || ""), v5: /^on/.test(det(g, "5V")), found: det(g, "Found") }; };
   const battery = () => {   // "71%  3.98 V  +547 mA" from jumpboxd's power port
     const m = det(P("power"), "Battery").match(/(\d+)%\s+([\d.]+) V\s+([+-]?\d+) mA/);
@@ -89,6 +108,7 @@
   function pill(p) {
     if (!p) return ["Not reported", "idle"];
     const usbish = /^usb|^cap/.test(p.name);
+    if (p.name === "usbc2" && /gadget/.test(p.sum)) return ["Device mode", "idle"];   // see look("usbc2")
     if (p.st === 3) return ["cam", "audio"].includes(p.name) ? ["In use", "live"] : ["Fault", "bad"];
     if (p.st === 1) return ["Busy", "warn"];
     if (p.st === 2) {
@@ -105,7 +125,12 @@
     switch (id) {
       case "eth": return [c("c-ok"), !p ? "—" : up ? (p.sum.match(/^(\d+M)/) || [, "UP"])[1] : deviceMode() ? "OFF" : "NO LINK", p ? p.sum : "Not reported"];
       case "usba": case "usbc1": return [c("c-usb"), !p ? "—" : up ? (node || "IN USE").toUpperCase().slice(0, 7) : deviceMode() ? "OFF" : "EMPTY", p ? p.sum : "Not reported"];
-      case "usbc2": return [!p ? "c-off" : /gadget/.test(p.sum) ? "c-usb" : /power in/.test(p.sum) ? "c-pwr" : "c-off", !p ? "—" : /gadget/.test(p.sum) ? "GADGET" : /power in/.test(p.sum) ? "5V IN" : "EMPTY", p ? p.sum : "Not reported"];
+      case "usbc2": {
+        // dwc2 on the CM0 never reports an unplug, so "USB gadget" can't prove a computer (a charger looks the same); only you over it can
+        if (p && /gadget/.test(p.sum)) return youPort() === "usbc2" ? ["c-you", "YOU", "Device mode · this browser over USB"]
+          : ["c-off", "DEVICE", "Device mode · cz.ps1 web (adb) if a computer is attached"];
+        return [!p ? "c-off" : /power in/.test(p.sum) ? "c-pwr" : "c-off", !p ? "—" : /power in/.test(p.sum) ? "5V IN" : "EMPTY", p ? p.sum : "Not reported"];
+      }
       case "hdmi": return [c("c-io"), !p ? "—" : up ? (p.sum.match(/(\d+x\d+)/) || [, "ON"])[1] : "IDLE", p ? p.sum : "Not reported"];
       case "wifi": {
         const wUp = W.wifiUp(s.net), word = youPort() === "wifi" ? "YOU" : s.ap === 1 ? "AP" : wUp ? "JOINED" : "OFF";
@@ -124,8 +149,8 @@
           pw.text || (p ? p.sum : "Not reported")];
       }
       case "cap": {
-        const r = capRails(), name = (d.cap.cap || {}).name;
-        return [!p ? "c-off" : r.v5 === "on" ? "c-io" : "c-off", !p ? "Cap: not reported" : "5V " + (r.v5 || "?").toUpperCase() + " · " + (r.usb ? "USB4" : "GPIO") + (name ? " · " + name.split(" ")[0] : ""),
+        const r = capRails(), name = capName();
+        return [!p ? "c-off" : r.v5 === "on" ? "c-io" : "c-off", !p ? "Cap: not reported" : "5V " + (r.v5 || "?").toUpperCase() + " · " + (r.usb ? "USB4" : "GPIO"),
           !p ? "Not reported" : (name ? name + " · " : "") + "5V OUT " + (r.v5 || "?")];
       }
       case "console": return [c("c-usb"), !p ? "—" : up ? "TTY" : "NONE", p ? p.sum : "Not reported"];
@@ -261,23 +286,68 @@
     });
     return hit("cp0", "cp0 itself", kids);
   }
+  // the cyd module's light status (Home's CYD card reads the same) while a CYD is linked or asleep; else null
+  const cyd = () => {
+    const m = jbw.modules().find((x) => x.id === "cyd" && x.enabled), c = m && m.status;
+    return c && c.running && (c.state === "linked" || c.state === "asleep") ? c : null;
+  };
+  const CYD_MODE = { mirror: "cp0's screen", extend: "Extended", swap: "Swapped", apps: "Home and apps", off: "Off" };
+  // where a line to port id ends: its callout's outer edge when this layer draws it, else cp0's top edge on that side
+  function portEnd(id) {
+    const at = (layer === "conn" ? [["eth", "usba", "hdmi"], ["usbc2", "wifi", "usbc1"]] : [["grove", "audio", "cam"], ["i2c", "hub", "sd"]])
+      .map((ids) => ids.indexOf(id));
+    const left = at[0] >= 0 || (at[1] < 0 && ["grove", "usba", "eth", "hdmi", "audio", "cam"].includes(id));
+    return at[0] >= 0 || at[1] >= 0 ? { left, y: SLOT[Math.max(...at)] + 19 } : { left, y: null };
+  }
+  // a CYD above cp0: what it shows, touch, fps; a line to the port it is on, labelled with how (Grove + rate, USB, Wi-Fi)
+  function cydBox(c) {
+    const asleep = c.state === "asleep", t = c.touch;
+    // "top" (no callout: cp0's top edge) for a USB socket no port names, or Wi-Fi while cp0's is down
+    const port = c.link === "grove" ? "grove" : c.link === "wifi" ? (look("wifi")[0] !== "c-off" ? "wifi" : "top") : c.link === "usb"
+      ? (["usba", "usbc1"].find((n) => c.port && (P(n) || {}).sum && P(n).sum.includes(c.port.replace(/^\/dev\//, ""))) || "top") : null;
+    const rate = (String(c.connected || "").match(/Grove, ([\d.]+) Mbaud/) || [])[1];
+    const how = c.link === "grove" ? "Grove" + (rate ? " " + rate + "M" : "") : c.link === "usb" ? "USB" : "Wi-Fi";
+    const kids = [];
+    if (port) {
+      // its own lane (-4 / 384), outside You's (2 / 378), so the two never share a vertical; it ends at the callout's edge
+      const e = portEnd(port), x = e.left ? 88 : 292, lane = e.left ? -4 : 384, sgn = e.left ? 1 : -1, tx = e.left ? 100 : 280;
+      const d = e.y == null ? "M " + tx + " 50 L " + tx + " " + BY
+        : "M " + x + " 27 L " + (lane + 10 * sgn) + " 27 Q " + lane + " 27 " + lane + " 37 L " + lane + " " + e.y + " L " + (e.left ? 4 : 376) + " " + e.y;
+      kids.push(S("path", { d, class: "wire cyd-wire" + (c.link === "wifi" ? " dash" : "") }),
+        !asleep && c.link !== "wifi" ? S("path", { d, class: "flow" }) : null,
+        e.y == null ? S("text", { x: tx - 4 * sgn, y: 80, class: "sub " + (e.left ? "end" : "start") }, how)   // beside the line, away from the Cap box
+          : S("text", { x: e.left ? 46 : 334, y: 22, class: "sub" }, how));
+    }
+    const cls = asleep ? "c-off" : "c-io";
+    const g = S("g", { class: "hm-hit " + cls, role: "button", tabindex: "0", "aria-label": "CYD" + (asleep ? " asleep" : ": " + how) + ": open the CYD page" },
+      S("rect", { x: 88, y: 0, width: 204, height: 54, class: "pad" }), S("rect", { x: 88, y: 4, width: 204, height: 46, rx: 8, class: "ring" }),
+      S("text", { x: 190, y: 21, class: "lb" }, asleep ? "CYD asleep" : "CYD · " + (CYD_MODE[c.mode] || c.mode || "?")),
+      S("text", { x: 190, y: 36, class: "val" }, asleep ? "tap: the CYD page" : "touch " + (!t ? "—" : t.down ? "on" : "last " + t.x + "," + t.y) + " · " + (c.fps ? c.fps + " fps" : "idle")));
+    const open = () => { location.hash = "#m/cyd"; };
+    g.addEventListener("click", open);
+    g.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { if (e.preventDefault) e.preventDefault(); open(); } });
+    return S("g", { class: cls }, ...kids, g);
+  }
   function renderSvg() {
-    const conn = layer === "conn", kids = [];
+    const conn = layer === "conn", kids = [], c = cyd();
     const yp = youPort();
+    // conn: You under cp0 (y 342-392); the top (y 0-50) is the CYD's, shown only with one
+    // with a CYD, 8 more on each side for its lane
+    svg.setAttribute("viewBox", !conn ? (c ? "-8 0 396 342" : "0 0 380 342") : c ? "-8 0 396 392" : "0 50 380 342");
     if (conn) {
       const ys = { eth: SLOT[0], usba: SLOT[1], hdmi: SLOT[2], usbc2: SLOT[0], wifi: SLOT[1], usbc1: SLOT[2] };
       const left = ["eth", "usba", "hdmi"].includes(yp) || yp === "bt";
-      const route = !yp ? null : yp === "bt" ? "M 88 24 L 12 24 Q 2 24 2 34 L 2 315 L 54 315"
-        : left ? "M 88 24 L 12 24 Q 2 24 2 34 L 2 " + (ys[yp] + 19) + " L 4 " + (ys[yp] + 19)
-          : "M 292 24 L 368 24 Q 378 24 378 34 L 378 " + (ys[yp] + 19) + " L 376 " + (ys[yp] + 19);
+      const route = !yp ? null : yp === "bt" ? "M 88 366 L 12 366 Q 2 366 2 356 L 2 315 L 54 315"
+        : left ? "M 88 366 L 12 366 Q 2 366 2 356 L 2 " + (ys[yp] + 19) + " L 4 " + (ys[yp] + 19)
+          : "M 292 366 L 368 366 Q 378 366 378 356 L 378 " + (ys[yp] + 19) + " L 376 " + (ys[yp] + 19);
       const y = you();
       kids.push(S("g", { class: "c-you" }, route ? S("path", { d: route, class: "glow" }) : null, route ? S("path", { d: route, class: "flow" }) : null,
-        hit("you", "You: " + (y ? y.name : "…"), [S("rect", { x: 88, y: 0, width: 204, height: 50, class: "pad" }),
-          S("rect", { x: 88, y: 6, width: 204, height: 36, rx: 18, class: "ring you" }), S("circle", { cx: 106, cy: 24, r: 5, class: "dotc" }),
-          S("text", { x: 118, y: 21, class: "lb start" }, "YOU (this browser)"),
-          S("text", { x: 118, y: 34, class: "val start" }, (W.via(d.st) || "…") + (d.rtt != null ? " · " + d.rtt + " ms" : ""))])));
+        hit("you", "You: " + (y ? y.name : "…"), [S("rect", { x: 88, y: 342, width: 204, height: 50, class: "pad" }),
+          S("rect", { x: 88, y: 348, width: 204, height: 36, rx: 18, class: "ring you" }), S("circle", { cx: 106, cy: 366, r: 5, class: "dotc" }),
+          S("text", { x: 118, y: 363, class: "lb start" }, "YOU (this browser)"),
+          S("text", { x: 118, y: 376, class: "val start" }, (W.via(d.st) || "…") + (d.rtt != null ? " · " + d.rtt + " ms" : ""))])));
     }
-    const topY = conn ? 60 : 28, [capCls, capWord] = look("cap");
+    const topY = conn || c ? 60 : 28, [capCls, capWord] = look("cap");
     kids.push(S("g", { class: capCls }, S("line", { x1: 190, y1: topY + 32, x2: 190, y2: BY, class: "wire dash" }),
       hit("cap", "EXT 14-pin Cap bus: " + capWord, [S("rect", { x: 108, y: topY - 9, width: 164, height: 50, class: "pad" }),
         S("rect", { x: 108, y: topY, width: 164, height: 32, rx: 9, class: "ring" }),
@@ -294,6 +364,7 @@
     kids.push(S("g", { class: pwCls }, hit("power", "Battery " + pwWord, [S("rect", { x: 196, y: 294, width: 130, height: 48, class: "pad" }),
       S("rect", { x: 196, y: 298, width: 130, height: 34, rx: 9, class: "ring" }), S("circle", { cx: 210, cy: 315, r: 4, class: "dotc" }),
       S("text", { x: 220, y: 313, class: "lb start" }, "Li-Po " + pwWord), S("text", { x: 220, y: 324, class: "sub start" }, pwSub)])));
+    if (c) kids.push(cydBox(c));   // last: Home's CYD card is the first section whose text starts "CYD"
     svg.replaceChildren(...kids);
   }
 
@@ -306,7 +377,7 @@
     const s = d.st, g = grove(), r = capRails(), cam = d.dev ? !d.dev.camera_off : null;
     chips.replaceChildren(...(layer === "conn" ? [
       chip("USB: " + (deviceMode() ? "Device" : "Host"), deviceMode() ? "c-warn" : "c-usb", "usbc1"),
-      chip("USB-C2: " + look("usbc2")[1], look("usbc2")[0], "usbc2"),
+      chip("USB-C2: " + ({ DEVICE: "device mode", YOU: "you (device mode)" }[look("usbc2")[1]] || look("usbc2")[1]), look("usbc2")[0], "usbc2"),
       chip("Hotspot " + (s.ap === 1 ? "on" : "off"), s.ap === 1 ? "c-ok" : "c-off", "wifi"),
       chip("Wi-Fi " + (W.wifiUp(s.net) ? "on" : "off"), W.wifiUp(s.net) ? "c-ok" : "c-off", "wifi"),
       chip("Tailscale " + W.ts(s.net).toLowerCase(), W.tsOn(s.net) ? "c-ok" : "c-off", "wifi"),
@@ -315,10 +386,19 @@
         chip("Grove: " + (g.i2c ? "I2C" : "UART"), g.i2c ? "c-rf" : "c-warn", "grove"), chip("Grove 5V " + (g.v5 ? "on" : "off"), g.v5 ? "c-ok" : "c-off", "grove"),
         chip("Camera " + (cam == null ? "?" : cam ? "on" : "off"), cam ? "c-ok" : "c-warn", "cam")]));
   }
+  // a link beside (not inside) its button: real <a href>, so the keyboard reaches it
+  const settingsLink = (id, cls) => {
+    const t = SETTINGS_OF(id, d, enabled);
+    if (!t) return null;
+    return h("a", { class: cls, href: t.href, text: "Settings ›", "aria-label": (TITLE[id] || id) + " settings",
+      onclick: (ev) => { if (t.want) jbw.want = t.want; if (t.onclick) { if (ev && ev.preventDefault) ev.preventDefault(); t.onclick(); } } });
+  };
   const tile = (id, title) => {
     const [cls, , line] = look(id);
-    return h("button", { type: "button", class: "hm-tile" + (sel === id ? " sel" : ""), "aria-pressed": String(sel === id), onclick: () => pick(id) },
+    const lnk = settingsLink(id, "hm-set");
+    const btn = h("button", { type: "button", class: "hm-tile" + (sel === id ? " sel" : ""), "aria-pressed": String(sel === id), onclick: () => pick(id) },
       h("span", { class: "hm-tile-top" }, h("span", { class: "t", text: title }), h("span", { class: "hm-dot " + cls, "aria-hidden": "true" })), h("span", { class: "s", text: line }));
+    return h("div", { class: "hm-tilewrap" }, btn, lnk);
   };
   function renderBody() {
     if (layer === "conn") {
@@ -405,10 +485,14 @@
       { busy: "Scanning…", done: "Scan started: addresses appear in a moment" });
     return scan;
   }
-  function capLine() {   // what Detect found, when, and the 5 V state (jumpbox before 0.3.8 doesn't name the Cap)
-    const c = d.cap.cap;
-    const what = c ? "Attached: " + c.name + (c.time ? " · detected " + new Date(c.time * 1000).toLocaleString([], { dateStyle: "short", timeStyle: "short" }) : "")
-      : "Not detected yet: Detect powers the Cap for a moment and asks what is on it.";
+  // what the last Detect found and when, never "attached": Caps come and go, and only Detect looks (it powers the Cap).
+  // It knows three chips; any other Cap answers as nothing. The 5 V state after.
+  function capLine() {
+    const c = d.cap.cap, when = c && c.time ? " (" + new Date(c.time * 1000).toLocaleString([], { dateStyle: "short", timeStyle: "short" }) + ")" : "";
+    const what = !c ? "Not detected yet: Detect powers the Cap for a moment and asks what is on it."
+      : d.cap.stale ? "Not checked since restart: Detect powers the Cap for a moment and asks what is on it."
+      : c.name === "none detected" ? "The last Detect" + when + " found no chip it knows (Sub-GHz CC1101, LoRa SX1262, NFC ST25R3916): another Cap may be fitted, or none."
+      : "The last Detect" + when + " found " + c.name + ". Caps can be swapped: Detect again to check.";
     return h("p", { class: "note", text: what + (d.cap.power != null ? " · 5 V " + (d.cap.power ? "on" : "off") : "") + (d.cap.busy ? " · in use by Sub-GHz" : "") });
   }
   function camActs() {
@@ -508,7 +592,7 @@
             ["Port 3", "USB-C 1 · " + ((P("usbc1") || {}).sum || "—")], ["Port 4", "Cap pins · " + (r.usb ? "USB" : "GPIO (not USB)")]])];
       }
       case "cap": {
-        const subghz = /cc1101/i.test((d.cap.cap || {}).name || "") && enabled("subghz") ? link("Open Sub-GHz", "#m/subghz", "primary") : null;
+        const subghz = /cc1101/i.test(capName() || "") && enabled("subghz") ? link("Open Sub-GHz", "#m/subghz", "primary") : null;
         const detBtn = ui.btn("Detect");
         act(detBtn, async () => { const r = await api("/api/io/cap_detect", {}, { timeout: 90000 }); if (r.ok) load(); return r; },
           { busy: "Detecting…", done: (r) => "Cap: " + r.j.cap.name });
@@ -545,7 +629,7 @@
     const left = b && b.ma < 0 && b.w ? (6.475 * b.pct / 100) / Math.abs(b.w) : null;   // 1750 mAh at 3.7 V (docs/HARDWARE.md)
     const rails = det(P("power"), "Cap 5V").replace(/\s+/g, " ");
     power.replaceChildren(
-      h("div", { class: "head" }, h("h2", { text: "Battery & 5 V rails" }), ui.pill(b ? (b.ma > 0 ? "+" : "−") + Math.abs(b.w).toFixed(2) + " W" : pct != null ? pct + "%" : "—",
+      h("div", { class: "head" }, h("h2", { text: "Battery & 5 V rails" }), h("a", { class: "hm-set", href: "#power", text: "Power settings ›" }), ui.pill(b ? (b.ma > 0 ? "+" : "−") + Math.abs(b.w).toFixed(2) + " W" : pct != null ? pct + "%" : "—",
         pw.state === "charging" ? "ok" : pct != null && pct < 20 ? "bad" : "idle")),
       h("div", { class: "hm-pwr", role: "img", "aria-label": "Battery " + (pct != null ? pct + "%" : "unknown") }, fill),
       h("div", { class: "hm-pwr-leg num" }, h("span", { text: pw.text || "Power source unknown" }), b ? h("span", { text: b.v.toFixed(2) + " V · " + (b.ma > 0 ? "+" : "") + b.ma + " mA" }) : null,

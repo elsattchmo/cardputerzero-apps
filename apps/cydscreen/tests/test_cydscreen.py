@@ -88,7 +88,7 @@ class FakeCYD:
             self.reply(cz.ACK, s)
         elif t in (cz.RECT, cz.FILL, cz.ZRECT):
             x, y, w, h = struct.unpack_from("<4H", p)
-            assert x + w <= self.W and y + h <= self.H and (t == cz.FILL or w * h <= cz.MAX_RECT_PIX)
+            assert x + w <= self.W and y + h <= self.H and (t == cz.FILL or w * h <= getattr(self, "MAX_RECT", cz.MAX_RECT_PIX))
             if t in (cz.RECT, cz.ZRECT) and self.nak_rects:
                 self.nak_rects -= 1
                 return self.reply(cz.NAK, s, b"\x05")
@@ -109,7 +109,7 @@ class FakeCYD:
             self.reply(cz.ACK, s)
         elif t == cz.BAR:   # firmware 0.15.10
             self.bars = getattr(self, "bars", []) + [p]
-            self.BAR_Y = 192 if p[0] else self.H
+            self.BAR_Y = getattr(self, "BAR_ON_Y", 192) if p[0] else self.H
             self.reply(cz.ACK, s)
         elif t == cz.STATUS:
             self.status = p.decode()
@@ -245,6 +245,15 @@ class Packets(unittest.TestCase):
         import binascii
         self.assertEqual(binascii.crc_hqx(b"123456789", 0), 0x31C3)   # the CRC-16/XMODEM check value
 
+    def test_no_crc_pack_and_parse(self):
+        """0.25.1: a HELLO_NO_CRC session packs crc 0 and parses without checking it; a checking parser still drops a
+        bad CRC."""
+        pkt = cz.pack(cz.RAWRECT, 9, b"abcd", crc=False)
+        self.assertEqual(pkt[-2:], b"\0\0")
+        self.assertEqual(pkt[:-2], cz.pack(cz.RAWRECT, 9, b"abcd")[:-2])
+        self.assertEqual(cz.Parser(crc=False).feed(pkt), [(cz.RAWRECT, 9, b"abcd")])
+        self.assertEqual(cz.Parser().feed(pkt), [])
+
     def test_parser_resyncs_after_noise_and_damage(self):
         bad = bytearray(cz.pack(cz.PONG, 1, b"xyz"))
         bad[6] ^= 0xFF
@@ -301,6 +310,49 @@ class Pixels(unittest.TestCase):
                 with mock.patch.object(cz, "np", None):
                     want = cz.dirty_rects(a, bytes(b), w, h)
                 self.assertEqual(cz.dirty_rects(a, bytes(b), w, h), want, (w, h, n))
+
+    def test_dirty_rects_and_crop_match_the_reference(self):
+        """0.25.0: the vectorised dirty_rects/crop give the reference (pre-numpy-diff) output for random frames."""
+        def ref_dirty(prev, cur, w, h, band=10, tile=16, max_rows=40):
+            row, rects = 2 * w, []
+            for y in range(0, h, band):
+                bh = min(band, h - y)
+                lo, hi = y * row, (y + bh) * row
+                if prev is not None and prev[lo:hi] == cur[lo:hi]:
+                    continue
+                if prev is None:
+                    x0, x1 = 0, w
+                else:
+                    cols = [tx for tx in range(0, w, tile)
+                            if any(prev[r * row + 2 * tx:r * row + 2 * min(tx + tile, w)] !=
+                                   cur[r * row + 2 * tx:r * row + 2 * min(tx + tile, w)] for r in range(y, y + bh))]
+                    x0, x1 = cols[0], min(cols[-1] + tile, w)
+                last = rects[-1] if rects else None
+                if last and last[1] + last[3] == y and last[3] + bh <= max_rows:
+                    nx0, nx1 = min(last[0], x0), max(last[0] + last[2], x1)
+                    rects[-1] = (nx0, last[1], nx1 - nx0, last[3] + bh)
+                else:
+                    rects.append((x0, y, x1 - x0, bh))
+            return rects
+
+        def ref_crop(f, w, x, y, rw, rh):
+            row = 2 * w
+            return b"".join(f[r * row + 2 * x:r * row + 2 * (x + rw)] for r in range(y, y + rh))
+
+        rnd = random.Random(11)
+        for _ in range(200):
+            w, h = rnd.choice((320, 800, 33)), rnd.choice((170, 240, 480, 7))
+            a = bytes(rnd.randrange(256) for _ in range(2 * w * h))
+            b = bytearray(a)
+            for _ in range(rnd.choice((0, 1, 5, 200, w * h // 2))):
+                b[rnd.randrange(2 * w * h)] ^= rnd.randrange(1, 256)
+            b = bytes(b)
+            kw = dict(band=rnd.choice((1, 7, 10, 16)), tile=rnd.choice((1, 8, 16, 40)), max_rows=rnd.choice((10, 40, 64)))
+            self.assertEqual(cz.dirty_rects(a, b, w, h, **kw), ref_dirty(a, b, w, h, **kw), (w, h, kw))
+            self.assertEqual(cz.dirty_rects(None, b, w, h, **kw), ref_dirty(None, b, w, h, **kw))
+            x, y = rnd.randrange(w), rnd.randrange(h)
+            for rect in ((x, y, 1, 1), (0, y, w, h - y), (x, y, rnd.randint(1, w - x), rnd.randint(1, h - y))):
+                self.assertEqual(cz.crop(b, w, *rect), ref_crop(b, w, *rect), (w, h, rect))
 
     def test_dirty_rects_none_and_unchanged(self):
         a = frame(320, 170, 6)
@@ -1185,8 +1237,8 @@ NETS = [("aa:bb:cc:00:00:01", -70, 6, 3, "home"), ("aa:bb:cc:00:00:02", -40, 1, 
         ("aa:bb:cc:00:00:05", -60, 36, 99, "five")]
 
 
-def linked_cyd(fw="0.9.0", **cb):
-    cyd = FakeCYD(fw=fw)
+def linked_cyd(fw="0.9.0", dev=None, **cb):
+    cyd = dev or FakeCYD(fw=fw)
     link = cz.Link(FakePort(cyd), **cb)
     info, _ = cz.handshake(link, first_wait=2.0)
     return cyd, link, info
@@ -1787,6 +1839,24 @@ class Diag(unittest.TestCase):
         info, _ = cz.handshake(link, first_wait=2.0)
         self.assertIsNone(cz.read_diag(link, dict(info, fw="0.12.1")))   # it says 0.12.1 but NAKs: nothing logged
         self.assertIn(cz.DIAG, cyd.log)
+
+    def test_cyd_stats_for_home(self):
+        """Home's CYD stats: DIAG at most once a minute, a refusal leaves uptime out, the link in words."""
+        svc = types.SimpleNamespace(diag_at=float("-inf"), diag_up=None, info={}, kind="grove",
+                                    status={"baud": 2500000, "fps": "12.5"}, top=types.SimpleNamespace(cyd=None))
+        asked, reply = [], [{"uptime_s": 100}]
+        m = types.SimpleNamespace(link=None)
+        with mock.patch.object(cz, "read_diag", lambda link, info: asked.append(1) or reply[0]):
+            stats = lambda now: (cz.Service.cyd_stats(svc, m, now), svc.top.cyd)[1]
+            self.assertEqual(stats(1000), {"cyd_link": "Grove 2.5M", "cyd_fps": 12.5, "cyd_up": 100})
+            self.assertEqual((stats(1059)["cyd_up"], len(asked)), (159, 1))   # counted on, not asked again
+            reply[0] = None   # refused (older firmware)
+            self.assertNotIn("cyd_up", stats(1060))
+            self.assertEqual(len(asked), 2)
+            for kind, baud, text in (("grove", 0, "Grove"), ("grove", None, "Grove"), ("usb", 0, "USB"),
+                                     ("wifi", "", "Wi-Fi"), (None, 0, None)):
+                svc.kind, svc.status["baud"] = kind, baud
+                self.assertEqual(stats(1061)["cyd_link"], text, kind)
 
 
 class SlowPort(FakePort):

@@ -102,8 +102,8 @@ def parse_wifi(text):
     w = ctl_words(text)
     if len(w) < 7:
         raise BadReply(text[:60])
-    nets = [{"ssid": w[i], "via": w[i + 1], "signal": _int(w[i + 2]), "age": _int(w[i + 3])}
-            for i in range(7, len(w) - 3, 4)]   # a reply cut short loses only its last, partial network
+    nets = [{"ssid": w[i], "via": w[i + 1], "signal": _int(w[i + 2]), "age": _int(w[i + 3]), "prio": _int(w[i + 4]),
+             "auto": w[i + 5] == "1"} for i in range(7, len(w) - 5, 6)]   # a reply cut short loses only its last, partial network
     return {"state": w[0], "ssid": w[1], "signal": _int(w[2]), "step": w[3], "to": w[4], "via": w[5], "note": w[6],
             "nets": nets}
 
@@ -113,18 +113,61 @@ def parse_scan(text):
     return [{"ssid": w[i], "signal": _int(w[i + 1]), "secure": w[i + 2] == "1"} for i in range(0, len(w) - 2, 3)]
 
 
+MAC = re.compile(r"[0-9a-f]{2}(?::[0-9a-f]{2}){5}")
+
+
+def _bool(b, key):
+    if not isinstance(b.get(key), bool):
+        raise ValueError("%s must be true or false" % key)
+    return b[key]
+
+
+def order_line(ssids):
+    """`wifi order <ssid>...` (or `-` for none); one ctl line holds 511 bytes."""
+    if not isinstance(ssids, list) or len(ssids) > 16 or not all(isinstance(x, str) for x in ssids) or len(set(ssids)) != len(ssids):
+        raise ValueError("ssids: up to 16 different saved network names")
+    line = "wifi order " + (" ".join(_word(_ssid(x)) for x in ssids) or "-")
+    if len(line.encode()) > 511:
+        raise ValueError("too many long network names to save at once")
+    return line
+
+
+def pref_line(lst):
+    """`bt pref <mac:1|0>...` (or `-`) from [{mac, auto}]."""
+    if isinstance(lst, list) and len(lst) > 8:   # jumpboxd's bt_pref holds 8
+        raise ValueError("at most 8 preferred phones")
+    if not isinstance(lst, list) or not all(isinstance(e, dict) and isinstance(e.get("mac"), str)
+                                            and MAC.fullmatch(e["mac"].lower()) and isinstance(e.get("auto"), bool) for e in lst):
+        raise ValueError("list: [{mac, auto}]")
+    macs = [e["mac"].lower() for e in lst]
+    if len(set(macs)) != len(macs):
+        raise ValueError("list: each phone once")
+    return "bt pref " + (" ".join("%s:%d" % (m, e["auto"]) for m, e in zip(macs, lst)) or "-")
+
+
+TAB_IDS = ("conn", "status", "ports", "wifi", "ts", "join", "vlans", "cyd", "settings", "mesh")
+
+
+def tabs_line(v):
+    """The screen's shown tabs, in order, for `set tabs`; "-" (unset: every available tab) for an empty list."""
+    if not isinstance(v, list) or not all(isinstance(t, str) and t in TAB_IDS for t in v) or len(set(v)) != len(v):
+        raise ValueError("tabs: a list of " + ", ".join(TAB_IDS) + ", each once")
+    return ",".join(v) or "-"
+
+
 class JumpBox(Module):
     id, title = "jumpbox", "JumpBox"
-    quiet = ("wifi", "wifi-state", "wifi-scan")
+    quiet = ("wifi", "wifi-state", "wifi-scan", "tabs", "autojoin", "bt-pref")
     settings = {
         "ssid": Setting("str", "", label="Wi-Fi name (SSID)"),
         "psk": Setting("str", "", label="Wi-Fi password"),
         "subnet": Setting("str", "10.77.0.0/24", label="Hotspot subnet"),
         "internet_passthrough": Setting("bool", True, label="Share internet"),
-        "uplink": Setting("choice", "auto", choices=["auto", "wired", "wifi"], label="Hotspot clients' internet from"),
+        # no "uplink" (where hotspot clients' internet comes from): the setup module's uplink order replaces it
         "idle_off_min": Setting("int", 0, min=5, max=240, zero_ok=True, label="Idle off, minutes (0 = never)"),
         "start_on_boot": Setting("bool", False, label="Start on boot"),
         "tailscale": Setting("bool", False, label="VLANs over Tailscale (subnet routes)"),
+        "via_wait": Setting("int", 45, min=5, max=300, label="Via wait (s)"),
     }
 
     def __init__(self):
@@ -226,13 +269,66 @@ class JumpBox(Module):
             self.hub.log("wifi", "%s now goes via %s" % (ssid, via or "nothing"))
             return {"ok": True}
 
+        def tabs(b):   # no "tabs": just read them (quiet: the page reads them on open; a save is logged here)
+            if "tabs" in b:
+                line = tabs_line(b["tabs"])
+                self.ctl("set tabs " + line)
+                self.hub.log("action", "JumpBox: screen tabs " + line)
+            v = self.ctl("get tabs")
+            return {"tabs": [] if v == "-" else v.split(",")}   # []: unset, every available tab
+
+        def radio(b):
+            r = b.get("radio")
+            if r not in ("wifi", "bt"):
+                raise ValueError("radio must be wifi or bt")
+            on = _bool(b, "on")
+            note = self.ctl("radio %s %s" % (r, "on" if on else "off"))
+            self.hub.log("action", "JumpBox: %s radio %s" % ("Wi-Fi" if r == "wifi" else "Bluetooth", "on" if on else "off"))
+            return {"ok": True, "note": note}
+
+        def wifi_order(b):
+            line = order_line(b.get("ssids"))
+            self.ctl(line)
+            self.hub.log("wifi", "preferred order saved (%d)" % len(b["ssids"]))
+            return {"ok": True}
+
+        def wifi_auto(b):
+            ssid, on = _ssid(b.get("ssid")), _bool(b, "on")
+            self.ctl("wifi auto %s %d" % (_word(ssid), on))
+            self.hub.log("wifi", "%s auto-join %s" % (ssid, "on" if on else "off"))
+            return {"ok": True}
+
+        def autojoin(b):   # {wifi?, bt?}: set those, then read the state back
+            sets = [(k, _bool(b, k)) for k in ("wifi", "bt") if k in b]
+            for k, v in sets:
+                self.ctl("set %s_autojoin %d" % (k, v))
+                self.hub.log("action", "JumpBox: %s auto-join %s" % ("Wi-Fi" if k == "wifi" else "Bluetooth", "on" if v else "off"))
+            w = ctl_words(self.ctl("autojoin"))
+            if len(w) != 5:
+                raise BadReply(" ".join(w)[:60])
+            return {"wifi": {"state": w[0], "name": w[1], "on": self.ctl("get wifi_autojoin") == "1",
+                             "order_set": self.ctl("get wifi_order") not in ("", "-"), "hotspot": w[4]},
+                    "bt": {"state": w[2], "name": w[3], "on": self.ctl("get bt_autojoin") == "1"}}
+
+        def bt_pref(b):   # {list}: save the preferred phones; no list: just read them
+            if "list" in b:
+                self.ctl(pref_line(b["list"]))
+                self.hub.log("action", "JumpBox: preferred phones saved (%d)" % len(b["list"]))
+            v = self.ctl("get bt_pref")
+            out = []
+            for e in ([] if v in ("", "-") else v.split(",")):
+                mac, _, a = e.rpartition(":")
+                out.append({"mac": mac, "auto": a == "1"})
+            return {"list": out}
+
         acts = {"on": lambda b: self.ctl("on"), "off": lambda b: self.ctl("off"), "hotspot-only": hotspot,
                 "profile-add": lambda b: self.ctl("profile add " + profile_line(b)),
                 "profile-del": lambda b: self.ctl("profile del " + _name(b)), "profile-toggle": toggle}
         out = {k: self._then_refresh(f) for k, f in acts.items()}
         out["wifi"] = wifi
         out.update({"wifi-state": wifi_state, "wifi-scan": wifi_scan, "wifi-add": wifi_add, "wifi-connect": wifi_one("connect"),
-                    "wifi-forget": wifi_one("forget"), "wifi-via": wifi_via})
+                    "wifi-forget": wifi_one("forget"), "wifi-via": wifi_via, "tabs": tabs,
+                    "radio": radio, "wifi-order": wifi_order, "wifi-auto": wifi_auto, "autojoin": autojoin, "bt-pref": bt_pref})
         return out
 
     def get_settings(self):

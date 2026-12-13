@@ -11,12 +11,15 @@
 
 #define FW_TABLE "inet cp0_guard"
 
-enum { FW_WIFI, FW_ETH, FW_HOTSPOT, FW_TAILSCALE, FW_BLUETOOTH, FW_OTHER, FW_NZONES };
+enum { FW_WIFI, FW_ETH, FW_HOTSPOT, FW_TAILSCALE, FW_BLUETOOTH, FW_PHONE, FW_OTHER, FW_NZONES };
 typedef struct {
-    const char *name;            /* wifi, eth, hotspot, tailscale, bluetooth, other: also the log prefix and counter suffix */
+    const char *name;            /* wifi, eth, hotspot, tailscale, bluetooth, phone, other: also the log prefix and counter suffix */
     const char *ifaces[3];       /* nft iifname patterns ("eth0.*" = every VLAN); other: none, it is the rest */
 } fw_zone_t;
 extern const fw_zone_t fw_zones[FW_NZONES];
+/* wlan0 is joined to the phone's hotspot (the profile whose uuid is phone_hotspot): wlan0 is then in the phone zone,
+ * not Wi-Fi, in the ruleset, fw_zone_of_iface and `fw status` (jumpboxd sets it and loads the guard again) */
+extern int fw_phone_wlan;
 
 /* how a matrix row opens: always, always but rate-limited (and banning), only while a timed set holds it, or while
  * switch FW_SWITCH + i is on (fw_policy.sw[i], fwswitch.h: the built-in Cambium and any add-on's) */

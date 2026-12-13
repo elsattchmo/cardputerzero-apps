@@ -7,7 +7,7 @@ from jbweb.modules import BadReply
 from jbweb.modules.jumpbox import _word, ctl_words, parse_wifi
 from tests.test_modules import Base, jcall
 
-WIFI = 'OK up "Home Wi-Fi" 72 idle "" "" "No Tailscale: stayed on Home" "Home Wi-Fi" - 72 5 Van "Home Wi-Fi" 40 -1 "a\\"b\\\\c" - -1 3600'
+WIFI = 'OK up "Home Wi-Fi" 72 idle "" "" "No Tailscale: stayed on Home" "Home Wi-Fi" - 72 5 1 1 Van "Home Wi-Fi" 40 -1 2 0 "a\\"b\\\\c" - -1 3600 0 1'
 TS = "OK Running 100.64.0.2 tail.ts.net - -"
 PSK = "hunter two 2!"
 
@@ -86,9 +86,20 @@ class WifiTest(Base):
             return b'OK "Cafe Net" 55 1 Open 80 0\n'
         if line.startswith("wifi "):
             return self.wifi_reply
-        return b"OK\n"
+        if line == "autojoin":
+            return b'OK idle "Home Wi-Fi" waiting "" Pixel\n'
+        if line == "get wifi_autojoin":
+            return b"OK 1\n"
+        if line == "get bt_autojoin":
+            return b"OK 0\n"
+        if line == "get wifi_order":
+            return b"OK u1,u2\n"
+        if line == "get bt_pref":
+            return b"OK aa:bb:cc:dd:ee:ff:1,11:22:33:44:55:66:0\n"
+        return self.ok_reply
 
     wifi_reply = b"OK\n"
+    ok_reply = b"OK\n"
 
     async def asyncSetUp(self):
         await super().asyncSetUp()
@@ -103,9 +114,9 @@ class WifiTest(Base):
         st, b, _ = await self.act("wifi-state")
         self.assertEqual(st, 200)
         self.assertEqual((b["state"], b["ssid"], b["signal"], b["step"], b["note"]), ("up", "Home Wi-Fi", 72, "idle", "No Tailscale: stayed on Home"))
-        self.assertEqual(b["nets"], [{"ssid": "Home Wi-Fi", "via": "-", "signal": 72, "age": 5},
-                                     {"ssid": "Van", "via": "Home Wi-Fi", "signal": 40, "age": -1},
-                                     {"ssid": 'a"b\\c', "via": "-", "signal": -1, "age": 3600}])
+        self.assertEqual(b["nets"], [{"ssid": "Home Wi-Fi", "via": "-", "signal": 72, "age": 5, "prio": 1, "auto": True},
+                                     {"ssid": "Van", "via": "Home Wi-Fi", "signal": 40, "age": -1, "prio": 2, "auto": False},
+                                     {"ssid": 'a"b\\c', "via": "-", "signal": -1, "age": 3600, "prio": 0, "auto": True}])
         self.assertEqual(b["ts"], {"state": "Running", "addr": "100.64.0.2"})
 
     async def test_reachable_ts_state_passes_through(self):
@@ -128,7 +139,7 @@ class WifiTest(Base):
         self.assertEqual(ctl_words('a "b c" "" "x\\"y\\\\"'), ["a", "b c", "", 'x"y\\'])
         with self.assertRaises(BadReply):
             ctl_words('a "unterminated')
-        self.assertEqual(len(parse_wifi('up X 5 idle "" "" ""  A - 1 2 B')["nets"]), 1)   # a cut-short reply drops the partial one
+        self.assertEqual(len(parse_wifi('up X 5 idle "" "" ""  A - 1 2 1 1 B')["nets"]), 1)   # a cut-short reply drops the partial one
         with self.assertRaises(BadReply):
             parse_wifi("up X")
 
@@ -183,6 +194,61 @@ class WifiTest(Base):
         for via in ("Nowhere", "Van", "-", "x\ny"):
             st, _, lines = await self.act("wifi-via", {"ssid": "Van", "via": via})
             self.assertEqual((st, lines), (400, []), via)
+
+    async def test_radio(self):
+        self.assertEqual((await self.act("radio", {"radio": "bt", "on": False}))[:3:2], (200, ["radio bt off"]))
+        self.assertEqual((await self.act("radio", {"radio": "wifi", "on": True}))[2], ["radio wifi on"])
+        self.ok_reply = b"OK the hotspot is off too\n"
+        st, b, _ = await self.act("radio", {"radio": "wifi", "on": False})
+        self.assertEqual((st, b), (200, {"ok": True, "note": "the hotspot is off too"}))
+        for body in ({"radio": "usb", "on": True}, {"radio": "bt", "on": "no"}, {"radio": "bt"}, {"on": True}):
+            self.assertEqual((await self.act("radio", body))[::2], (400, []), body)
+
+    async def test_wifi_order(self):
+        self.assertEqual((await self.act("wifi-order", {"ssids": ["Home Wi-Fi", "Van"]}))[2], ['wifi order "Home Wi-Fi" "Van"'])
+        self.assertEqual((await self.act("wifi-order", {"ssids": []}))[2], ["wifi order -"])
+        self.assertEqual((await self.act("wifi-order", {"ssids": ["-"]}))[2], ['wifi order "-"'])
+        for body in ({"ssids": ["A", "A"]}, {"ssids": ["x" * 33]}, {"ssids": "A"}, {"ssids": [["a"]]}, {"ssids": [5]}, {}, {"ssids": [str(i) for i in range(17)]}):
+            self.assertEqual((await self.act("wifi-order", body))[::2], (400, []), body)
+        st, b, lines = await self.act("wifi-order", {"ssids": ["%02d" % i + "x" * 30 for i in range(16)]})
+        self.assertEqual((st, lines, b["err"]), (400, [], "too many long network names to save at once"))
+        self.wifi_reply = b"ERR no saved network Gone\n"
+        self.assertEqual((await self.act("wifi-order", {"ssids": ["Gone"]}))[:2], (409, {"err": "no saved network Gone"}))
+
+    async def test_wifi_auto(self):
+        self.assertEqual((await self.act("wifi-auto", {"ssid": "Van", "on": False}))[2], ['wifi auto "Van" 0'])
+        self.assertEqual((await self.act("wifi-auto", {"ssid": "Van", "on": True}))[2], ['wifi auto "Van" 1'])
+        for body in ({"ssid": "Van", "on": 1}, {"ssid": "", "on": True}, {"ssid": "Van"}):
+            self.assertEqual((await self.act("wifi-auto", body))[::2], (400, []), body)
+        self.wifi_reply = b"ERR joins through Home: connect by hand\n"
+        self.assertEqual((await self.act("wifi-auto", {"ssid": "Van", "on": True}))[0], 409)
+
+    async def test_autojoin(self):
+        st, b, lines = await self.act("autojoin")
+        self.assertEqual((st, lines), (200, ["autojoin", "get wifi_autojoin", "get wifi_order", "get bt_autojoin"]))
+        self.assertEqual(b, {"wifi": {"state": "idle", "name": "Home Wi-Fi", "on": True, "order_set": True, "hotspot": "Pixel"},
+                             "bt": {"state": "waiting", "name": "", "on": False}})
+        st, b, lines = await self.act("autojoin", {"wifi": False, "bt": True})
+        self.assertEqual(lines[:2], ["set wifi_autojoin 0", "set bt_autojoin 1"])
+        self.assertEqual((await self.act("autojoin", {"bt": True}))[2][0], "set bt_autojoin 1")
+        for body in ({"wifi": 1}, {"bt": "on"}):
+            self.assertEqual((await self.act("autojoin", body))[::2], (400, []), body)
+
+    async def test_bt_pref(self):
+        st, b, lines = await self.act("bt-pref")
+        self.assertEqual((st, lines), (200, ["get bt_pref"]))
+        self.assertEqual(b, {"list": [{"mac": "aa:bb:cc:dd:ee:ff", "auto": True}, {"mac": "11:22:33:44:55:66", "auto": False}]})
+        st, b, lines = await self.act("bt-pref", {"list": [{"mac": "AA:BB:CC:DD:EE:FF", "auto": True}]})
+        self.assertEqual(lines[0], "bt pref aa:bb:cc:dd:ee:ff:1")
+        self.assertEqual((await self.act("bt-pref", {"list": []}))[2][0], "bt pref -")
+        self.assertEqual((await self.act("bt-pref", {"list": [{"mac": "a:b", "auto": True}, {"mac": "aa:bb:cc:dd:ee:ff", "auto": 1}]}))[::2], (400, []))
+        for lst in ([{"mac": "aa:bb:cc:dd:ee", "auto": True}], [{"mac": "aa:bb:cc:dd:ee:ff", "auto": 1}], "x", [{"auto": True}],
+                    [{"mac": "aa:bb:cc:dd:ee:ff", "auto": True}] * 2):
+            self.assertEqual((await self.act("bt-pref", {"list": lst}))[::2], (400, []), lst)
+        nine = [{"mac": "aa:bb:cc:dd:ee:%02x" % i, "auto": True} for i in range(9)]
+        st, b, lines = await self.act("bt-pref", {"list": nine})
+        self.assertEqual((st, b.get("err"), lines), (400, "at most 8 preferred phones", []))
+        self.assertEqual((await self.act("bt-pref", {"list": nine[:8]}))[2][0].count(":1"), 8)
 
     async def test_down(self):
         self.fake.srv.close()

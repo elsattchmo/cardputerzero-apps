@@ -3,7 +3,11 @@ ext_5v_out for a moment (every EXT signal goes through level translators fed by 
 restores the power and writes the result to CAP_FILE, which jumpboxd's Ports tab (jumpbox >= 0.3.8) also reads.
 jbweb keeps a copy in its store. The 5 V is never left on to show the card.
 
-GET  /api/io/cap          {cap: {...} or null, power: 0|1|null, busy: bool}
+GET  /api/io/cap          {cap: {...} or null, power: 0|1|null, busy: bool, stale: bool}
+                          stale: the result is from before this boot, so the Cap may have been swapped since: never shown as fitted
+Detect also runs once per boot, BOOT_DELAY after start (retried every BOOT_RETRY while Sub-GHz has the radio);
+the marker MARKER says it ran (/run/jbweb is a RuntimeDirectory: gone at reboot; kept over a jbweb restart only because
+jbwebd.service has RuntimeDirectoryPreserve=restart).
 POST /api/io/cap_detect   {cap: {...}}  (409 while a Sub-GHz tool has the radio)
 """
 import asyncio
@@ -14,6 +18,8 @@ import time
 from .http import Response
 
 CAP_FILE = "/var/lib/jbweb-cap/cap"
+MARKER = "/run/jbweb/cap-detected"
+BOOT_DELAY, BOOT_RETRY = 20, 60
 POWER = "/sys/class/leds/ext_5v_out/brightness"
 CES = (("ce1", "/dev/spidev0.1"), ("ce2", "/dev/spidev0.2"))
 
@@ -59,7 +65,7 @@ def probe(exists=os.path.exists, open_spi=None, now=time.time):
                 break
     chips = " ".join(found.values())
     if "cc1101" in chips:
-        name = "CC1101 sub-GHz + NFC"
+        name = "Sub-GHz CC1101" + (" + NFC" if "st25r3916" in chips else "")   # NFC only when it answered
     elif "sx1262" in chips:
         name = "LoRa SX1262"
     elif "st25r3916" in chips:
@@ -90,13 +96,19 @@ def parse(text):
     return d
 
 
+def boot_time():
+    with open("/proc/uptime") as f:
+        return time.time() - float(f.read().split()[0])
+
+
 def main():   # run by the root helper (jbweb-script cap-detect), with the Cap powered
     sys.stdout.write(probe())
 
 
 class CapCard:
-    def __init__(self, app, path=CAP_FILE, power=POWER):
-        self.app, self.path, self.power = app, path, power
+    def __init__(self, app, path=CAP_FILE, power=POWER, marker=MARKER, boot=boot_time, delay=BOOT_DELAY, retry=BOOT_RETRY):
+        self.app, self.path, self.power, self.marker, self.boot, self.delay, self.retry = app, path, power, marker, boot, delay, retry
+        self.done = False   # in memory too, if /run/jbweb is not writable
         self.lock = asyncio.Lock()
         app.route("GET", "/api/io/cap", self._get)
         app.route("POST", "/api/io/cap_detect", self._detect)
@@ -117,23 +129,53 @@ class CapCard:
                 pw = int(f.read().strip())
         except (OSError, ValueError):
             pw = None
-        return {"cap": cap, "power": pw, "busy": self.busy()}
+        try:
+            stale = bool(cap) and cap["time"] < self.boot() - 5
+        except (OSError, ValueError):
+            stale = True   # boot time unknown: do not claim a hat
+        return {"cap": cap, "power": pw, "busy": self.busy(), "stale": stale}
 
     async def _get(self, req):
         return Response.json(await asyncio.get_running_loop().run_in_executor(None, self.read))
 
-    async def _detect(self, req):
-        who = req.peer[0] if req.peer else "?"
-        if self.busy():
-            return Response.json({"err": "Sub-GHz is using the Cap: stop its tool first"}, 409)
-        if self.lock.locked():
-            return Response.json({"err": "already detecting"}, 409)
+    async def _run(self, who):
+        """Detect through the root helper: (cap, None) or (None, error text)."""
         async with self.lock:
             code, out = await asyncio.get_running_loop().run_in_executor(None, self.app.system._root_verb, "cap-detect")
         cap = parse(out) if code == 0 else None
         if not cap:
             self.app.store.log("action", "web", who, "cap detect: failed")
-            return Response.json({"err": (out or "detect failed").strip()[-300:]}, 502)
+            return None, (out or "detect failed").strip()[-300:]
         self.app.store.set("cap.last", cap)
         self.app.store.log("action", "web", who, "cap detect: " + cap["name"])
-        return Response.json({"cap": cap})
+        self._mark()
+        return cap, None
+
+    def _mark(self):
+        self.done = True
+        try:
+            os.makedirs(os.path.dirname(self.marker), exist_ok=True)
+            open(self.marker, "w").close()
+        except OSError:
+            pass
+
+    def start(self):   # once per boot, a little after jbweb starts
+        self.app.loop.create_task(self._boot())
+
+    async def _boot(self):
+        await asyncio.sleep(self.delay)
+        while not (self.done or os.path.exists(self.marker)):
+            if self.busy() or self.lock.locked():   # a Sub-GHz tool has the radio: never power the header under it
+                await asyncio.sleep(self.retry)
+                continue
+            _, err = await self._run("boot")
+            if err:   # logged once; not retried until the next boot or the button
+                self._mark()
+
+    async def _detect(self, req):
+        if self.busy():
+            return Response.json({"err": "Sub-GHz is using the Cap: stop its tool first"}, 409)
+        if self.lock.locked():
+            return Response.json({"err": "already detecting"}, 409)
+        cap, err = await self._run(req.peer[0] if req.peer else "?")
+        return Response.json({"cap": cap} if cap else {"err": err}, 200 if cap else 502)

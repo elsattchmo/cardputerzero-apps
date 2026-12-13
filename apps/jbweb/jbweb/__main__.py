@@ -68,7 +68,7 @@ def main(argv=None):
     from .bluetooth import Bluetooth
     bt = Bluetooth(app)
     from .ioports import IO
-    IO(app)
+    io = IO(app)
     from .firewall import Firewall
     fw = Firewall(app, mods)
     from .devctl import DevCtl
@@ -86,6 +86,7 @@ def main(argv=None):
         fw.start()
         bt.start()
         dev.start()
+        io.cap.start()
         sched.plan()
         try:
             await app.serve()

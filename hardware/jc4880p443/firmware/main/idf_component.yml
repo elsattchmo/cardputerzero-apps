@@ -1,0 +1,9 @@
+dependencies:
+  idf: ">=5.5"
+  espressif/esp_lcd_st7701: "^1.1.0"
+  espressif/esp_lcd_touch_gt911: "^1.1.0"
+  espressif/esp_tinyusb: "^1.7.0"
+  espressif/esp_wifi_remote: "^0.14.0"
+  espressif/esp_hosted: "^2.0.0"
+  espressif/mdns: "^1.8.0"
+  espressif/esp_video: "^2.6.0"

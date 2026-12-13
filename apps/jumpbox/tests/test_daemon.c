@@ -1,6 +1,7 @@
 /* Unit tests for the jumpboxd core: dry netctl, fake clock, fake environment, in-process commands. */
 #define _GNU_SOURCE
 #include "../src/daemon/jbd.h"
+#include "../src/daemon/links.h"
 #include "../../lanprobe/src/lan/netctl.h"
 #include "../src/common/ctl.h"
 #include "net/net.h"
@@ -27,7 +28,8 @@ static int failures;
 /* ---- fake environment ---- */
 static int f_link = 1, f_chan = 6, f_inet_eth = 1, f_inet_wlan = 1, f_clients = 1, f_reply = 1, f_ts = 0;
 static int f_calls, f_inet_calls, f_eth_probes;   /* env calls that would touch the network (internet(NULL) only cancels) */
-static int e_link(const char *d) { (void)d; f_calls++; return f_link; }
+static int f_bnep;   /* bnep0 (the phone's Bluetooth tethering) is up */
+static int e_link(const char *d) { f_calls++; return strcmp(d, "eth0") ? f_bnep : f_link; }
 static int e_chan(const char *w) { (void)w; f_calls++; return f_chan; }
 static int f_inet_pending;   /* the next N internet() calls are still connecting (-1) */
 static int e_inet(const char *d) { if (!d) return 0; f_calls++; f_inet_calls++; f_eth_probes += !strcmp(d, "eth0"); if (f_inet_pending > 0) { f_inet_pending--; return -1; } return !strcmp(d, "eth0") ? f_inet_eth : f_inet_wlan; }
@@ -64,12 +66,50 @@ static const char *f_ts_addrs = "";   /* Self.Addrs entries in tailscale status 
 static char f_con[32] = "Phone", f_runs[16384];
 static int f_nft_fail;   /* the guard's `nft -f` fails */
 static int f_ll;         /* eth0 holds the Links address (169.254.1.250/16) */
+static int f_ts_pending; /* tailscale set / logout keep running until lk_test_finish */
+static int f_phone_prof; /* a third saved network, Pixel: the phone's hotspot (uuid PU), in range */
+#define PU "0b4c3c1e-1111-4222-8333-944455556666"
+/* the preferred-order tests: saved Home, Shed and Van (Van joins through Home), all autoconnect but Van */
+static int f_home, f_shed_range, f_shed_auto, f_shed_fail;
+#define HU "11111111-1111-4111-8111-111111111111"
+#define SU "22222222-2222-4222-8222-222222222222"
+#define VU "33333333-3333-4333-8333-333333333333"
+static int e_run_home(const char *all, char *out, size_t n)
+{
+    if (strstr(all, "UUID,TYPE"))
+        snprintf(out, n, HU ":802-11-wireless\n" SU ":802-11-wireless\n" VU ":802-11-wireless\n%s",
+                 f_phone_prof ? PU ":802-11-wireless\n" : "");
+    else if (strstr(all, "connection show " HU))
+        snprintf(out, n, "connection.id:Home\nconnection.uuid:" HU "\nconnection.autoconnect:yes\n802-11-wireless.ssid:Home\n\n"
+                         "connection.id:Shed\nconnection.uuid:" SU "\nconnection.autoconnect:%s\n802-11-wireless.ssid:Shed\n\n"
+                         "connection.id:Van\nconnection.uuid:" VU "\nconnection.autoconnect:no\n802-11-wireless.ssid:Van\n%s",
+                 f_shed_auto ? "yes" : "no",
+                 f_phone_prof ? "\nconnection.id:Pixel\nconnection.uuid:" PU "\nconnection.autoconnect:yes\n802-11-wireless.ssid:Pixel\n" : "");
+    else if (strstr(all, "wifi list"))
+        snprintf(out, n, " :Home:60:WPA2:6\n%s :Van:40:WPA2:6\n%s", f_shed_range ? " :Shed:50:WPA2:6\n" : "",
+                 f_phone_prof ? " :Pixel:80:WPA2:6\n" : "");
+    else if (strstr(all, "connection up uuid " SU) && f_shed_fail) {
+        f_con[0] = 0;   /* NetworkManager leaves wlan0 disconnected */
+        snprintf(out, n, "Error: Connection activation failed.\n");
+        return 4;
+    } else if (strstr(all, "connection up uuid "))
+        snprintf(f_con, sizeof f_con, "%s", strstr(all, SU) ? "Shed" : strstr(all, VU) ? "Van" : strstr(all, PU) ? "Pixel" : "Home");
+    else if (strstr(all, "DEVICE,TYPE,STATE,CONNECTION"))
+        snprintf(out, n, "wlan0:wifi:%s:%s\n", f_con[0] ? "connected" : "disconnected", f_con);
+    return 0;
+}
 static int e_run(char *const argv[], char *out, size_t n)
 {
     char all[512] = "";
     for (int i = 0; argv[i]; i++) snprintf(all + strlen(all), sizeof all - strlen(all), "%s ", argv[i]);
     snprintf(f_runs + strlen(f_runs), sizeof f_runs - strlen(f_runs), "%s\n", all);
     out[0] = 0;
+    if (f_home && strstr(all, "nmcli ")) return e_run_home(all, out, n);
+    if (f_ts_pending && (strstr(all, "tailscale set ") || strstr(all, "tailscale logout "))) return LK_RUN_PENDING;
+    if (strstr(all, "tailscale ping ")) {
+        snprintf(out, n, "pong from p (100.64.0.9) via 192.0.2.7:41641 in 3ms\n");
+        return 0;
+    }
     if (f_nft_fail && strstr(all, "guard.nft")) {
         snprintf(out, n, "Error: Could not process rule: No such file or directory\n");
         return 1;
@@ -87,12 +127,16 @@ static int e_run(char *const argv[], char *out, size_t n)
     else if (strstr(all, "DEVICE,TYPE,STATE,CONNECTION"))
         snprintf(out, n, "wlan0:wifi:connected:%s\n", f_con);
     else if (strstr(all, "UUID,TYPE"))
-        snprintf(out, n, "u-phone:802-11-wireless\nu-work:802-11-wireless\n");
+        snprintf(out, n, "u-phone:802-11-wireless\nu-work:802-11-wireless\n%s", f_phone_prof ? PU ":802-11-wireless\n" : "");
     else if (strstr(all, "connection show u-phone"))
-        snprintf(out, n, "connection.id:Phone\nconnection.uuid:u-phone\n802-11-wireless.ssid:Phone\n\n"
-                         "connection.id:Work\nconnection.uuid:u-work\n802-11-wireless.ssid:Work Corp\n");
+        snprintf(out, n, "connection.id:Phone\nconnection.uuid:u-phone\nconnection.autoconnect-priority:10\n802-11-wireless.ssid:Phone\n\n"
+                         "connection.id:Work\nconnection.uuid:u-work\nconnection.autoconnect-priority:5\n"
+                         "802-11-wireless.ssid:Work Corp\n%s",
+                 f_phone_prof ? "\nconnection.id:Pixel\nconnection.uuid:" PU "\n802-11-wireless.ssid:Pixel\n" : "");
     else if (strstr(all, "wifi list"))
-        snprintf(out, n, " :Phone:70:WPA2:6\n :Work Corp:55:WPA2:6\n");
+        snprintf(out, n, " :Phone:70:WPA2:6\n :Work Corp:55:WPA2:6\n%s", f_phone_prof ? " :Pixel:80:WPA2:6\n" : "");
+    else if (strstr(all, "connection up uuid " PU))
+        snprintf(f_con, sizeof f_con, "Pixel");
     else if (strstr(all, "connection up uuid u-work"))
         snprintf(f_con, sizeof f_con, "Work");
     else if (strstr(all, "connection up uuid u-phone"))
@@ -101,7 +145,7 @@ static int e_run(char *const argv[], char *out, size_t n)
 }
 static const jbd_env_t fake = { e_link, e_chan, e_inet, e_clients, e_reply, e_ts, e_reach, e_run };
 
-static char root[64], etc[96], var[96], run[96], fwd[96], conf[96], reply[16384];
+static char root[64], etc[96], var[96], run[96], fwd[96], conf[96], netd[96], reply[16384];
 static double now;
 
 static void put_file(const char *dir, const char *name, const char *text)
@@ -126,7 +170,7 @@ static void put_arp(const char *dev, const char *v)
 
 static char *slurp(const char *dir, const char *name)
 {
-    static char buf[8192];
+    static char buf[32768];   /* the guard ruleset is past 8 KB */
     char p[160];
     snprintf(p, sizeof p, "%s/%s", dir, name);
     FILE *f = fopen(p, "r");
@@ -146,12 +190,16 @@ static int exists(const char *dir, const char *name)
 /* fresh dirs, default fake env; settings with a known PSK */
 static void fresh(const char *conf, const char *profiles)
 {
-    char cmd[512];
-    snprintf(cmd, sizeof cmd, "rm -rf %s/etc %s/var %s/run && mkdir -p %s/etc %s/var %s/run", root, root, root, root, root, root);
-    if (system(cmd)) exit(1);
+    char cmd[640];
+    snprintf(cmd, sizeof cmd, "rm -rf %s/etc %s/var %s/run %s/net && mkdir -p %s/etc %s/var %s/run %s/net/bnep0", root, root,
+             root, root, root, root, root, root);
+    if (system(cmd)) exit(1);   /* net: /sys/class/net, bnep0 unbridged (up when f_bnep) */
     put_file(etc, "jumpbox.conf", conf ? conf : "ssid=JumpBox-TEST\npsk=Secr3tPassW0\n");
     if (profiles) put_file(etc, "profiles.conf", profiles);
     f_link = 1; f_chan = 6; f_inet_eth = 1; f_inet_wlan = 1; f_clients = 1; f_reply = 1; f_ts = 0; f_inet_pending = 0;
+    f_bnep = f_phone_prof = f_home = f_shed_fail = 0;
+    f_shed_range = f_shed_auto = 1;
+    jbd_test_ssh(-1);
     f_reach_out = "hello\n"; f_reach_code = f_reach_sleep = f_reach_fail = 0;
     now = 1000;
     FILE *f = fopen(fwd, "w");   /* the kernel's ip_forward, off */
@@ -260,7 +308,7 @@ static void test_on_off(void)
     settle(j);
     CHECK_STR(jbd_dry_log(j) + mark, "nmcli connection delete jumpbox-v-v20\nnmcli connection delete jumpbox-ap\n"
                                      "iw dev ap0 del\nsysctl -w net.ipv4.ip_forward=0\nnft delete table inet jumpbox\n"
-                                     "sysctl -w net.ipv4.conf.wlan0.arp_ignore=0\nsysctl -w net.ipv4.conf.eth0.arp_ignore=0\n");
+                                     "sysctl -e -w net.ipv4.conf.wlan0.arp_ignore=0\nsysctl -e -w net.ipv4.conf.eth0.arp_ignore=0\n");
     CHECK_STR(field(j, "ap"), "0");
     CHECK_STR(field(j, "routing"), "0");
     CHECK(!exists(run, "eth0.lock"));
@@ -288,7 +336,7 @@ static void test_start_replays_before_restore(void)
     put_file(var, "state", "sysctl -w net.ipv4.conf.eth0.arp_ignore=0\nnmcli connection delete jumpbox-v-old\nrm -rf /\n");
     put_file(var, "last", "ap=1\nrouting=0\nactive=\n");
     jbd_t *j = open_jbd();
-    CHECK(strncmp(jbd_dry_log(j), "nmcli connection delete jumpbox-v-old\nsysctl -w net.ipv4.conf.eth0.arp_ignore=0\n", 80) == 0);
+    CHECK(strncmp(jbd_dry_log(j), "nmcli connection delete jumpbox-v-old\nsysctl -e -w net.ipv4.conf.eth0.arp_ignore=0\n", 83) == 0);   /* pre-0.8.5 line gets -e */
     CHECK(!strstr(jbd_dry_log(j), "rm -rf"));
     at(j, now);
     const char *const want[] = { "nmcli connection delete jumpbox-v-old\n", "iw dev wlan0 interface add ap0", NULL };
@@ -414,7 +462,7 @@ static void test_status_contract(void)
     cmd(j, "status");
     CHECK(strncmp(reply, "OK ", 3) == 0);
     const char *keys[] = { "ap", "routing", "busy", "ssid", "channel", "clients", "uplink", "internet", "tailscale",
-                           "profiles", "clients_list", "err", NULL };
+                           "profiles", "clients_list", "phone_bt", "phone_hs", "usb", "wifi_radio", "bt_radio", "err", NULL };
     const char *p = reply + 3;
     for (int i = 0; keys[i]; i++) {
         size_t l = strlen(keys[i]);
@@ -425,13 +473,13 @@ static void test_status_contract(void)
         p++;
     }
     CHECK_STR(reply, "OK ap=0 routing=0 busy=0 ssid=JumpBox-TEST channel=0 clients=0 uplink=none internet=0 "
-                     "tailscale=off profiles=- clients_list=- err=-");
+                     "tailscale=off profiles=- clients_list=- phone_bt=- phone_hs=- usb=- wifi_radio=1 bt_radio=1 err=-");
     cmd(j, "profile on v20");
     cmd(j, "on");
     at(j, 1000);
     CHECK_STR(cmd(j, "status"), "OK ap=1 routing=1 busy=0 ssid=JumpBox-TEST channel=6 clients=1 uplink=wired internet=1 "
                                 "tailscale=off profiles=v20:20:10.20.0.250/24:down "
-                                "clients_list=aa:bb:cc:00:00:01@10.77.0.10 err=-");
+                                "clients_list=aa:bb:cc:00:00:01@10.77.0.10 phone_bt=- phone_hs=- usb=- wifi_radio=1 bt_radio=1 err=-");
     at(j, 1010);   /* the first ping's reply arrives by the next round */
     CHECK_STR(field(j, "profiles"), "v20:20:10.20.0.250/24:up");
     f_reply = 0;
@@ -478,24 +526,51 @@ static void test_uplink_auto(void)
     at(j, 1000);   /* uplink known before on */
     cmd(j, "on");
     at(j, 1000);
-    const char *r = slurp(run, "rules.nft");
-    CHECK(strstr(r, "oifname \"wlan0\" masquerade") && !strstr(r, "oifname \"eth0\" masquerade"));
+    const char *r = slurp(run, "rules.nft");   /* eth0's cable is in but no internet: never forwarded to (a LAN) */
+    CHECK(strstr(r, "oifname \"wlan0\" masquerade") && !strstr(r, "oifname \"eth0\""));
     CHECK_STR(field(j, "uplink"), "wifi");
     f_inet_eth = 1;
     at(j, 1030);   /* not re-evaluated before 60 s */
     CHECK_STR(field(j, "uplink"), "wifi");
     at(j, 1060);
     r = slurp(run, "rules.nft");
-    CHECK(strstr(r, "oifname \"eth0\" masquerade") && !strstr(r, "oifname \"wlan0\" masquerade"));
+    CHECK(strstr(r, "oifname \"eth0\" masquerade") && strstr(r, "oifname \"wlan0\" masquerade"));
     CHECK_STR(field(j, "uplink"), "wired");
+    CHECK(strstr(r, "\t\tiifname \"ap0\" oifname \"eth0\" accept\n") != NULL);   /* internet on eth0: both get NAT */
     CHECK(count(jbd_dry_log(j), "nft -f ") == 2);
-    CHECK_STR(cmd(j, "set uplink wifi"), "OK");
+    CHECK_STR(cmd(j, "set uplink wifi"), "OK");   /* the order becomes "wifi": eth0 is no uplink, never forwarded to */
     at(j, 1061);
     CHECK_STR(field(j, "uplink"), "wifi");
     CHECK(count(jbd_dry_log(j), "nft -f ") == 3);
+    CHECK(!strstr(slurp(run, "rules.nft"), "oifname \"eth0\""));
     CHECK_STR(cmd(j, "set internet_passthrough 0"), "OK");
     at(j, 1062);
     CHECK(!strstr(slurp(run, "rules.nft"), "masquerade"));
+    jbd_close(j);
+}
+
+/* a cable moved from an internet port to a device LAN: no NAT onto eth0 from the link's edge until a new probe passes */
+static void test_eth_moved_no_nat(void)
+{
+    fresh(NULL, NULL);
+    jbd_t *j = open_jbd();
+    cmd(j, "on");
+    at(j, 1000);
+    CHECK(strstr(slurp(run, "rules.nft"), "oifname \"eth0\" masquerade") != NULL);
+    f_link = 0;   /* unplugged */
+    at(j, 1010);
+    CHECK(!strstr(slurp(run, "rules.nft"), "oifname \"eth0\""));
+    f_link = 1, f_inet_eth = 0;   /* into a LAN port: probed at once, no internet */
+    at(j, 1020);
+    CHECK(!strstr(slurp(run, "rules.nft"), "oifname \"eth0\""));
+    f_inet_eth = 1;   /* the LAN gains internet: still nothing until the next probe passes */
+    at(j, 1030);
+    CHECK(!strstr(slurp(run, "rules.nft"), "oifname \"eth0\""));
+    at(j, 1080);
+    CHECK(strstr(slurp(run, "rules.nft"), "\t\tiifname \"ap0\" oifname \"eth0\" accept\n") != NULL);
+    cmd(j, "routing off");   /* routing off forgets the probe too */
+    at(j, 1081);
+    CHECK(!strstr(slurp(run, "rules.nft"), "oifname \"eth0\""));
     jbd_close(j);
 }
 
@@ -663,10 +738,31 @@ static void test_psk_refused(void)
     CHECK(strncmp(cmd(j, "on"), "ERR", 3) == 0);
     CHECK(strncmp(cmd(j, "ap on"), "ERR", 3) == 0);
     CHECK_STR(field(j, "ap"), "0");
+    CHECK_STR(cmd(j, "get psk"), "OK ");   /* empty psk (failed load) stays empty, not "-" */
     CHECK_STR(cmd(j, "set psk Abcdefgh1"), "OK");
     CHECK_STR(cmd(j, "get psk"), "OK Abcdefgh1");
     CHECK(strstr(slurp(etc, "jumpbox.conf"), "psk=Abcdefgh1\n") != NULL);
     CHECK_STR(cmd(j, "ap on"), "OK");
+    CHECK_STR(cmd(j, "get phone_bt"), "OK -");
+    CHECK_STR(cmd(j, "set phone_bt AA:BB:CC:DD:EE:FF"), "OK");
+    CHECK_STR(cmd(j, "get phone_bt"), "OK aa:bb:cc:dd:ee:ff");
+    CHECK_STR(cmd(j, "set phone_bt -"), "OK");
+    CHECK_STR(cmd(j, "get phone_bt"), "OK -");
+    CHECK_STR(cmd(j, "set phone_hotspot 12345678-1234-1234-1234-123456789abc"), "OK");
+    CHECK_STR(cmd(j, "set phone_hotspot -"), "OK");
+    CHECK_STR(cmd(j, "get phone_hotspot"), "OK -");
+    CHECK_STR(cmd(j, "set uplink_order wifi"), "OK");
+    CHECK_STR(cmd(j, "get uplink_order"), "OK wifi");
+    CHECK_STR(cmd(j, "set uplink_order -"), "OK");
+    CHECK_STR(cmd(j, "get uplink_order"), "OK ethernet,wifi,phone-hotspot,phone-bt");
+    CHECK_STR(cmd(j, "get tabs"), "OK -");   /* unset: every available tab */
+    CHECK_STR(cmd(j, "set tabs ts,bogus,status"), "OK");
+    CHECK_STR(cmd(j, "get tabs"), "OK conn,ts,status,settings");
+    CHECK_STR(cmd(j, "set tabs -"), "OK");
+    CHECK_STR(cmd(j, "get tabs"), "OK -");
+    CHECK_STR(cmd(j, "set tabs conn,status,ports,wifi,ts,join,vlans,settings"), "OK");
+    CHECK_STR(cmd(j, "get tabs"), "OK conn,status,ports,wifi,ts,join,vlans,settings");   /* exact: hides CYD / Mesh */
+    CHECK(strncmp(cmd(j, "set phone_bt zz"), "ERR", 3) == 0);
     CHECK_STR(cmd(j, "set ssid bad ssid"), "ERR ssid must be 1-32 characters from A-Z a-z 0-9 . _ / : = -");
     CHECK_STR(cmd(j, "bogus"), "ERR unknown command");
     jbd_close(j);
@@ -795,7 +891,7 @@ static void test_clients_list(void)
     cmd(j, "ap on");
     at(j, 1000);
     CHECK_STR(field(j, "clients"), "2");
-    CHECK(strstr(cmd(j, "status"), " clients_list=aa:bb:cc:00:00:01@10.77.0.10,aa:bb:cc:00:00:02@- err=-") != NULL);
+    CHECK(strstr(cmd(j, "status"), " clients_list=aa:bb:cc:00:00:01@10.77.0.10,aa:bb:cc:00:00:02@- phone_bt=- phone_hs=- usb=- wifi_radio=1 bt_radio=1 err=-") != NULL);
     f_clients = 0;
     at(j, 1010);
     CHECK_STR(field(j, "clients_list"), "-");
@@ -1331,7 +1427,7 @@ static void test_arp_ignore_already_set(void)
     size_t mark = strlen(jbd_dry_log(j));
     cmd(j, "off");
     at(j, 1002);
-    CHECK(strstr(jbd_dry_log(j) + mark, "sysctl -w net.ipv4.conf.eth0.arp_ignore=0\n") != NULL);
+    CHECK(strstr(jbd_dry_log(j) + mark, "sysctl -e -w net.ipv4.conf.eth0.arp_ignore=0\n") != NULL);
     CHECK(!strstr(jbd_dry_log(j), "wlan0.arp_ignore"));
     cmd(j, "on");   /* on again: set again */
     at(j, 1003);
@@ -1474,6 +1570,99 @@ static void test_socket(void)
     CHECK(!exists(run, "ctl"));
 }
 
+/* ts verbs that wait for tailscale over the socket: the reply comes later, to that client only; nothing else stalls */
+static int ctl_client(const char *path)
+{
+    struct sockaddr_un a = { .sun_family = AF_UNIX };
+    snprintf(a.sun_path, sizeof a.sun_path, "%s", path);
+    int c = socket(AF_UNIX, SOCK_STREAM, 0);
+    CHECK(connect(c, (struct sockaddr *)&a, sizeof a) == 0);
+    return c;
+}
+
+static void say(int c, const char *line) { CHECK(write(c, line, strlen(line)) == (ssize_t)strlen(line)); }
+
+/* what c was sent over up to `rounds` serve + tick rounds of 0.1 s ("" nothing) */
+static const char *heard(jbd_t *j, int c, int rounds)
+{
+    static char buf[4096];
+    size_t got = 0;
+    buf[0] = 0;
+    for (int i = 0; i < rounds && !strchr(buf, '\n'); i++) {
+        jbd_serve(j, 0);
+        jbd_tick(j, now += 0.1);
+        ssize_t r = recv(c, buf + got, sizeof buf - 1 - got, MSG_DONTWAIT);
+        if (r > 0) got += (size_t)r;
+        buf[got] = 0;
+    }
+    return buf;
+}
+
+static void test_ts_later(void)
+{
+    fresh(NULL, NULL);
+    jbd_t *j = open_jbd();
+    char path[108];
+    snprintf(path, sizeof path, "%s/ctl", run);
+    CHECK(jbd_listen(j, path) == 0);
+    lk_t *lk = jbd_test_lk(j);
+    now = 1000;
+    jbd_tick(j, now);
+    int a = ctl_client(path), b = ctl_client(path), c = ctl_client(path);
+    f_ts_pending = 1;
+
+    /* A waits; B's reads and C's busy answer meanwhile; finishing gives A its OK and nobody else anything */
+    say(a, "ts accept-dns on\n");
+    CHECK_STR(heard(j, a, 5), "");
+    say(b, "ts info\n");
+    CHECK(!strncmp(heard(j, b, 5), "OK ", 3));
+    say(b, "wifi\n");
+    CHECK(!strncmp(heard(j, b, 5), "OK ", 3));
+    say(c, "ts logout\n");
+    CHECK_STR(heard(j, c, 5), "ERR busy: wait\n");
+    lk_test_finish(lk, LK_LATER_ACT, 0, "");
+    CHECK_STR(heard(j, a, 5), "OK\n");
+    CHECK_STR(heard(j, b, 2), "");
+    CHECK_STR(heard(j, c, 2), "");
+
+    /* no exit in 10 s: A is told so; the child keeps its slot until it ends */
+    say(a, "ts accept-dns off\n");
+    CHECK_STR(heard(j, a, 5), "");
+    CHECK_STR(heard(j, a, 120), "ERR tailscale did not finish in 10 s\n");
+    lk_test_finish(lk, LK_LATER_ACT, 0, "");
+    heard(j, a, 2);
+
+    /* A's child has exited, not yet reaped, when B's ping and C's action arrive in one round: each gets its own */
+    say(a, "ts accept-dns on\n");
+    CHECK_STR(heard(j, a, 3), "");
+    lk_test_finish(lk, LK_LATER_ACT, 0, "");
+    say(b, "ts ping 100.64.0.9\n");
+    say(c, "ts logout\n");
+    jbd_serve(j, 100);
+    CHECK_STR(heard(j, c, 3), "ERR busy: wait\n");
+    CHECK_STR(heard(j, b, 3), "OK 3 direct 192.0.2.7:41641\n");
+    CHECK_STR(heard(j, a, 3), "OK\n");
+
+    /* A hangs up while it waits: its slot frees at once and its pending reply wedges nothing */
+    say(a, "ts accept-dns off\n");
+    CHECK_STR(heard(j, a, 3), "");
+    close(a);
+    heard(j, b, 3);
+    int d = ctl_client(path), e = ctl_client(path);   /* the 4th and 5th: only if A's slot is free */
+    say(e, "ts info\n");
+    CHECK(!strncmp(heard(j, e, 5), "OK ", 3));
+    lk_test_finish(lk, LK_LATER_ACT, 0, "");
+    heard(j, b, 3);
+    say(b, "ts accept-dns on\n");
+    CHECK_STR(heard(j, b, 3), "");
+    lk_test_finish(lk, LK_LATER_ACT, 0, "");
+    CHECK_STR(heard(j, b, 3), "OK\n");
+    f_ts_pending = 0;
+    close(b), close(c), close(d), close(e);
+    jbd_serve(j, 10);
+    jbd_close(j);
+}
+
 /* the via chain runs in the daemon: the screen app (a ctl client) may quit and come back mid-chain.
  * via_wait from jumpbox.conf: Tailscale never comes up on the target, so back to Phone after 10 s, not 45 */
 static void test_wifi_via_over_socket(void)
@@ -1519,6 +1708,315 @@ static void test_wifi_via_over_socket(void)
     CHECK(strstr(buf, "\"No Tailscale: stayed on Phone\"") != NULL);
     CHECK(!strncmp(buf, "OK up Phone ", 12));
     jbd_close(j);
+}
+
+/* the uplink checker: busy signals, NetworkManager priorities from the order, and never a switch away from a link in use */
+static void test_uplink_checker(void)
+{
+    fresh("ssid=JumpBox-TEST\npsk=Secr3tPassW0\nphone_hotspot=" PU "\nphone_bt=aa:bb:cc:dd:ee:ff\n", NULL);
+    f_phone_prof = 1;
+    snprintf(f_con, sizeof f_con, "Pixel");
+    jbd_t *j = open_jbd();
+    f_runs[0] = 0;
+    at(j, 1000);
+    CHECK_STR(cmd(j, "idle"), "OK idle");
+    CHECK_STR(cmd(j, "busy page 30"), "OK");
+    CHECK_STR(cmd(j, "idle"), "OK busy page");
+    at(j, 1029);
+    CHECK_STR(cmd(j, "idle"), "OK busy page");
+    at(j, 1030);
+    CHECK_STR(cmd(j, "idle"), "OK idle");
+    CHECK(!strncmp(cmd(j, "busy ssh 30"), "ERR ", 4));
+    CHECK(!strncmp(cmd(j, "busy page 121"), "ERR ", 4));
+
+    /* route metrics from the order (100 x position, from 200: no ethernet in it) on every saved profile and phone-bt;
+     * a priority on the phone hotspot only, just above or below the user's own (Phone 10, Work 5: kept); one nmcli at
+     * a time, once per value */
+#define MOD "nmcli connection modify "
+    CHECK_STR(cmd(j, "uplink order phone-hotspot, wifi,bogus"), "OK phone-hotspot,wifi");
+    for (int i = 0; i < 12; i++) jbd_tick(j, now += 0.5);
+    CHECK(count(f_runs, MOD "uuid " PU " ipv4.route-metric 200 ipv6.route-metric 200 connection.autoconnect-priority 11 \n") == 1);
+    CHECK(count(f_runs, MOD "uuid u-phone ipv4.route-metric 300 ipv6.route-metric 300 \n") == 1);
+    CHECK(count(f_runs, MOD "uuid u-work ipv4.route-metric 300 ipv6.route-metric 300 \n") == 1);
+    CHECK(count(f_runs, MOD "id jumpbox-phone-bt ipv4.route-metric 500 ipv6.route-metric 500 \n") == 1);   /* not in it */
+    CHECK_STR(cmd(j, "uplink order -"), "OK ethernet,wifi,phone-hotspot,phone-bt");
+    for (int i = 0; i < 12; i++) jbd_tick(j, now += 0.5);
+    /* ethernet in the order: around its position, eth0 keeping NetworkManager's 100 (wifi 110, hotspot 120, bt 130) */
+    CHECK(count(f_runs, MOD "uuid " PU " ipv4.route-metric 120 ipv6.route-metric 120 connection.autoconnect-priority 4 \n") == 1);
+    CHECK(count(f_runs, MOD "uuid u-work ipv4.route-metric 110 ipv6.route-metric 110 \n") == 1);
+    CHECK(count(f_runs, MOD "id jumpbox-phone-bt ipv4.route-metric 130 ipv6.route-metric 130 \n") == 2);   /* at open, and now */
+    CHECK(count(f_runs, "connection modify") == 9);
+    /* live on wlan0 (on Pixel, the phone hotspot): its profile's new metric applies only at the next connection */
+    CHECK(count(f_runs, "nmcli device modify wlan0 ipv4.route-metric 200 ipv6.route-metric 200 \n") == 1);
+    CHECK(count(f_runs, "nmcli device modify wlan0 ipv4.route-metric 120 ipv6.route-metric 120 \n") == 1);
+    CHECK(count(f_runs, "autoconnect-priority ") == 2);   /* the user's own priorities are never written */
+    CHECK(!strstr(f_runs, "autoconnect "));   /* a via network's autoconnect=no is never touched */
+
+    /* on the phone's hotspot, a higher kind (Wi-Fi) in range, an SSH session up: never a connection up */
+    f_inet_eth = 0, f_clients = 0, f_bnep = 1;
+    jbd_test_ssh(1);
+    cmd(j, "on");
+    f_runs[0] = 0;
+    for (int i = 0; i < 60; i++) at(j, now + 5);
+    CHECK(!strstr(f_runs, "connection up"));
+    CHECK_STR(cmd(j, "uplink"), "OK phone-hotspot ethernet,wifi,phone-hotspot,phone-bt wifi,phone-hotspot,phone-bt stay "
+                               "stayed: ssh in use");
+    CHECK_STR(cmd(j, "idle"), "OK busy ssh");
+    CHECK_STR(field(j, "uplink"), "phone-hotspot");
+    for (int i = 0; i < 2; i++) {   /* wlan0 and bnep0 are up: NAT on each */
+        char m[80];
+        snprintf(m, sizeof m, "oifname \"%s\" masquerade", i ? "bnep0" : "wlan0");
+        CHECK(strstr(slurp(run, "rules.nft"), m) != NULL);
+    }
+    CHECK(!strstr(slurp(run, "rules.nft"), "oifname \"eth0\""));   /* eth0's cable is in, no internet: a LAN, left alone */
+    jbd_test_ssh(0);   /* idle: back to the strongest saved Wi-Fi in range at the next look */
+    for (int i = 0; i < 14; i++) at(j, now + 5);
+    CHECK(strstr(f_runs, "connection up uuid u-phone ") && !strstr(f_runs, "connection up uuid " PU));
+    for (int i = 0; i < 14; i++) at(j, now + 5);
+    CHECK_STR(field(j, "uplink"), "wifi");
+    CHECK(!strncmp(cmd(j, "uplink"), "OK wifi ", 8));
+
+    /* uplink try: the same join path; phone-bt brings its profile up */
+    f_runs[0] = 0;
+    CHECK_STR(cmd(j, "uplink try phone-hotspot"), "OK");
+    for (int i = 0; i < 6; i++) jbd_tick(j, now += 0.5);
+    CHECK(strstr(f_runs, "connection up uuid " PU " ifname wlan0") != NULL);
+    CHECK_STR(cmd(j, "uplink try phone-bt"), "OK");
+    CHECK(strstr(f_runs, "nmcli -w 15 connection up id jumpbox-phone-bt \n") != NULL);
+    CHECK(!strncmp(cmd(j, "uplink try bogus"), "ERR ", 4));
+    f_inet_eth = 0;
+    CHECK(!strncmp(cmd(j, "uplink try ethernet"), "ERR ", 4));
+
+    /* the phone's Bluetooth tethering as the uplink: NAT and the status follow bnep0 */
+    CHECK_STR(cmd(j, "uplink order phone-bt,wifi"), "OK phone-bt,wifi");
+    at(j, now + 1);
+    CHECK_STR(field(j, "uplink"), "phone-bt");
+    CHECK(strstr(slurp(run, "rules.nft"), "oifname \"bnep0\" masquerade") != NULL);
+    CHECK_STR(cmd(j, "uplink order -"), "OK ethernet,wifi,phone-hotspot,phone-bt");
+    f_inet_eth = 1;   /* internet on eth0: forwarded to and masqueraded, next to the others */
+    at(j, now + 61);
+    CHECK(strstr(slurp(run, "rules.nft"), "\t\tiifname \"ap0\" oifname \"eth0\" accept\n") != NULL);
+    CHECK(strstr(slurp(run, "rules.nft"), "\t\tip saddr 10.77.0.0/24 oifname \"eth0\" masquerade\n") != NULL);
+    jbd_close(j);
+}
+
+/* the phone's Bluetooth tether is rejoined whenever it is missing (it is the way in), backing off while the phone
+ * doesn't offer it; once it is up, no more tries */
+static void test_phone_tether_rejoin(void)
+{
+    fresh("ssid=JumpBox-TEST\npsk=Secr3tPassW0\nphone_bt=aa:bb:cc:dd:ee:ff\n", NULL);
+    jbd_t *j = open_jbd();   /* JumpBox off: the tether is a way in all the same */
+    CHECK(strstr(cmd(j, "status"), " phone_bt=- phone_hs=- usb=- wifi_radio=1 bt_radio=1 err=") != NULL);   /* no tether: no address */
+    f_runs[0] = 0;
+    for (int i = 0; i < 20; i++) at(j, now + 5);   /* 100 s: a try at once, the next 60 s later */
+    int n1 = count(f_runs, "connection up id jumpbox-phone-bt");
+    CHECK(n1 >= 1 && n1 <= 2);
+    for (int i = 0; i < 120; i++) at(j, now + 5);   /* 10 min more: waits of 60, 120, 240 s, not a try a minute */
+    int n2 = count(f_runs, "connection up id jumpbox-phone-bt");
+    CHECK(n2 > n1 && n2 - n1 <= 4);
+    f_bnep = 1;   /* the phone offered it: joined */
+    for (int i = 0; i < 30; i++) at(j, now + 5);
+    f_runs[0] = 0;
+    for (int i = 0; i < 120; i++) at(j, now + 5);
+    CHECK(count(f_runs, "connection up id jumpbox-phone-bt") == 0);
+    f_bnep = 0;
+    CHECK_STR(cmd(j, "set autofind 0"), "OK");   /* auto-find no longer gates it: bt_autojoin does */
+    f_runs[0] = 0;
+    for (int i = 0; i < 120; i++) at(j, now + 5);
+    CHECK(count(f_runs, "connection up id jumpbox-phone-bt") > 0);
+    CHECK_STR(cmd(j, "set bt_autojoin 0"), "OK");   /* off: never a try */
+    f_runs[0] = 0;
+    for (int i = 0; i < 120; i++) at(j, now + 5);
+    CHECK(count(f_runs, "connection up id jumpbox-phone-bt") == 0);
+    jbd_close(j);
+}
+
+/* the preferred phones: the entries with auto 1, in order, a phone other than phone_bt is set first */
+#define A_MAC "aa:bb:cc:dd:ee:ff"
+#define B_MAC "11:22:33:44:55:66"
+#define C_MAC "77:88:99:aa:bb:cc"
+/* the reply "OK <wifi> <wifi_name> <bt> <bt_name> <hotspot>" split into words (a "quoted" word is one): words 3 and 4 equal want */
+static int bt_part(const char *want)
+{
+    char w[8][64];
+    int nw = 0;
+    for (const char *p = reply; *p && nw < 8;) {
+        while (*p == ' ') p++;
+        if (!*p) break;
+        const char *e = p;
+        if (*p == '"') { for (e = p + 1; *e && *e != '"'; e++) if (*e == '\\' && e[1]) e++; if (*e) e++; }
+        else while (*e && *e != ' ') e++;
+        snprintf(w[nw++], sizeof w[0], "%.*s", (int)(e - p), p);
+        p = e;
+    }
+    char got[140];
+    snprintf(got, sizeof got, "%s %s", nw > 4 ? w[3] : "", nw > 4 ? w[4] : "");
+    return nw == 6 && !strcmp(got, want + 1);   /* want has its leading space */
+}
+#define BT_PART(j, want) (cmd(j, "autojoin"), bt_part(want))
+static const char *nm_cmd(jbd_t *j, const char *line);
+static void test_bt_pref_rejoin(void)
+{
+    fresh("ssid=JumpBox-TEST\npsk=Secr3tPassW0\nphone_bt=" A_MAC "\nbt_pref=" A_MAC ":1," B_MAC ":1," C_MAC ":0\n", NULL);
+    char rd[400];
+    snprintf(rd, sizeof rd, "%s/rfkill", root);
+    jbd_test_rfkill_dir(rd);
+    snprintf(rd, sizeof rd, "rm -rf %s/rfkill && mkdir -p %s/rfkill/rfkill1", root, root);
+    if (system(rd)) exit(1);
+    snprintf(rd, sizeof rd, "%s/rfkill/rfkill1", root);
+    put_file(rd, "type", "bluetooth\n"); put_file(rd, "soft", "0\n");
+    jbd_t *j = open_jbd();
+    CHECK(BT_PART(j, " idle \"\""));
+    f_runs[0] = 0;
+    at(j, now + 5);
+    at(j, now + 5);   /* the first look finds NetworkManager busy */
+    CHECK(count(f_runs, "connection up id jumpbox-phone-bt") == 1 && !strstr(f_runs, "bluetooth.bdaddr"));   /* A: phone_bt */
+    CHECK(BT_PART(j, " joining " A_MAC));
+    for (int i = 0; i < 6; i++) at(j, now + 5);   /* 20 s later B: set, stored, then the up */
+    const char *up1 = strstr(f_runs, "connection up id jumpbox-phone-bt"), *set_b = strstr(f_runs, "bluetooth.bdaddr " B_MAC);
+    CHECK(up1 && set_b && up1 < set_b);
+    const char *up2 = set_b ? strstr(set_b, "connection up id jumpbox-phone-bt") : NULL;
+    CHECK(up2 != NULL);
+    CHECK_STR(cmd(j, "get phone_bt"), "OK " B_MAC);
+    CHECK_STR(cmd(j, "get bt_pref"), "OK " A_MAC ":1," B_MAC ":1," C_MAC ":0");
+    CHECK(BT_PART(j, " joining " B_MAC));
+    for (int i = 0; i < 4; i++) at(j, now + 5);   /* the up (15 s) is over */
+    CHECK(BT_PART(j, " waiting \"\""));   /* after the last candidate: the wait */
+    for (int i = 0; i < 60; i++) at(j, now + 5);
+    CHECK(!strstr(f_runs, C_MAC));   /* auto 0: never tried */
+    CHECK(count(f_runs, "bluetooth.bdaddr " A_MAC) >= 1);   /* the next round starts with A again */
+    f_bnep = 1;   /* a tether up stops every try */
+    for (int i = 0; i < 6; i++) at(j, now + 5);
+    CHECK(BT_PART(j, " idle \"\""));
+    f_runs[0] = 0;
+    for (int i = 0; i < 120; i++) at(j, now + 5);
+    CHECK(count(f_runs, "connection up id jumpbox-phone-bt") == 0 && !strstr(f_runs, "bluetooth.bdaddr"));
+    f_bnep = 0;
+    CHECK_STR(cmd(j, "radio bt off"), "OK");   /* mid-run: the tries stop */
+    CHECK(BT_PART(j, " radio-off \"\""));
+    f_runs[0] = 0;
+    for (int i = 0; i < 120; i++) at(j, now + 5);
+    CHECK(count(f_runs, "connection up id jumpbox-phone-bt") == 0 && !strstr(f_runs, "bluetooth.bdaddr"));
+    jbd_close(j);
+    /* Bluetooth off: no tries */
+    fresh("ssid=JumpBox-TEST\npsk=Secr3tPassW0\nbt_radio=0\nbt_pref=" A_MAC ":1\nphone_bt=" A_MAC "\n", NULL);
+    j = open_jbd();
+    f_runs[0] = 0;
+    for (int i = 0; i < 120; i++) at(j, now + 5);
+    CHECK(count(f_runs, "connection up id jumpbox-phone-bt") == 0 && BT_PART(j, " radio-off \"\""));
+    jbd_close(j);
+    fresh("ssid=JumpBox-TEST\npsk=Secr3tPassW0\n", NULL);
+    j = open_jbd();
+    CHECK_STR(cmd(j, "set bt_pref " A_MAC ":1"), "ERR use bt pref");
+    CHECK_STR(cmd(j, "bt pref " B_MAC ":0 " A_MAC ":1"), "OK");
+    CHECK_STR(cmd(j, "get bt_pref"), "OK " B_MAC ":0," A_MAC ":1");
+    CHECK_STR(cmd(j, "set bt_autojoin 0"), "OK");
+    CHECK(BT_PART(j, " off \"\""));
+    CHECK_STR(cmd(j, "bt pref -"), "OK");
+    CHECK_STR(cmd(j, "get bt_pref"), "OK -");
+    /* phone bt <C> appends C:1; phone forget bt drops it */
+    CHECK_STR(nm_cmd(j, "phone bt " C_MAC), "OK");
+    for (int i = 0; i < 4; i++) jbd_tick(j, now += 0.5);
+    CHECK_STR(cmd(j, "get bt_pref"), "OK " C_MAC ":1");
+    CHECK_STR(nm_cmd(j, "phone bt " A_MAC), "OK");
+    for (int i = 0; i < 4; i++) jbd_tick(j, now += 0.5);
+    CHECK_STR(cmd(j, "get bt_pref"), "OK " C_MAC ":1," A_MAC ":1");
+    for (int i = 0; i < 20; i++) jbd_tick(j, now += 0.5);
+    CHECK_STR(nm_cmd(j, "phone forget bt"), "OK");
+    CHECK_STR(cmd(j, "get bt_pref"), "OK " C_MAC ":1");
+    CHECK_STR(cmd(j, "get phone_bt"), "OK -");
+    jbd_close(j);
+}
+
+/* the phone zone follows wlan0: joined to the profile whose uuid is phone_hotspot, wlan0 is in it; any other network,
+ * or the setting forgotten, and it is Wi-Fi again. The verbs store the setting */
+/* a verb that takes NetworkManager's one slot: the checker's own route writes go first */
+static const char *nm_cmd(jbd_t *j, const char *line)
+{
+    for (int i = 0; i < 40 && !strcmp(cmd(j, line), "ERR busy: wait"); i++) jbd_tick(j, now += 0.5);
+    return reply;
+}
+
+static void test_phone_zone(void)
+{
+    fresh("ssid=JumpBox-TEST\npsk=Secr3tPassW0\nphone_hotspot=" PU "\n", NULL);
+    f_phone_prof = 1;
+    snprintf(f_con, sizeof f_con, "Phone");
+    jbd_t *j = open_jbd();
+#define WLAN_TO(z) (strstr(slurp(run, "guard.nft"), "\t\tiifname \"wlan0\" jump z_" z "\n") != NULL)
+    cmd(j, "wifi");
+    for (int i = 0; i < 6; i++) jbd_tick(j, now += 0.5);
+    CHECK(WLAN_TO("wifi"));
+    CHECK_STR(cmd(j, "wifi connect Pixel"), "OK");
+    for (int i = 0; i < 20; i++) jbd_tick(j, now += 0.5);
+    CHECK(!strcmp(f_con, "Pixel") && WLAN_TO("phone"));
+    CHECK_STR(cmd(j, "wifi connect Phone"), "OK");
+    for (int i = 0; i < 20; i++) jbd_tick(j, now += 0.5);
+    CHECK(!strcmp(f_con, "Phone") && WLAN_TO("wifi"));
+    CHECK_STR(cmd(j, "wifi connect Pixel"), "OK");
+    for (int i = 0; i < 20; i++) jbd_tick(j, now += 0.5);
+    CHECK(WLAN_TO("phone"));
+    f_runs[0] = 0;
+    CHECK_STR(nm_cmd(j, "phone forget hotspot"), "OK");
+    CHECK_STR(cmd(j, "get phone_hotspot"), "OK -");
+    for (int i = 0; i < 4; i++) jbd_tick(j, now += 0.5);
+    CHECK(strstr(f_runs, "nmcli connection delete uuid " PU " \n") && WLAN_TO("wifi"));
+    /* a new phone hotspot: its uuid (the one nmcli was given) is stored once nmcli succeeded; Bluetooth: the MAC */
+    f_runs[0] = 0;
+    CHECK_STR(nm_cmd(j, "phone hotspot Pixel password1"), "OK");
+    CHECK_STR(cmd(j, "get phone_hotspot"), "OK -");   /* not before */
+    char u[64], want[160];
+    for (int i = 0; i < 4; i++) jbd_tick(j, now += 0.5);
+    CHECK(sscanf(cmd(j, "get phone_hotspot"), "OK %63s", u) == 1 && strlen(u) == 36);
+    snprintf(want, sizeof want, "con-name jumpbox-phone-hs connection.uuid %s ssid Pixel ", u);
+    CHECK(strstr(f_runs, want) != NULL);
+    for (int i = 0; i < 20; i++) jbd_tick(j, now += 0.5);   /* the earlier ones: one nmcli at a time */
+    CHECK_STR(nm_cmd(j, "phone bt AA:BB:CC:DD:EE:FF"), "OK");
+    for (int i = 0; i < 4; i++) jbd_tick(j, now += 0.5);
+    CHECK_STR(cmd(j, "get phone_bt"), "OK aa:bb:cc:dd:ee:ff");
+    for (int i = 0; i < 20; i++) jbd_tick(j, now += 0.5);
+    CHECK_STR(nm_cmd(j, "phone forget bt"), "OK");
+    CHECK_STR(cmd(j, "get phone_bt"), "OK -");
+#undef WLAN_TO
+    jbd_close(j);
+}
+
+/* fail-closed: wlan0's link changes (here NetworkManager moved it from the phone's hotspot to another network) and
+ * the ruleset has wlan0 in Wi-Fi at the very next look, before NetworkManager is read again; back in the phone zone
+ * only after a fresh read shows the phone's hotspot */
+static void test_phone_zone_carrier(void)
+{
+    char d[160], mk[200];
+    fresh("ssid=JumpBox-TEST\npsk=Secr3tPassW0\nphone_hotspot=" PU "\n", NULL);
+    f_phone_prof = 1;
+    snprintf(f_con, sizeof f_con, "Pixel");
+    snprintf(d, sizeof d, "%s/sys/class/net/wlan0", root);
+    snprintf(mk, sizeof mk, "mkdir -p %s", d);
+    if (system(mk)) exit(1);
+    put_file(d, "operstate", "up\n");
+    put_file(d, "carrier", "1\n");
+    put_file(d, "carrier_changes", "4\n");
+    lk_sys_root = root;
+    jbd_t *j = open_jbd();
+#define WLAN_TO(z) (strstr(slurp(run, "guard.nft"), "\t\tiifname \"wlan0\" jump z_" z "\n") != NULL)
+    cmd(j, "wifi");
+    for (int i = 0; i < 6; i++) jbd_tick(j, now += 0.5);
+    CHECK(WLAN_TO("phone"));
+    snprintf(f_con, sizeof f_con, "Work");   /* a flap between two looks: only carrier_changes tells */
+    put_file(d, "carrier_changes", "6\n");
+    jbd_tick(j, now += 1);
+    CHECK(WLAN_TO("wifi"));
+    for (int i = 0; i < 10; i++) jbd_tick(j, now += 0.5);
+    CHECK(WLAN_TO("wifi"));
+    snprintf(f_con, sizeof f_con, "Pixel");   /* back on the phone's hotspot: Wi-Fi until NetworkManager says so */
+    put_file(d, "operstate", "dormant\n");
+    jbd_tick(j, now += 1);
+    CHECK(WLAN_TO("wifi"));
+    for (int i = 0; i < 6; i++) jbd_tick(j, now += 0.5);
+    CHECK(WLAN_TO("phone"));
+#undef WLAN_TO
+    jbd_close(j);
+    lk_sys_root = "";
 }
 
 /* the firewall guard: loaded at open whatever the hotspot does, timed openings through nft, kept across a restart */
@@ -1775,6 +2273,331 @@ static void test_fw_guard_failure(void)
     jbd_close(j);
 }
 
+/* setup_done: a jumpbox.conf without the key is an existing box's (1); no file at all is a first boot (0, saved) */
+static void test_setup_done_migration(void)
+{
+    char p[160];
+    fresh(NULL, NULL);
+    jbd_t *j = open_jbd();
+    CHECK_STR(cmd(j, "get setup_done"), "OK 1");
+    jbd_close(j);
+    fresh("ssid=JumpBox-TEST\npsk=Secr3tPassW0\nsetup_done=0\n", NULL);
+    j = open_jbd();
+    CHECK_STR(cmd(j, "get setup_done"), "OK 0");
+    jbd_close(j);
+    fresh(NULL, NULL);
+    snprintf(p, sizeof p, "%s/jumpbox.conf", etc);
+    unlink(p);
+    j = open_jbd();
+    CHECK_STR(cmd(j, "get setup_done"), "OK 0");
+    CHECK(strstr(slurp(etc, "jumpbox.conf"), "\nsetup_done=0\n") != NULL);   /* written: stays a first boot until done */
+    jbd_close(j);
+    /* a conf that does not parse is still a configured box's: never Set up's first boot */
+    fresh("ssid=JumpBox-TEST\npsk=Secr3tPassW0\nsetup_done=0\nbogus=1\n", NULL);
+    j = open_jbd();
+    CHECK(strstr(field(j, "err"), "jumpbox.conf: ") != NULL);
+    CHECK_STR(cmd(j, "get setup_done"), "OK 1");
+    jbd_close(j);
+}
+
+/* phone-bt's device is the bnep* in no bridge: a laptop on cp0's Bluetooth network holds bnep0 (a pan0 port), so
+ * the phone's tether is bnep1, and the uplink, NAT and the drop of new inbound connections follow it */
+static void test_phone_bt_tether(void)
+{
+    char p[160];
+    fresh("ssid=JumpBox-TEST\npsk=Secr3tPassW0\nphone_bt=aa:bb:cc:dd:ee:ff\nuplink_order=phone-bt,wifi\n", NULL);
+    snprintf(p, sizeof p, "mkdir -p %s/bnep1", netd);
+    if (system(p)) exit(1);
+    snprintf(p, sizeof p, "%s/bnep0", netd);
+    put_file(p, "master", "");   /* in sysfs a link to pan0: only that it is there matters */
+    f_bnep = 1;
+    jbd_t *j = open_jbd();
+    CHECK_STR(cmd(j, "on"), "OK");
+    at(j, now + 1);
+    CHECK_STR(field(j, "uplink"), "phone-bt");
+    const char *rs = slurp(run, "rules.nft");
+    CHECK(strstr(rs, "\t\tip saddr 10.77.0.0/24 oifname \"bnep1\" masquerade\n") != NULL);
+    CHECK(strstr(rs, "\t\tiifname { \"wlan0\", \"bnep1\", \"eth0\" } ct state new drop\n") != NULL);
+    CHECK(strstr(rs, "\t\tiifname \"bnep*\" ct state new drop\n") != NULL);
+    CHECK(!strstr(rs, "\"bnep0\""));   /* the NAP's port: pan0's business */
+    CHECK(!strstr(rs, "pan0"));
+    CHECK_STR(cmd(j, "off"), "OK");
+    settle(j);
+    jbd_close(j);
+}
+
+/* wlan0 joins the phone's hotspot but the guard does not load: fw_phone_wlan stays the loaded zone (Wi-Fi), the load
+ * is not retried every tick, and the next minute's check loads the phone zone */
+static void test_phone_zone_load_fails(void)
+{
+    fresh("ssid=JumpBox-TEST\npsk=Secr3tPassW0\nphone_hotspot=" PU "\n", NULL);
+    f_phone_prof = 1;
+    snprintf(f_con, sizeof f_con, "Phone");
+    jbd_t *j = open_jbd();
+    cmd(j, "wifi");
+    for (int i = 0; i < 6; i++) jbd_tick(j, now += 0.5);
+    CHECK(strstr(cmd(j, "fw status"), " zones=wifi/wlan0,") != NULL);
+    f_nft_fail = 1;
+    f_runs[0] = 0;
+    CHECK_STR(cmd(j, "wifi connect Pixel"), "OK");
+    for (int i = 0; i < 20; i++) jbd_tick(j, now += 0.5);
+    CHECK(!strcmp(f_con, "Pixel") && count(f_runs, "guard.nft") == 1);   /* tried once */
+    CHECK(strstr(cmd(j, "fw status"), " zones=wifi/wlan0,") != NULL);     /* still what is loaded */
+    f_nft_fail = 0;
+    for (int i = 0; i < 20; i++) jbd_tick(j, now += 0.5);
+    CHECK(count(f_runs, "guard.nft") == 1);
+    jbd_tick(j, now += 40);   /* fw_sync */
+    CHECK(count(f_runs, "guard.nft") == 2);
+    CHECK(strstr(cmd(j, "fw status"), " zones=wifi/-,") != NULL);
+    for (int i = 0; i < 4; i++) jbd_tick(j, now += 0.5);
+    CHECK(count(f_runs, "guard.nft") == 2);
+    jbd_close(j);
+}
+
+/* usb=: 1 when a UDC is configured (cabled to a host), 0 when one exists but isn't, - when there is none */
+static void test_usb_state(void)
+{
+    char d[128], c[400];
+    snprintf(d, sizeof d, "%s/udc", root);
+    snprintf(c, sizeof c, "rm -rf %s && mkdir -p %s", d, d);
+    fresh(NULL, NULL);
+    jbd_t *j = open_jbd();
+    if (system(c)) exit(1);
+    CHECK(strstr(cmd(j, "status"), " usb=- wifi_radio=1 bt_radio=1 err=") != NULL);
+    snprintf(c, sizeof c, "%s/x", d);
+    mkdir(c, 0755);
+    put_file(c, "state", "not attached\n");
+    CHECK(strstr(cmd(j, "status"), " usb=0 wifi_radio=1 bt_radio=1 err=") != NULL);
+    put_file(c, "state", "configured\n");
+    CHECK(strstr(cmd(j, "status"), " usb=1 wifi_radio=1 bt_radio=1 err=") != NULL);
+    snprintf(c, sizeof c, "rm -rf %s", d);   /* the other tests: no UDC */
+    if (system(c)) exit(1);
+    jbd_close(j);
+}
+
+/* radio wifi|bt on|off: nmcli / rfkill, the setting kept across a restart, the gates while off */
+static void test_radio(void)
+{
+    char d[400];
+    snprintf(d, sizeof d, "%s/rfkill", root);
+    jbd_test_rfkill_dir(d);
+    fresh(NULL, NULL);
+    snprintf(d, sizeof d, "rm -rf %s/rfkill && mkdir -p %s/rfkill/rfkill0 %s/rfkill/rfkill1", root, root, root);
+    if (system(d)) exit(1);
+    snprintf(d, sizeof d, "%s/rfkill/rfkill0", root);
+    put_file(d, "type", "wlan\n"); put_file(d, "soft", "0\n");
+    snprintf(d, sizeof d, "%s/rfkill/rfkill1", root);
+    put_file(d, "type", "bluetooth\n"); put_file(d, "soft", "0\n");
+    jbd_t *j = open_jbd();
+    CHECK_STR(field(j, "wifi_radio"), "1");
+    f_runs[0] = 0;
+    CHECK_STR(cmd(j, "radio wifi off"), "OK");
+    CHECK(strstr(f_runs, "nmcli radio wifi off \n") != NULL);
+    cmd(j, "status");
+    CHECK(strstr(reply, " wifi_radio=0 bt_radio=1 err=") != NULL);
+    CHECK_STR(cmd(j, "on"), "ERR Wi-Fi is off: turn it on first");
+    CHECK_STR(cmd(j, "ap on"), "ERR Wi-Fi is off: turn it on first");
+    CHECK_STR(cmd(j, "wifi connect Phone"), "ERR Wi-Fi is off");
+    CHECK_STR(cmd(j, "uplink try wifi"), "ERR Wi-Fi is off");
+    CHECK_STR(cmd(j, "uplink try phone-hotspot"), "ERR Wi-Fi is off");
+    CHECK_STR(cmd(j, "set wifi_radio 1"), "ERR use radio wifi|bt on|off");
+    CHECK_STR(cmd(j, "get wifi_radio"), "OK 0");
+    CHECK_STR(cmd(j, "radio bt off"), "OK");
+    CHECK(slurp(d, "soft")[0] == '1');
+    snprintf(d, sizeof d, "%s/rfkill/rfkill0", root);
+    CHECK(slurp(d, "soft")[0] == '0');   /* the wlan one is not Bluetooth */
+    f_runs[0] = 0;   /* an import keeps the live radio state */
+    CHECK_STR(import_all(j, "[settings]\nwifi_radio=1\nbt_radio=1\n[profiles]\n"), "OK");
+    CHECK_STR(field(j, "wifi_radio"), "0");
+    CHECK_STR(field(j, "bt_radio"), "0");
+    CHECK(!strstr(f_runs, "radio wifi on"));
+    CHECK_STR(cmd(j, "phone bt aa:bb:cc:dd:ee:ff"), "ERR Bluetooth is off");
+    CHECK_STR(cmd(j, "uplink try phone-bt"), "ERR Bluetooth is off");
+    jbd_close(j);
+    /* a restart keeps both off: turns them off again, never on */
+    f_runs[0] = 0;
+    j = open_jbd();
+    CHECK(strstr(f_runs, "nmcli radio wifi off \n") != NULL && !strstr(f_runs, "radio wifi on"));
+    CHECK_STR(field(j, "wifi_radio"), "0");
+    CHECK_STR(field(j, "bt_radio"), "0");
+    CHECK_STR(cmd(j, "radio wifi on"), "OK");
+    CHECK(strstr(f_runs, "nmcli radio wifi on \n") != NULL);
+    CHECK_STR(cmd(j, "radio bt on"), "OK");
+    snprintf(d, sizeof d, "%s/rfkill/rfkill1", root);
+    CHECK(slurp(d, "soft")[0] == '0');
+    CHECK_STR(cmd(j, "on"), "OK");
+    CHECK_STR(cmd(j, "radio wifi off"), "OK the hotspot is off too");
+    CHECK_STR(field(j, "ap"), "0");
+    settle(j);
+    jbd_close(j);
+    /* last state on, Wi-Fi off: the hotspot is not restored */
+    put_file(var, "last", "ap=1\nrouting=1\n");
+    j = open_jbd();
+    CHECK_STR(field(j, "wifi_radio"), "0");
+    CHECK_STR(field(j, "ap"), "0");
+    CHECK_STR(field(j, "err"), "Wi-Fi is off: the hotspot was not started");
+    jbd_close(j);
+    /* no Bluetooth adapter */
+    snprintf(d, sizeof d, "rm -rf %s/rfkill/rfkill1", root);
+    if (system(d)) exit(1);
+    j = open_jbd();
+    CHECK_STR(cmd(j, "radio bt off"), "ERR no Bluetooth adapter");
+    CHECK_STR(field(j, "bt_radio"), "1");   /* unchanged */
+    /* Bluetooth on: an adapter that appears later is left as it is */
+    snprintf(d, sizeof d, "mkdir -p %s/rfkill/rfkill1", root);
+    if (system(d)) exit(1);
+    snprintf(d, sizeof d, "%s/rfkill/rfkill1", root);
+    put_file(d, "type", "bluetooth\n"); put_file(d, "soft", "0\n");
+    for (int i = 0; i < 12; i++) jbd_tick(j, now += 0.5);
+    CHECK(slurp(d, "soft")[0] == '0');
+    CHECK_STR(cmd(j, "radio bt off"), "OK");
+    jbd_close(j);
+    /* Bluetooth off, the adapter only appears after open (UART attach at boot): the next look blocks it again */
+    snprintf(d, sizeof d, "rm -rf %s/rfkill/rfkill1", root);
+    if (system(d)) exit(1);
+    j = open_jbd();
+    CHECK_STR(field(j, "bt_radio"), "0");
+    snprintf(d, sizeof d, "mkdir -p %s/rfkill/rfkill1", root);
+    if (system(d)) exit(1);
+    snprintf(d, sizeof d, "%s/rfkill/rfkill1", root);
+    put_file(d, "type", "bluetooth\n"); put_file(d, "soft", "0\n");
+    for (int i = 0; i < 12; i++) jbd_tick(j, now += 0.5);
+    CHECK(slurp(d, "soft")[0] == '1');
+    jbd_close(j);
+    jbd_test_rfkill_dir("");
+}
+
+/* JumpBox off, wlan0 on Home (on Pixel, the phone hotspot, with phone), the saved profiles read and auto-join's first
+ * look done with Shed out of range; then Shed in range as shed_range says. The run log from open */
+static jbd_t *home_open(const char *conf_text, int phone, int shed_auto, int shed_range)
+{
+    fresh(conf_text, NULL);
+    f_home = 1;
+    f_phone_prof = phone, f_shed_auto = shed_auto, f_shed_range = 0;
+    snprintf(f_con, sizeof f_con, "%s", phone ? "Pixel" : "Home");
+    put_file(var, "wifi-via", "Van Home\n");
+    f_runs[0] = 0;
+    jbd_t *j = open_jbd();
+    cmd(j, "wifi");
+    for (int i = 0; i < 8; i++) jbd_tick(j, now += 0.5);
+    f_shed_range = shed_range;
+    return j;
+}
+
+/* the preferred order: NetworkManager's autoconnect-priority, top highest, only once the user saved an order */
+static void test_wifi_order(void)
+{
+    jbd_t *j = home_open("ssid=JumpBox-TEST\npsk=Secr3tPassW0\nphone_hotspot=" PU "\n", 1, 1, 1);
+    for (int i = 0; i < 16; i++) jbd_tick(j, now += 0.5);
+    CHECK(count(f_runs, "autoconnect-priority ") == 1 && strstr(f_runs, "uuid " PU " ") != NULL);   /* the hotspot's only */
+    CHECK_STR(cmd(j, "get wifi_order"), "OK -");
+    CHECK_STR(cmd(j, "set wifi_order " SU), "ERR use wifi order");
+    CHECK_STR(cmd(j, "wifi order Shed Pixel Home"), "OK");   /* the phone hotspot keeps its Uplink-order place */
+    CHECK_STR(cmd(j, "get wifi_order"), "OK " SU "," HU);
+    for (int i = 0; i < 12; i++) jbd_tick(j, now += 0.5);
+    CHECK(count(f_runs, MOD "uuid " SU " ipv4.route-metric 110 ipv6.route-metric 110 connection.autoconnect-priority 20 \n") == 1);
+    CHECK(count(f_runs, MOD "uuid " HU " ipv4.route-metric 110 ipv6.route-metric 110 connection.autoconnect-priority 10 \n") == 1);
+    CHECK(!strstr(f_runs, "uuid " VU " ipv4.route-metric 110 ipv6.route-metric 110 connection.autoconnect-priority"));
+    /* the very next "wifi" reply shows the written priorities (no re-read of the profiles needed) */
+    int sp = -1, hp = -1, sig, age;
+    const char *w = strstr(cmd(j, "wifi"), " Shed \"\" ");
+    CHECK(w && sscanf(w + 9, "%d %d %d", &sig, &age, &sp) == 3 && sp == 20);
+    w = strstr(reply, " Home \"\" ");
+    CHECK(w && sscanf(w + 9, "%d %d %d", &sig, &age, &hp) == 3 && hp == 10);
+    CHECK_STR(cmd(j, "wifi order Nope"), "ERR no saved network Nope");
+    CHECK_STR(cmd(j, "wifi order Home Nope"), "ERR no saved network Nope");   /* refused whole */
+    CHECK_STR(cmd(j, "get wifi_order"), "OK " SU "," HU);
+    CHECK_STR(cmd(j, "wifi auto Van 1"), "ERR joins through Home: connect by hand");
+    CHECK_STR(nm_cmd(j, "wifi auto Shed 0"), "OK");
+    CHECK(strstr(f_runs, "nmcli connection modify uuid " SU " connection.autoconnect no \n") != NULL);
+    CHECK_STR(cmd(j, "wifi order -"), "OK");
+    CHECK_STR(cmd(j, "get wifi_order"), "OK -");
+    jbd_close(j);
+    /* a uuid whose profile is gone is skipped: the rest keep their order */
+    j = home_open("ssid=JumpBox-TEST\npsk=Secr3tPassW0\nwifi_order=44444444-4444-4444-8444-444444444444," SU "," HU "\n", 0, 1, 1);
+    for (int i = 0; i < 12; i++) jbd_tick(j, now += 0.5);
+    CHECK(count(f_runs, "uuid " SU " ipv4.route-metric 110 ipv6.route-metric 110 connection.autoconnect-priority 20 \n") == 1);
+    CHECK(count(f_runs, "uuid " HU " ipv4.route-metric 110 ipv6.route-metric 110 connection.autoconnect-priority 10 \n") == 1);
+    CHECK(!strstr(f_runs, "44444444-"));
+    CHECK(!strncmp(cmd(j, "wifi"), "OK up Home ", 11));
+    CHECK(strstr(reply, " Home \"\" 60 -1 10 1 Shed \"\" -1 -1 20 1 Van Home 40 -1 0 0") != NULL);   /* six fields each; the written priorities */
+    /* with an order, the uplink's Wi-Fi join takes the best-ranked in range, not the strongest (Home 60, Shed 50) */
+    cmd(j, "wifi scan");
+    for (int i = 0; i < 4; i++) jbd_tick(j, now += 0.5);
+    CHECK(strstr(cmd(j, "wifi"), " Shed \"\" 50 ") != NULL);
+    CHECK_STR(nm_cmd(j, "uplink try wifi"), "OK");
+    for (int i = 0; i < 4; i++) jbd_tick(j, now += 0.5);
+    CHECK(strstr(f_runs, "connection up uuid " SU) && !strstr(f_runs, "connection up uuid " HU));
+    jbd_close(j);
+}
+
+/* look until t: 1 if Shed's join appeared */
+static int shed_join_by(jbd_t *j, double t)
+{
+    while (now < t && !strstr(f_runs, "connection up uuid " SU)) jbd_tick(j, now += 0.5);
+    return strstr(f_runs, "connection up uuid " SU) != NULL;
+}
+
+/* auto-join: from a lower to a higher network in the order, every autofind_every s, JumpBox on or off */
+static void test_autojoin(void)
+{
+    static const char *const C = "ssid=JumpBox-TEST\npsk=Secr3tPassW0\nwifi_order=" SU "," HU "\n";
+    for (int on = 0; on < 2; on++) {
+        jbd_t *j = home_open(C, 0, 1, 1);
+        f_clients = 0;   /* on: nobody on the hotspot (else waiting: clients in use) */
+        if (on) CHECK_STR(cmd(j, "on"), "OK");
+        f_runs[0] = 0;
+        double t0 = now;
+        CHECK(!shed_join_by(j, t0 + 40));   /* the first look: Shed was out of range */
+        CHECK(shed_join_by(j, t0 + 70));
+        CHECK_STR(cmd(j, "autojoin"), "OK joining Shed off \"\" \"\"");
+        for (int i = 0; i < 10; i++) jbd_tick(j, now += 0.5);
+        CHECK(!strncmp(cmd(j, "wifi"), "OK up Shed ", 11));
+        CHECK_STR(cmd(j, "autojoin"), "OK idle \"\" off \"\" \"\"");
+        if (!on) CHECK(!strstr(f_runs, "iw ") && !strstr(f_runs, "ap0") && !strstr(f_runs, "ping"));   /* off: NetworkManager only */
+        jbd_close(j);
+    }
+    /* the link in use: waits (autofind_preempt off) */
+    jbd_t *j = home_open(C, 0, 1, 1);
+    CHECK_STR(cmd(j, "busy shell 60"), "OK");
+    f_runs[0] = 0;
+    CHECK(!shed_join_by(j, now + 59));
+    CHECK_STR(cmd(j, "autojoin"), "OK waiting Shed off \"\" \"\"");
+    jbd_close(j);
+    /* Shed fails to join: back on Home, and Shed is not tried again for 600 s */
+    j = home_open(C, 0, 1, 1);
+    f_shed_fail = 1;
+    f_runs[0] = 0;
+    CHECK(shed_join_by(j, now + 70));
+    double t1 = now;
+    for (int i = 0; i < 10; i++) jbd_tick(j, now += 0.5);
+    const char *sj = strstr(f_runs, "connection up uuid " SU);
+    CHECK(sj && strstr(sj, "connection up uuid " HU));
+    CHECK(!strncmp(cmd(j, "wifi"), "OK up Home ", 11) && strstr(reply, "\"Could not join Shed: back on Home\""));
+    f_runs[0] = 0;
+    CHECK(!shed_join_by(j, t1 + 595));
+    CHECK(shed_join_by(j, t1 + 670));   /* then again */
+    jbd_close(j);
+    /* no switch: auto-join off, no order, the radio off, on the phone hotspot, Shed not autoconnect, out of range */
+    static const struct { const char *conf; int phone, auto_, range; const char *state; } no[] = {
+        {"wifi_autojoin=0\nwifi_order=" SU "," HU "\n", 0, 1, 1, "OK off \"\" off \"\" \"\""},
+        {"", 0, 1, 1, "OK no-order \"\" off \"\" \"\""},
+        {"wifi_radio=0\nwifi_order=" SU "," HU "\n", 0, 1, 1, "OK radio-off \"\" off \"\" \"\""},
+        {"phone_hotspot=" PU "\nwifi_order=" SU "," HU "\n", 1, 1, 1, "OK idle \"\" off \"\" Pixel"},   /* the phone's hotspot is named */
+        {"wifi_order=" SU "," HU "\n", 0, 0, 1, "OK idle \"\" off \"\" \"\""},
+        {"wifi_order=" SU "," HU "\n", 0, 1, 0, "OK idle \"\" off \"\" \"\""}};
+    for (size_t k = 0; k < sizeof no / sizeof *no; k++) {
+        char c[300];
+        snprintf(c, sizeof c, "ssid=JumpBox-TEST\npsk=Secr3tPassW0\n%s", no[k].conf);
+        j = home_open(c, no[k].phone, no[k].auto_, no[k].range);
+        f_runs[0] = 0;
+        CHECK(!shed_join_by(j, now + 130));
+        if (strcmp(cmd(j, "autojoin"), no[k].state)) printf("  case %zu: %s\n", k, reply);
+        CHECK_STR(reply, no[k].state);
+        jbd_close(j);
+    }
+}
+
 int main(void)
 {
     strcpy(root, "/tmp/jb_daemon_XXXXXX");
@@ -1786,11 +2609,15 @@ int main(void)
     jbd_test_ip_forward_path(fwd);
     snprintf(conf, sizeof conf, "%s/conf", root);
     jbd_test_ipv4_conf_dir(conf);
+    snprintf(netd, sizeof netd, "%s/net", root);
+    jbd_test_net_dir(netd);
+    { char u[96]; snprintf(u, sizeof u, "%s/udc", root); jbd_test_udc_dir(u); }
     snprintf(cpufreq, sizeof cpufreq, "%s/cpufreq", root);
     put_governor(0, "ondemand\n");
     jbd_test_cpufreq_dir(cpufreq);
 
     test_on_off();
+    test_setup_done_migration();
     test_ap_only_loads_nft();
     test_start_replays_before_restore();
     test_profile_on_clash();
@@ -1798,8 +2625,10 @@ int main(void)
     test_idle_off();
     test_eth_replug_reapplies();
     test_status_contract();
+    test_usb_state();
     test_channel_follow();
     test_uplink_auto();
+    test_eth_moved_no_nat();
     test_internet_nonblocking();
     test_real_internet_probe();
     test_settings_reapply_ap();
@@ -1822,12 +2651,23 @@ int main(void)
     test_arp_ignore_already_set();
     test_off_is_silent();
     test_socket();
+    test_ts_later();
     test_wifi_via_over_socket();
+    test_uplink_checker();
+    test_phone_tether_rejoin();
+    test_bt_pref_rejoin();
+    test_phone_zone();
+    test_phone_zone_carrier();
+    test_phone_zone_load_fails();
+    test_phone_bt_tether();
     test_fw();
     test_fw_guard_failure();
     test_fw_arm_confirm_hold();
     test_fw_policy();
     test_linklocal_and_cambium();
+    test_radio();
+    test_wifi_order();
+    test_autojoin();
 
     char c[160];
     snprintf(c, sizeof c, "rm -rf %s", root);

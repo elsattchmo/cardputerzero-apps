@@ -21,10 +21,10 @@ check "README: Reference after License" \
 check "README: no links into docs/" "! grep -qE '\]\((\.\./\.\./)?docs/' '$R'"
 # a tab or a stray control byte breaks a command a reader copies
 check "README: no control characters" "! LC_ALL=C grep -q '[[:cntrl:]]' '$R'"
-check "README: installs from ~/debs, never /tmp" "grep -qF 'sudo apt install ~/debs/jumpbox_0.4.0_arm64.deb' '$R' && ! grep -qE '/tmp([^a-z]|$)' '$R'"
-check "README: one changelog line for this version" "[ \$(grep -c '^- 0\.4\.0: ' '$R') = 1 ]"
+check "README: installs from ~/debs, never /tmp" "grep -qF 'sudo apt install ~/debs/jumpbox_0.9.1_arm64.deb' '$R' && ! grep -qE '/tmp([^a-z]|$)' '$R'"
+check "README: one changelog line for this version" "[ \$(grep -c '^- 0.9.1: ' '$R') = 1 ]"
 
-check "version 0.4.0" "grep -qE '^  \"version\": \"0\.4\.0\",\$' '$J'"
+check "version 0.9.1" "grep -qE '^  \"version\": \"0.9.1\",\$' '$J'"
 check "store: source_repo, author, licence" "python3 -c '
 import json, sys
 s = json.load(open(sys.argv[1]))[\"store\"]

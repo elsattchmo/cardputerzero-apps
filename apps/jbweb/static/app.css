@@ -323,6 +323,7 @@ img.cam, canvas.cam, video.cam { width: 100%; height: auto; display: block; bord
 .keys button.on { background: var(--bad); border-color: var(--bad); }
 /* screen mirror: crisp pixels scaled up */
 canvas.screen { width: 100%; image-rendering: crisp-edges; image-rendering: pixelated; border-radius: 10px; }
+canvas.screen.touch { touch-action: none; cursor: pointer; }
 /* login */
 .login { max-width: 420px; width: 100%; margin: 10vh auto 0; }
 /* Home's cp0 (home.js, from the user's prototype): layers, "you" strip, the drawing, chips, tiles, inspector, pin map.
@@ -362,6 +363,7 @@ button.hm-you.sel { border-color: var(--link); box-shadow: 0 0 0 1px var(--link)
 .hm-svg .ring.you { stroke-width: 2; }
 .hm-svg .wire { stroke: var(--c); stroke-width: 2; }
 .hm-svg .wire.dash { stroke-dasharray: 3 3; }
+.hm-svg path.wire { fill: none; }
 .hm-svg .flow { fill: none; stroke: var(--c); stroke-width: 2.4; stroke-linecap: round; stroke-dasharray: 5 8; animation: hm-dash 1.2s linear infinite; }
 .hm-svg .flow.rev { animation-direction: reverse; }
 .hm-svg .glow { fill: none; stroke: var(--c); stroke-width: 5; stroke-linecap: round; opacity: .25; }
@@ -369,6 +371,7 @@ button.hm-you.sel { border-color: var(--link); box-shadow: 0 0 0 1px var(--link)
 @media (prefers-reduced-motion: reduce) { .hm-svg .flow, .hm .pulse { animation: none; } }
 .hm-svg text { text-anchor: middle; }
 .hm-svg text.start { text-anchor: start; }
+.hm-svg text.end { text-anchor: end; }
 .hm-svg .lb { fill: var(--text); font-size: 9.5px; font-weight: 700; }
 .hm-svg .val { fill: var(--c); font-size: 8.5px; font-family: var(--mono); }
 .hm-svg .sub { fill: var(--text2); font-size: 8.5px; }
@@ -399,6 +402,9 @@ button.hm-chip .d { width: 7px; height: 7px; border-radius: 50%; background: cur
 button.hm-tile { flex-direction: column; align-items: stretch; justify-content: flex-start; gap: 3px; min-height: 62px; padding: 9px 10px; text-align: left;
   background: var(--inset); border: 1px solid var(--line2); border-radius: 11px; font-weight: 400; }
 button.hm-tile.sel { border-color: var(--accent); background: var(--sel-bg); }
+.hm-tilewrap { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.hm-tilewrap > button.hm-tile { flex: 1; }
+.hm-set { font-size: 12px; align-self: flex-end; padding: 2px 4px; }
 .hm-tile-top { display: flex; align-items: center; justify-content: space-between; gap: 4px; }
 .hm-tile .t { font-size: 13px; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .hm-tile .s { font-size: 11.5px; color: var(--text2); line-height: 1.3; overflow-wrap: anywhere; }
@@ -477,6 +483,11 @@ button.fw-tech { width: 100%; background: transparent; color: var(--text2); }
 .sg-chart { display: block; width: 100%; height: auto; background: var(--inset); border: 1px solid var(--line2); border-radius: 8px; }
 .tile.bad-tile { background: var(--bad-bg); border: 1px solid #6b2b2b; }
 .tile.click { cursor: pointer; }
+a.tile.click, button.tile.click { color: inherit; text-decoration: none; font: inherit; text-align: left; }
+button.tile.click { border: 0; width: 100%; }
+/* Home's Connections: the In and Out lines (the JumpBox screen app's) */
+.conn-io { display: grid; grid-template-columns: auto 1fr; gap: 2px 8px; margin-top: 4px; font-size: 13px; min-width: 0; overflow-wrap: anywhere; }
+.conn-io .k { font-size: 11px; color: var(--text3); align-self: center; }
 .acc { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
 .acc > summary { padding: 11px 13px; font-weight: 700; font-size: 13.5px; cursor: pointer; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .acc .abody { padding: 10px 13px 13px; border-top: 1px solid var(--line2); display: flex; flex-direction: column; gap: 10px; }

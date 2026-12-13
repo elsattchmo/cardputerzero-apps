@@ -279,6 +279,17 @@ class LinksTest(Base):
         with open(path) as f:
             self.assertEqual(json.load(f)["stray"], {"client_secret": "s3cret"})
 
+    async def test_linklocal_switch(self):
+        ll = {"linklocal on": b"OK on 1800\n", "linklocal off": b"OK off 0\n", "linklocal status": b"OK on 1234\n"}
+        self.reply = lambda line: ll.get(line, b"OK\n")
+        for body, want in (({"set": "on"}, {"on": True, "left_s": 1800}), ({"set": "off"}, {"on": False, "left_s": 0}),
+                           ({}, {"on": True, "left_s": 1234})):
+            self.assertEqual(await jcall(self.port, "POST", "/api/m/links/linklocal", body), (200, want), body)
+        self.assertEqual((await jcall(self.port, "POST", "/api/m/links/linklocal", {"set": "up; reboot"}))[0], 400)
+        ll["linklocal on"] = b"ERR RTNETLINK answers: Operation not permitted\n"
+        st, j = await jcall(self.port, "POST", "/api/m/links/linklocal", {"set": "on"})
+        self.assertEqual((st, j["err"]), (409, "RTNETLINK answers: Operation not permitted"))
+
     async def test_detect_and_read_the_radio(self):
         await self.creds()
         st, j = await jcall(self.port, "POST", "/api/m/links/detect", {"cred": "Site PMP"})

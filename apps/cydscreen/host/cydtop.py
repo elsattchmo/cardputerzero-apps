@@ -23,6 +23,8 @@ import threading
 import time
 
 import cydbar
+import cydbig
+import cydcast
 import cydhome
 
 try:
@@ -31,6 +33,7 @@ except ImportError:   # numpy missing: no maze
     cydmaze = None
 
 log = logging.getLogger("cydscreen")
+RAIL_VIEWS = {k: v for k, v, _ in cydbig.RAIL}   # the big screen's rail key: its view
 _now = time.monotonic   # the clock for a label's start (tests replace it)
 
 SLOT_CMD = ("/usr/lib/cydscreen/cpzs-slot",)
@@ -50,6 +53,9 @@ KEYBOARD = "/dev/input/event3"   # the built-in keyboard (pi is in group input: 
 EVIOCGRAB = 0x40044590
 KILL_S = 3.0           # closing an app: SIGKILL to what is left this long after SIGTERM
 LOST_S = 10.0          # no picture link this long: the CYD is lost (our launcher and its app frozen)
+CAST_SCAN_S = 3        # a scan from the Cast page (cast_op's default); the page gives up 5 s after
+NO_CAST = "This board's firmware has no Cast: update it"
+CAST_STOPPED = "Cast stopped"   # close()'s answer while a cast is on (the chord's label)
 WATCH_S = 0.5          # Top's watcher: the CYD lost, the app on top ending, the app on cp0 (0: no watcher, tests)
 
 
@@ -302,6 +308,17 @@ def fb_mode(path, w, h):
 
 def evdev_grab(fd, on):
     fcntl.ioctl(fd, EVIOCGRAB, int(on))
+
+
+def cast_network_words(net):
+    """The board's Wi-Fi in a few words: off only when its switch is off; not joined, or no network set, otherwise."""
+    if net["state"] == "connected":
+        return "Board on %s · %s" % (net["ssid"], net["ip"])
+    if net["state"] == "connecting":
+        return "Board joining %s…" % net["ssid"]
+    if not net.get("radio", True):
+        return "Board Wi-Fi off"
+    return "Board not on %s" % net["ssid"] if net["ssid"] else "Board has no Wi-Fi network set"
 
 
 class KeyRouter:
@@ -623,7 +640,8 @@ class _Prefs(dict):
     """Home's settings without the service's Settings (get / save as Settings): the defaults, kept in memory."""
 
     def get(self, k):
-        return dict.get(self, k, cydhome.HOME_DEFAULTS[k])
+        return dict.get(self, k, "on" if k in cydbig.RADIOS else "board" if k == "sd_mode" else
+                        "off" if k == "cast_accept" else cydhome.HOME_DEFAULTS[k])
 
     def save(self, **kw):
         self.update(kw)
@@ -676,6 +694,7 @@ class Top:
     KB_ON, KB_BACK = 0x07E0, 0xFFFF   # the keyboard's frame: green while the CYD has it, white a moment on hand-back
     PIN_S = 0.6          # a grid tile held this long: pinned / unpinned
     MOVE = {105: -1, 106: 1, 103: -4, 108: 4}   # the grid's highlight: Left Right Up Down
+    cast_key = None      # the service's, while a cast is busy: cp0's keyboard goes to the cast (code, value)
 
     def __init__(self, slot=None, launcher=None, dash=None, cfg=None):
         self.slot, self.launcher = slot or Slot(), launcher or Launcher()
@@ -685,10 +704,25 @@ class Top:
         self.busy_lock = threading.Lock()
         self.down_at = 0.0   # when the touch on our own screens went down (a grid tile's long press)
         self.src, self.error, self.gest = TopSource(None), None, Gestures()
-        self.home = cydhome.HomeSource(dash)   # its view: home, grid, detail, app, maze
+        self.dash, self.said = dash, set()   # set_screen's "big screen UI off" reasons, logged once each
+        self.home = cydhome.HomeSource(dash)   # its view: home, grid, detail, app, maze (set_screen: or BigSource)
+        self.scan = None   # the service's Wi-Fi scan (Tools on big screens)
+        self.ble_scan = None   # the service's Bluetooth scan (Tools on big screens; the devices come to ble_done)
+        self.ble_deadline = None   # the scan running gives up then (no answer: link lost or the board silent)
+        self.cast = None   # the service's cast_request(op, **kw) (Tools > Cast on big screens): why not, or None
+        self.cast_now = None   # the board's cast as its last VNC_STATE said (cast_state)
+        self.cast_found, self.cast_deadline = None, None   # the Cast page's scan: None scanning, then its sources
+        self.cast_pw = ""   # the password typed on Add: here only, until it is sent or Add is left
+        self.cast_back = None   # who had the keyboard before Add took it, while Add has it
+        self.kb_return = None   # who Add's leaving gives it back to, while that hand-back (off the thread) is pending
+        self.cast_tried = None   # the (host, port) a Cast row last started (no password sent)
+        self.cast_prefill = ""   # Add's address when it next opens (that row's cast asked for a password)
+        self.cast_listen = False   # the board can Accept casts (the service read its allowed devices)
+        self.cast_allowed_now = []   # ... those devices [{addr, name}]
         self.sel = 0   # the grid's highlighted app (the keyboard)
         self.clock_taps = cydmaze.TapCounter() if cydmaze else None
         self.hud_at, self.hud_busy, self.hud_err = float("-inf"), False, None
+        self.cyd = {}   # the service's CYD stats (cyd_link, cyd_fps, cyd_up), merged into the HUD
         self.touching, self.on_app, self.bar_press = False, False, None
         self.bar_until, self.label_until, self.bar_last = 0.0, 0.0, (None, 0.0)
         self.wanted = False   # started (or failed) since the mode was last set to apps: no retry until stop()
@@ -767,6 +801,7 @@ class Top:
             h = self.home   # our launcher closes its app: Home again next time
             h.view, h.back_app, h.strip, h.frame, h.label, h.app_fb = "home", None, False, None, None, None
             h.menu = False
+            self.cast_pw, self.cast_back = "", None   # Add went with the view; the keyboard is cp0's (above)
             self.lost = self.frozen = self.any_size = False
             with self.mode_lock:   # the next slot's apps read the size at start
                 if self.slot.fbdev:
@@ -799,6 +834,8 @@ class Top:
 
     def close(self, which):
         """Closes the app on "cp0", "cyd" or "both" off the caller's thread; why not (nothing open), or None."""
+        if which != "cp0" and self.cast and (self.cast_now or {}).get("busy"):   # a cast first: the apps stay
+            return self.cast("stop") or CAST_STOPPED
         cp0 = _cp0() if which in ("cp0", "both") else None
         top = self.app() if which in ("cyd", "both") and self.slot.alive() else None
         if not (cp0 or top):
@@ -976,11 +1013,41 @@ class Top:
 
     def show(self, view):
         """Home's view (the key strip goes with the app's frame, the menu closes)."""
+        if self.cast_back is not None and view != "cast_add":   # leaving Add
+            self._cast_leave()
         self.home.view, self.home.strip, self.home.menu, self.home.confirm = view, False, False, None
         if view in ("home", "custom", "grid"):
             self.refresh_home()
         if view == "maze":
             self.home.maze_cap = 0   # every maze starts at 5 fps
+
+    def set_screen(self, w, h, layout):
+        """Our own screens for the CYD's size and the Layout setting: BigSource (800x480) on a big screen when cairo
+        is there, else HomeSource ("big" on a smaller screen too). A change keeps the view, the state and the graphs."""
+        big = layout in ("auto", "big") and w >= cydbig.W and h >= cydbig.H
+        why = ("screen too small" if layout == "big" and not big else
+               "pycairo missing" if big and not cydbig.available() else None)
+        if why:
+            big = False
+            if why not in self.said:
+                self.said.add(why)
+                log.warning("big screen UI off: %s", why)
+        old = self.home
+        if big == isinstance(old, cydbig.BigSource):
+            return
+        if self.cast_back is not None:   # Add is the big screen's: left
+            self._cast_leave()
+        new = cydbig.BigSource(self.dash) if big else cydhome.HomeSource(self.dash)
+        for k in cydbig.SYNC:
+            setattr(new, k, getattr(old, k))
+        new.pressed = None
+        if new.view in ("net", "tools", "ble", "cast", "cast_add", "cast_allowed"):   # the big screen's own pages
+            new.view = "home"
+        new.hist = old.hist
+        if big:
+            new._small.hist = old.hist   # BigSource's delegated views share it
+        self.home = new
+        self.refresh_home()
 
     def src_for(self, fill):
         """The picture for the Picture setting (Mirror's fill: "stretch", "zoom" or None): our own screens, or the
@@ -994,8 +1061,14 @@ class Top:
 
     def route_key(self, code, value):
         """cp0's keyboard while the CYD has it: an app's keys to the slot (a release always: nothing stays pressed
-        there); on our own screens the arrows, Enter and Esc."""
+        there); on our own screens the arrows, Enter and Esc. While a cast is busy: to the cast."""
+        if self.cast_key:
+            return self.cast_key(code, value)
         h = self.home
+        if h.view == "cast_add" and value:   # Cast's Add: typed into its fields (releases go to the slot, below)
+            return self._cast_type(code)
+        if h.view == "cast_allowed" and value == 1 and code == 1:   # Esc: back to the Cast page
+            return self.show("cast")
         if h.menu and value == 1 and code == 1:   # Esc closes the menu
             h.menu = False
             return
@@ -1009,9 +1082,11 @@ class Top:
         elif h.view == "home" and code == 28:
             self._press("apps", time.monotonic())
         elif h.view == "grid" and h.apps and code in self.MOVE:
-            self.sel = max(0, min(len(h.apps) - 1, self.sel + self.MOVE[code]))
-            h.page = self.sel // 8
-            h.pressed = ("cell%d" % (self.sel % 8), float("inf"))   # the highlight: a press until the next tap
+            per, cols = getattr(h, "PER_PAGE", 8), getattr(h, "COLS", 4)
+            move = self.MOVE[code] if abs(self.MOVE[code]) == 1 else cols * (1 if self.MOVE[code] > 0 else -1)
+            self.sel = max(0, min(len(h.apps) - 1, self.sel + move))
+            h.page = self.sel // per
+            h.pressed = ("cell%d" % (self.sel % per), float("inf"))   # the highlight: a press until the next tap
         elif h.view == "grid" and h.apps and code == 28:
             self._open_app(self.sel, time.monotonic())
 
@@ -1040,7 +1115,10 @@ class Top:
         h = self.home
         h.installed = desktop_apps()
         p = self.prefs = cydhome.home_prefs(self.cfg.get, h.installed)
-        h.stats, h.actions, h.order = p["stats"], p["actions"], p["order"]
+        h.stats, h.actions, h.order, h.pins = p["stats"], p["actions"], p["order"], p["pins"]
+        if isinstance(h, cydbig.BigSource):   # the big Settings page's radio rows
+            h.radios = {k: self.cfg.get(k) for k in cydbig.RADIOS}
+            h.sd_mode = self.cfg.get("sd_mode")
         if h.view == "grid":
             h.apps = cydhome.order_apps(h.installed, p)
 
@@ -1059,6 +1137,11 @@ class Top:
             self._keep(home_actions=step(p["actions"], int(b[2:]), cydhome.action_choices(h.installed)))
         elif b == "order":
             self._keep(app_order="az" if p["order"] == "recent" else "recent")
+        elif b in cydbig.RADIOS:   # the service sends them to a board with radio switches
+            self._keep(**{b: "off" if self.cfg.get(b) == "on" else "on"})
+        elif b == "sd_mode":   # board -> cp0 -> off; the service sends it (or says why not)
+            m = list(cydbig.SD_MODES)
+            self._keep(sd_mode=m[(m.index(self.cfg.get(b)) + 1) % 3 if self.cfg.get(b) in m else 0])
         elif b == "back":
             self.show("home")
             return
@@ -1066,7 +1149,7 @@ class Top:
 
     def _action(self, i, now):
         """A quick action on Home: an app opens; a toggle runs its ctl command, asking first before an off."""
-        a = self.home.actions[i]
+        a = getattr(self.home, "quick", self.home.actions)[i]
         hud = self.home.hud or {}
         if a.startswith("app:"):
             self._open_id(a[4:])
@@ -1120,6 +1203,13 @@ class Top:
             elif b == "exit":   # Full screen's
                 self._exit()
             return fit
+        if b in RAIL_VIEWS:   # the big screen's rail, in every view: an app left this way runs on (Back to it)
+            if v == "app":
+                h.back_app = self.last_app or "App"
+            if RAIL_VIEWS[b] == "grid":
+                h.page, self.sel = 0, 0
+            self.show(RAIL_VIEWS[b])
+            return None
         if v == "maze":
             if b == "fps":
                 h.maze_cap = (h.maze_cap + 1) % len(cydhome.MAZE_CAPS)
@@ -1138,15 +1228,21 @@ class Top:
                     self.show("maze")
             elif b.startswith("act"):
                 self._action(int(b[3:]), now)
+            elif b == "net":   # the big Home's Connections card
+                self.show("net")
+        elif v == "tools":
+            self._tool(b, now)
+        elif v in ("cast", "cast_add", "cast_allowed"):
+            self._cast_press(b, now)
         elif v == "custom":
             self._custom(b)
         elif v == "grid":
-            g = cydhome.grid_layout(len(h.apps), h.page)
+            g = h.layout()
             if b.startswith("cell"):
                 self._open_app(g[b][1], now)
             elif b in ("prev", "next"):
                 h.page = max(0, min(h.page + (1 if b == "next" else -1), g["pages"] - 1))
-                self.sel = h.page * 8   # the keyboard follows: the page's first app
+                self.sel = h.page * getattr(h, "PER_PAGE", 8)   # the keyboard follows: the page's first app
                 if h.pressed and h.pressed[1] == float("inf"):   # a keyboard highlight moves with it
                     h.pressed = ("cell0", float("inf"))
             elif b == "home":
@@ -1169,7 +1265,7 @@ class Top:
     def _pin(self, cell, now):
         """A grid tile held: pinned (first in the grid, in the order pinned) or unpinned."""
         h = self.home
-        g = cydhome.grid_layout(len(h.apps), h.page)
+        g = h.layout()
         if cell not in g:
             return
         id_ = h.apps[g[cell][1]]["id"]
@@ -1177,6 +1273,216 @@ class Top:
         self._keep(app_pins=",".join([i for i in pins if i != id_] + ([] if id_ in pins else [id_])))
         self.refresh_home()
         self.label("Unpinned" if id_ in pins else "Pinned", now)
+
+    def _tool(self, b, now):
+        """The big screen's Tools: the service's Wi-Fi and Bluetooth scans; ping and the reach test are LinkProbe's."""
+        if b == "tool_cast" and self.cast:
+            if self._cast_scan(now) == cydcast.NO_CAST:
+                self.src.label, self.label_until = NO_CAST, now + self.OPEN_LABEL_S
+            else:
+                self.show("cast")
+        elif b == "tool_scan" and self.scan:
+            self.scan()
+            self.src.label, self.label_until = "Wi-Fi scan…", now + self.OPEN_LABEL_S
+        elif b == "tool_ble" and self.ble_scan:
+            self.home.ble, self.ble_deadline = None, now + cydbig.BLE_TOOL_S + 5   # scanning
+            self.show("ble")
+            self.ble_scan()
+        elif b in ("tool_ping", "tool_reach"):
+            if any(e["id"] == "linkprobe" for e in self.home.installed):
+                self._open_id("linkprobe")
+            else:
+                self.src.label, self.label_until = "LinkProbe isn't installed", now + self.OPEN_LABEL_S
+
+    def ble_done(self, result):
+        """The Bluetooth scan's devices (strongest first), or why it failed: the big screen's Bluetooth page."""
+        self.ble_deadline = None
+        if isinstance(self.home, cydbig.BigSource):
+            self.home.ble = result
+
+    def ble_failed(self):
+        """The scan won't answer (the link went, or its time passed): "scan failed" instead of Scanning…."""
+        if self.ble_deadline is not None:
+            self.ble_done("scan failed")
+
+    # ---- Cast (big screens, CAPS vnc): the page shows; the service and the board do the work ----
+    def _cast_page(self, **kw):
+        """BigSource.cast from what Top knows: the scan's sources, then saved ones it didn't find; the last source
+        marked; kw (network, msg) as given."""
+        h = self.home
+        if not isinstance(h, cydbig.BigSource):
+            return
+        st = self.cast_now or {}
+        last = (st["host"], st["port"]) if st.get("host") else None
+        rows = None
+        if self.cast_found is not None:
+            rows, seen = [], set()
+            for s in self.cast_found:   # started by address: the board needn't resolve the mDNS name
+                ks = {(s["ip"], s["port"]), (s["host"], s["port"])}
+                seen |= ks
+                where = "%s:%d" % (s["ip"], s["port"])
+                rows.append(((s["ip"], s["port"]), s["name"] or s["host"] or s["ip"],
+                             "%s · %s" % (s["host"], where) if s["host"] else where, ks))
+            for s in cydcast.load_saved(cydcast.CAST_PATH):
+                k = (s["host"], s["port"])
+                if k not in seen:
+                    rows.append((k, s["name"] or s["host"], "saved · %s:%d" % k, {k}))
+            rows = [(k, t, "last · " + sub if last in ks else sub) for k, t, sub, ks in rows]
+        h.cast = dict(h.cast, rows=rows, last=last,
+                      wifi_off=self.cfg.get("wifi_radio") == "off" or st.get("why") == "wifi_off",
+                      accept=self.cfg.get("cast_accept") == "on" if self.cast_listen else None,
+                      listening=bool(st.get("listening")),
+                      allowed=[(d["addr"], d["name"]) for d in self.cast_allowed_now], **kw)
+
+    def _cast_scan(self, now):
+        self.cast_found, self.cast_deadline = None, now + CAST_SCAN_S + 5
+        why = self.cast("scan")
+        if why:
+            self.cast_found, self.cast_deadline = [], None
+        self._cast_page(msg=why or "")
+        return why
+
+    def _cast_start(self, host, port, password="", save=False):
+        why = self.cast("start", host=host, port=port, password=password, save=save)
+        self._cast_page(msg=why or "Connecting to %s…" % host)
+
+    def _cast_press(self, b, now):
+        h = self.home
+        a = h.cast_add
+        if b.startswith("cast_row"):
+            rows = h.cast["rows"] or []
+            if int(b[8:]) < len(rows):
+                self.cast_tried = rows[int(b[8:])][0]
+                self._cast_start(*self.cast_tried)   # no password typed: the board's saved one, if any
+        elif b == "cast_accept":   # the service sends the setting to the board (cast_tick)
+            on = self.cfg.get("cast_accept") != "on"
+            self._keep(cast_accept="on" if on else "off")
+            self._cast_page(msg="Accepting casts on port 5500 while the board's Wi-Fi is on: the PC or phone connects "
+                                "to the board" if on else "Not accepting casts")
+        elif b == "cast_allowed":
+            self.show("cast_allowed")
+            self._cast_page(msg="")
+        elif b.startswith("cast_forget") or b == "cast_forget_all":
+            i = None if b == "cast_forget_all" else int(b[11:])
+            if i is None or i < len(self.cast_allowed_now):   # the device shown there, whatever the board's list is now
+                self._cast_page(msg=self.cast("forget", device=None if i is None else self.cast_allowed_now[i]) or
+                                "Forgotten")
+        elif b == "cast_back":
+            self.show("cast")
+        elif b == "cast_scan":
+            self._cast_scan(now)
+        elif b == "cast_wifi":   # the user's choice, never automatic: the service's radio_tick sends RADIO
+            self._keep(wifi_radio="on")
+            if self.cast_now:
+                self.cast_now = dict(self.cast_now, why="")
+            self._cast_page(msg="Turning the board's Wi-Fi on: Scan in a moment")
+        elif b == "cast_resume":
+            self._cast_page(msg=self.cast("resume") or "Resuming…")
+        elif b == "cast_add":   # the keyboard comes here until Add is left; a hand-back still pending is who gets it back
+            pre, self.cast_prefill = self.cast_prefill, ""
+            h.cast_add = dict(host=pre, pass_len=0, focus="pass" if pre else "host", save=False)
+            self.cast_pw, self.cast_back = "", self.kb_return or self.keys.holder
+            self.show("cast_add")
+            self._cast_page(msg="")
+            self.keys.give("cyd")
+        elif b in ("cast_host", "cast_pass"):
+            h.cast_add = dict(a, focus=b[5:])
+        elif b == "cast_save":
+            h.cast_add = dict(a, save=not a["save"])
+        elif b == "cast_go":
+            self._cast_go()
+        elif b == "cast_cancel":
+            self.show("cast")
+
+    def _cast_type(self, code):
+        """A key on Add (pressed or repeating): a character into the focused field, Tab, BackSpace, Enter, Esc."""
+        a = self.home.cast_add
+        host, focus = a["host"], a["focus"]
+        if code == 15:
+            focus = "pass" if focus == "host" else "host"
+        elif code == 14:
+            if focus == "pass":
+                self.cast_pw = self.cast_pw[:-1]
+            else:
+                host = host[:-1]
+        elif code in (28, 96):
+            return self._cast_go()
+        elif code == 1:
+            return self.show("cast")
+        else:
+            c = cydcast.char_for(code, bool(self.keys.down & {42, 54}))
+            if c and focus == "pass" and len(self.cast_pw) < cydcast.PASS_MAX:
+                self.cast_pw += c
+            elif c and focus == "host" and len(host) < 70:   # a host (63) and :port
+                host += c
+        self.home.cast_add = dict(a, host=host, focus=focus, pass_len=len(self.cast_pw))
+
+    def _cast_go(self):
+        """Add's Connect: the target and password checked here (why not: the message line), then Add left and the
+        cast asked for."""
+        a = self.home.cast_add
+        try:
+            host, port = cydcast.parse_target(a["host"])
+            cydcast.check_password(self.cast_pw)
+        except ValueError as e:
+            self._cast_page(msg=str(e))
+            return
+        pw, self.cast_tried = self.cast_pw, None
+        self.show("cast")   # the keyboard back first: a cast takes it from its rightful holder
+        self._cast_start(host, port, pw, a["save"])
+
+    def _cast_leave(self):
+        """Add left: the password forgotten, the keyboard back to who had it."""
+        h, back = self.home, self.cast_back
+        self.cast_pw, self.cast_back, self.kb_return = "", None, back
+        h.cast_add = dict(h.cast_add, pass_len=0)
+        # off this thread: route_key (Esc, Enter) runs under the KeyRouter's lock, which give() takes
+        self._bg(self._kb_settle)
+
+    def _kb_settle(self):
+        """The keyboard to whom it should have now: "cyd" if Add was opened again meanwhile, else who Add got it from."""
+        want = "cyd" if self.cast_back is not None else self.kb_return
+        if want:
+            self.keys.give(want)
+        if self.cast_back is None and self.kb_return == want:
+            self.kb_return = None
+
+    def cast_state(self, state):
+        """Every VNC_STATE (the service's loop): the last source, and why a cast failed on the message line. A Cast
+        row's cast that wants a password: Add opens next with that row's address (its saved password may be under
+        another name: rows are started by address)."""
+        self.cast_now = state
+        msg = state["reason"] or state["why"] if state["state"] == "failed" else ""
+        t = self.cast_tried
+        if state["state"] == "failed" and state["why"] == "password" and t and (state["host"], state["port"]) == t:
+            self.cast_prefill = "%s:%d" % t
+            msg = "%s needs its password: Add has its address" % t[0]
+        elif state["state"] == "asking" and state.get("needs_password"):
+            msg = "%s asks to cast with its VNC password: type it now (Enter allows, Esc denies)" % state["host"]
+        elif state["state"] == "asking":
+            msg = "%s (%s) asks to cast: answer on the board" % (state["name"] or "A device", state["host"])
+        if state["state"] != "connecting":
+            self.cast_tried = None if state["state"] != "failed" else t
+        self._cast_page(msg=msg)
+
+    def cast_allowed(self, devices):
+        """The board's devices allowed always ([{addr, name}]; None: this board can't Accept casts)."""
+        self.cast_listen = devices is not None
+        self.cast_allowed_now = list(devices or [])
+        self._cast_page()
+
+    def cast_network(self, net):
+        """The board's Wi-Fi as a Cast page scan found it (WIFI_GET: state, ssid, ip; radio: its Wi-Fi switch)."""
+        self._cast_page(network=cast_network_words(net))
+
+    def cast_scanned(self, sources):
+        """A scan's sources ([{ip, port, name, host}]): the Cast page's rows."""
+        self.cast_found, self.cast_deadline = list(sources), None
+        self._cast_page()
+
+    def cast_refused(self, why):
+        """The board refused an op the page asked for (a cast is on, nothing to resume...): the message line."""
+        self._cast_page(msg=why)
 
     def _exit(self):
         """The frame's Exit (Full screen: the Menu's): the app closes, Home."""
@@ -1187,20 +1493,27 @@ class Top:
     def _hud_tick(self, now):
         """The HUD read off the loop (hud_read runs subprocesses): each second on Home, every 5 s under an app (its
         status line)."""
-        every = {"home": 1.0, "app": 5.0}.get(self.home.view)
+        big = isinstance(self.home, cydbig.BigSource)   # its grid and Settings too: the battery frame cap follows
+        every = {"home": 1.0, "net": 1.0, "app": 5.0, "grid": big and 1.0, "custom": big and 1.0}.get(self.home.view)
         if every and not self.hud_busy and now - self.hud_at >= every:
             self.hud_at, self.hud_busy = now, True
             self._bg(self._hud)
 
     def _hud(self):
+        h = self.home   # set_screen may swap it meanwhile
         try:
             try:
-                hud = cydhome.hud_read()
-                self.home.hud, self.home.warn = hud, cydhome.warn_level(hud)
-                self.home.hist.add(hud, time.monotonic())
+                hud = dict(cydhome.hud_read(), **self.cyd)
+                h.hud, h.warn = hud, cydhome.warn_level(hud)
+                h.hist.add(hud, time.monotonic())
+                if isinstance(h, cydbig.BigSource):   # the big Home's events and the Net page
+                    h.events.feed(hud, time.time())
+                    h.rates = cydhome.net_rates()
+                    if h.view == "net":   # the addresses are for the Net page only (ip_addrs runs a process)
+                        h.addrs = cydhome.ip_addrs()
             except Exception as e:   # noqa: BLE001: show "–", not the last good values
-                self.home.hud, self.home.warn = {}, {}
-                self.home.hist.add({}, time.monotonic())
+                h.hud, h.warn = {}, {}
+                h.hist.add({}, time.monotonic())
                 if repr(e) != self.hud_err:   # once per distinct error, not every second
                     self.hud_err = repr(e)
                     log.exception("mode Apps: HUD")
@@ -1216,6 +1529,11 @@ class Top:
         """taps: (x, y, down) on the CYD's screen since the last pass; m maps them (Mirror). "next" (the
         double tap, the top bar's Scale) or a Picture value: the service sets the Picture and calls label()."""
         scale = None
+        if self.ble_deadline is not None and now >= self.ble_deadline:
+            self.ble_failed()
+        if self.cast_deadline is not None and now >= self.cast_deadline:   # the scan won't answer now
+            self.cast_found, self.cast_deadline = [], None
+            self._cast_page(msg="The board didn't answer the scan")
         if self.wanted and self.slot.proc is not None and not self.slot.alive() and not self.error:   # it ended
             self.error = self.slot.err or "the top screen stopped"
             self.src.label, self.label_until = self.error, float("inf")
@@ -1232,7 +1550,9 @@ class Top:
                     self.bar_press = cydbar.hit(self.src.bar[0], sx, sy) if self.src.bar else None
                     self.on_app = self.bar_press is None
                 else:   # a touch acts on what it went down on: the app, a button, the maze
-                    self.on_app = self.home.view == "app" and cydhome.APP_Y <= sy < cydhome.BAR_Y and not self.home.menu
+                    ax, ay = self._small_xy(sx, sy)
+                    self.on_app = (self.home.view == "app" and 0 <= ax < cydhome.W
+                                   and cydhome.APP_Y <= ay < cydhome.BAR_Y and not self.home.menu)
                     self.bar_press = None if self.on_app else self._home_hit(sx, sy)
                     self.down_at = now
             if self.on_app:
@@ -1271,6 +1591,7 @@ class Top:
                 if filled:   # shortcut: the slot's touchscreen stays 320x170 in Full screen, until apps use touch
                     sy = sy * H // self.src.h
                 else:
+                    sx, sy = self._small_xy(sx, sy)
                     sy -= cydhome.APP_Y   # the app's own pixels
                 self.slot.touch(sx, sy, True)
                 self.slot.touch(sx, sy, False)
@@ -1295,6 +1616,12 @@ class Top:
         if not filled:
             self._hud_tick(now)
         return scale
+
+    def _small_xy(self, sx, sy):
+        """A point on our own screens in HomeSource's 320x240: BigSource draws the app view 2x, centred."""
+        if isinstance(self.home, cydbig.BigSource):
+            return (sx - cydbig.SMALL_X) // 2, sy // 2
+        return sx, sy
 
     def _kb_frame(self, now, m):
         """Who has the keyboard, on the picture: a green frame while the CYD has it, white for LABEL_S when it goes

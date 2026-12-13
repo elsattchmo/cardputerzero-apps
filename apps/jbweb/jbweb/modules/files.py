@@ -314,6 +314,7 @@ class Files(Module):
                 raise OpError(507, "not enough space: %s free" % size_text(free))
         reply, fd = await self.run(lambda: call("write", path=rel, overwrite=overwrite))
         tmp, done = reply["tmp"], False
+        self.hub.app.transfers += 1   # the setup module's busy signal
         try:
             async for piece in iter_body(req.reader, req, cap, self.hub.app.body_timeout, req.writer):
                 await self.run(_write_all, fd, piece)
@@ -323,6 +324,7 @@ class Files(Module):
             done = True
             return res["created"]
         finally:
+            self.hub.app.transfers -= 1
             if fd is not None:
                 os.close(fd)
             if not done:

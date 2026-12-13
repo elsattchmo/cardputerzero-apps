@@ -2,9 +2,12 @@
  * a pipe and a time limit, polled from lk_tick; the replies only ever read the cache. */
 #define _GNU_SOURCE   /* pipe2, close_range */
 #include "links.h"
+#include "uplink.h"
 #include "../common/power.h"
 #include "net/net.h"
 
+#include <arpa/inet.h>
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <glob.h>
@@ -13,8 +16,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/ioctl.h>
 #include <sys/statvfs.h>
+#include <sys/sysinfo.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -23,8 +28,10 @@
 #define CAP_FILE "/var/lib/jbweb-cap/cap"   /* name=, time=, ce1=, ce2=: written by jbweb's root helper (cap-detect) */
 
 const char *lk_sys_root = "";
+static long real_boot(void) { struct sysinfo si; return sysinfo(&si) ? 0 : (long)time(NULL) - si.uptime; }
+long (*lk_boot_time)(void) = real_boot;   /* when this boot began: a Cap result older than it is not trusted */
 
-static const char WLAN[] = "wlan0", AP_CON[] = "jumpbox-ap";
+static const char WLAN[] = "wlan0", AP_CON[] = "jumpbox-ap", BT_CON[] = "jumpbox-phone-bt";   /* BT: the phone-bt profile */
 #define NETS 16
 #define SCANS 16
 /* Polling is by need, one nmcli at a time. The screen app asks "wifi"/"ts" every second on Status, Ports, Wi-Fi and
@@ -41,16 +48,24 @@ static const char WLAN[] = "wlan0", AP_CON[] = "jumpbox-ap";
 /* shortcut: Tailscale may still say Online for a moment after the network changed; a sample counts only this long
  * after the join. Upgrade to a `tailscale ping` of a peer if that proves too weak. */
 #define TS_SETTLE 5
+#define PREFS_S 10      /* s a `ts info` may reuse the prefs and serve status */
+#define TS_SET_S 15     /* s a tailscale action may run, but login and up (they may wait for a login: J_TSACT's 300) */
+#define INFO_PEERS 16   /* ts info: the LK_PEERS first, then exit-capable ones after them; ~90 bytes each, 2 KB replies */
 
 /* ---------------- children ---------------- */
 
-enum { J_DEV, J_CONS, J_DETAIL, J_LIST, J_RESCAN, J_JOIN, J_ACT, J_TS, J_TSACT, J_I2C, J_JACK, J_PING, J_N };
+enum { J_DEV, J_CONS, J_DETAIL, J_LIST, J_RESCAN, J_JOIN, J_ACT, J_TS, J_TSACT, J_I2C, J_JACK, J_PING, J_TSPING, J_TSPREFS,
+       J_N };
 static const struct { double secs; size_t cap; } jdef[J_N] = {
     [J_DEV] = {10, 4096}, [J_CONS] = {10, 8192}, [J_DETAIL] = {10, 32768}, [J_LIST] = {10, 16384},
     [J_RESCAN] = {15, 1024}, [J_JOIN] = {50, 2048}, [J_ACT] = {20, 2048}, [J_TS] = {8, 262144},
-    [J_TSACT] = {300, 4096}, [J_I2C] = {10, 1024}, [J_JACK] = {5, 2048}, [J_PING] = {6, 512}};
+    [J_TSACT] = {300, 4096}, [J_I2C] = {10, 1024}, [J_JACK] = {5, 2048}, [J_PING] = {6, 512}, [J_TSPING] = {6, 1024},
+    [J_TSPREFS] = {8, 65536}};
 enum { JS_IDLE, JS_RUN, JS_DONE };
 typedef struct { int state, code, pid, fd; double end; size_t len; char *out; } job_t;
+enum { C_NORUN = -1, C_TIMEOUT = -2, C_SIGNAL = -3 };   /* job_t.code below 0: could not run, killed at its limit, died */
+typedef struct { char host[64], exit_id[40], exit_ip[48]; int ok, offer, routes, dns, serve; } prefs_t;   /* ok: read */
+typedef struct { int wait, done; double until; char r[160]; } later_t;   /* a reply that waits for a child */
 
 struct lk {
     lk_run_t run;
@@ -66,14 +81,32 @@ struct lk {
     lk_scan_t scan[SCANS]; int n_scan;
     double w_at, rescan_at, w_ask, sys_at;
     int w_asked, w_want, w_dirty;   /* asked ever; a refresh waits for a free nmcli; saved profiles to re-read */
-    char sys_key[40];               /* wlan0 operstate/carrier last seen */
+    char sys_key[64];               /* wlan0 operstate/carrier/carrier_changes last seen */
+    /* sys_gen: changes of sys_key seen; dev_gen: the sys_gen when the last finished device read began (dev_gen0) */
+    unsigned sys_gen, dev_gen, dev_gen0;
+    int nets_ok, bt_have;           /* the saved profiles were read once; a connection named BT_CON exists (J_CONS) */
+    int nets_read;                  /* nets_ok was ever set: never cleared ("wifi read", the first-boot check) */
+    int ph_pending, ph_res;         /* a phone add/modify on J_ACT; its outcome (1 ok, -1 failed) not yet taken */
+    char ph_key[16], ph_id[40];     /* phone_hotspot or phone_bt, and its value once that nmcli succeeds */
     lk_chain_t ch;
     int join_res; double join_done;
+    /* NetworkManager route metrics and the phone hotspot's priority (lk_set_uplink): written ones, by uuid (BT_CON: phone-bt) */
+    char ul_order[64], ul_hs[40], ul_bt[20];
+    struct { char key[40]; int m, p; } pr[NETS + 2]; int n_pr;   /* + phone-bt, wlan0 */
+    int act_prio;                   /* the J_ACT job is a priority write: no refresh after it */
+    char act_uuid[40]; int act_p;   /* ...and the profile whose autoconnect-priority it writes, to act_p ("": none) */
+    char wo[16 * 37 + 1];           /* the preferred order (wifi_order): uuids, top first */
+    char sw_failed[33];             /* an auto-join switch that failed, not yet taken (lk_switch_failed) */
     /* Tailscale */
     lk_ts_t ts; char ts_err[80];
     double ts_at, ts_sample, ts_ask, ping_at, reach_at;   /* reach_at: a peer last answered a ping */
     int ping_i;
     int ts_asked;
+    prefs_t pf; double pf_at; int pf_step, pf_want;   /* `tailscale debug prefs`, then `serve status --json` */
+    char pf_err[80];                                  /* why the prefs are unknown */
+    int act_verb, act_on; char act_arg[64];           /* the J_TSACT action, its on/off and name or address */
+    char act_err[128];                                /* its failure, until the next one */
+    later_t later[2];                                 /* LK_LATER_ACT, LK_LATER_PING */
     /* ports */
     jb_port_t port[PORT_COUNT];
     double port_at, jack_at;
@@ -123,6 +156,7 @@ static int job_start(lk_t *l, int k, char *const argv[])
         j->code = l->run(argv, j->out, jdef[k].cap);
         j->len = strlen(j->out);
         j->state = JS_DONE;
+        if (j->code == LK_RUN_PENDING) j->pid = 0, j->fd = -1, j->end = l->now + jdef[k].secs, j->state = JS_RUN;
         return 0;
     }
     int at = !strcmp(argv[0], "@i2c"), p[2];
@@ -156,13 +190,15 @@ static int job_start(lk_t *l, int k, char *const argv[])
 
 static void job_kill(job_t *j)
 {
-    kill(j->pid, SIGKILL);
-    while (waitpid(j->pid, NULL, 0) < 0 && errno == EINTR) {}
+    if (j->pid > 0) {   /* 0: a fake runner's pending job, no child */
+        kill(j->pid, SIGKILL);
+        while (waitpid(j->pid, NULL, 0) < 0 && errno == EINTR) {}
+    }
     if (j->fd >= 0) close(j->fd);
     j->fd = -1;
 }
 
-/* 1 once job k has finished: out and code (-1 killed at its time limit) are set */
+/* 1 once job k has finished: out and code (C_* below 0) are set */
 static int job_poll(lk_t *l, int k)
 {
     job_t *j = &l->job[k];
@@ -183,14 +219,14 @@ static int job_poll(lk_t *l, int k)
     }
     j->out[j->len] = 0;
     int st;
-    if (j->fd < 0 && waitpid(j->pid, &st, WNOHANG) == j->pid) {
-        j->code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+    if (j->fd < 0 && j->pid > 0 && waitpid(j->pid, &st, WNOHANG) == j->pid) {
+        j->code = WIFEXITED(st) ? WEXITSTATUS(st) : C_SIGNAL;
         j->state = JS_IDLE;
         return 1;
     }
     if (l->now < j->end) return 0;
     job_kill(j);
-    j->code = -1;
+    j->code = C_TIMEOUT;
     j->state = JS_IDLE;
     return 1;
 }
@@ -277,8 +313,10 @@ int lk_nm_profiles(const char *out, lk_net_t *w, int max)
         else if (!strcmp(f[0], "connection.uuid") && strlen(f[1]) < sizeof t.uuid) strcpy(t.uuid, f[1]);
         else if (!strcmp(f[0], "connection.timestamp")) t.stamp = atoll(f[1]);
         else if (!strcmp(f[0], "connection.autoconnect")) t.autoconnect = !strcmp(f[1], "yes");
+        else if (!strcmp(f[0], "connection.autoconnect-priority")) t.prio = atoi(f[1]);
         else if (!strcmp(f[0], "802-11-wireless.ssid") && strlen(f[1]) < sizeof t.ssid) strcpy(t.ssid, f[1]);
         else if (!strcmp(f[0], "802-11-wireless.mode")) snprintf(mode, sizeof mode, "%.23s", f[1]);
+        else if (!strcmp(f[0], "802-11-wireless-security.key-mgmt")) t.secure = f[1][0] != 0;
     }
 }
 
@@ -410,13 +448,14 @@ static const char *js_first_str(const char *v, char *out, size_t n)
     return v + 1;
 }
 
-typedef struct { lk_ts_t *t; lk_peer_t all[64]; int n; char dns[64], host[64]; lk_peer_t cur; } ts_ctx;
+typedef struct { lk_ts_t *t; char dns[64], host[64]; lk_peer_t cur; } ts_ctx;
 
 static const char *self_fn(const char *k, const char *v, void *c)
 {
     lk_ts_t *t = ((ts_ctx *)c)->t;
     return !strcmp(k, "Online") ? js_bool(v, &t->online) : !strcmp(k, "TailscaleIPs") ? js_v4(v, t->addr, sizeof t->addr)
-         : js_skip(v, 1);
+         : !strcmp(k, "HostName") && *v == '"' ? js_str(v, t->host, sizeof t->host)
+         : !strcmp(k, "DNSName") && *v == '"' ? js_str(v, t->dns, sizeof t->dns) : js_skip(v, 1);
 }
 
 static const char *peer_fn(const char *k, const char *v, void *c)
@@ -424,7 +463,9 @@ static const char *peer_fn(const char *k, const char *v, void *c)
     ts_ctx *x = c;
     return !strcmp(k, "Online") ? js_bool(v, &x->cur.online) : !strcmp(k, "TailscaleIPs") ? js_v4(v, x->cur.addr, sizeof x->cur.addr)
          : !strcmp(k, "DNSName") && *v == '"' ? js_str(v, x->dns, sizeof x->dns)
-         : !strcmp(k, "HostName") && *v == '"' ? js_str(v, x->host, sizeof x->host) : js_skip(v, 1);
+         : !strcmp(k, "HostName") && *v == '"' ? js_str(v, x->host, sizeof x->host)
+         : !strcmp(k, "ExitNodeOption") ? js_bool(v, &x->cur.exit_ok) : !strcmp(k, "ExitNode") ? js_bool(v, &x->cur.exit_on)
+         : js_skip(v, 1);
 }
 
 static const char *peers_fn(const char *k, const char *v, void *c)
@@ -435,8 +476,8 @@ static const char *peers_fn(const char *k, const char *v, void *c)
     x->dns[0] = x->host[0] = 0;
     if (!(v = js_obj(v, peer_fn, x))) return NULL;
     x->dns[strcspn(x->dns, ".")] = 0;   /* the MagicDNS name: "laptop", where HostName may say "localhost" */
-    snprintf(x->cur.name, sizeof x->cur.name, "%.23s", x->dns[0] ? x->dns : x->host);
-    if (x->n < 64) x->all[x->n++] = x->cur;
+    snprintf(x->cur.name, sizeof x->cur.name, "%.63s", x->dns[0] ? x->dns : x->host);
+    if (x->t->n_all < 64) x->t->all[x->t->n_all++] = x->cur;
     return v;
 }
 
@@ -469,10 +510,42 @@ int lk_ts_parse(const char *json, lk_ts_t *t)
         memset(t, 0, sizeof *t);
         return -1;
     }
+    size_t d = strlen(t->dns);
+    if (d && t->dns[d - 1] == '.') t->dns[d - 1] = 0;   /* "cp0.tail-example.ts.net." */
     for (int on = 1; on >= 0; on--)   /* online ones first, else in the order tailscale lists them */
-        for (int i = 0; i < x.n && t->n_peer < LK_PEERS; i++)
-            if (x.all[i].online == on) t->peer[t->n_peer++] = x.all[i];
+        for (int i = 0; i < t->n_all && t->n_peer < LK_PEERS; i++)
+            if (t->all[i].online == on) t->peer[t->n_peer++] = t->all[i];
     return 0;
+}
+
+/* ---------------- tailscale debug prefs ---------------- */
+
+/* p at '[': *has |= the array holds the string s */
+static const char *js_has(const char *v, const char *s, int *has)
+{
+    if (*v != '[') return js_skip(v, 1);
+    for (v = ws(v + 1); *v != ']';) {
+        char a[64];
+        if (!(v = js_str(v, a, sizeof a))) return NULL;
+        *has |= !strcmp(a, s);
+        v = ws(v);
+        if (*v == ',') v = ws(v + 1);
+        else if (*v != ']') return NULL;
+    }
+    return v + 1;
+}
+
+static const char *prefs_fn(const char *k, const char *v, void *c)
+{
+    prefs_t *p = c;
+    if (*v == '"') {
+        if (!strcmp(k, "Hostname")) return js_str(v, p->host, sizeof p->host);
+        if (!strcmp(k, "ExitNodeID")) return js_str(v, p->exit_id, sizeof p->exit_id);
+        if (!strcmp(k, "ExitNodeIP")) return js_str(v, p->exit_ip, sizeof p->exit_ip);
+    }
+    /* offered as an exit node: AdvertiseRoutes holds 0.0.0.0/0 (and ::/0) */
+    return !strcmp(k, "RouteAll") ? js_bool(v, &p->routes) : !strcmp(k, "CorpDNS") ? js_bool(v, &p->dns)
+         : !strcmp(k, "AdvertiseRoutes") ? js_has(v, "0.0.0.0/0", &p->offer) : js_skip(v, 1);
 }
 
 /* ---------------- the via chain ---------------- */
@@ -505,11 +578,14 @@ static void no_ts(char *out, size_t n, const char *on, const char *stay, const c
     }
 }
 
+/* where a failed join goes back to: the via, else the network before (auto-join's switch) */
+static const char *ret(const lk_chain_t *c) { return c->via[0] ? c->via : c->back; }
+
 static const char *back(lk_chain_t *c, const char *fmt)
 {
-    snprintf(c->back_note, sizeof c->back_note, fmt, c->to, c->via);
+    snprintf(c->back_note, sizeof c->back_note, fmt, c->to, ret(c));
     c->step = CH_BACK;
-    return c->via;
+    return ret(c);
 }
 
 const char *lk_chain_step(lk_chain_t *c, double now, int join, int ts_up, double wait)
@@ -533,7 +609,7 @@ const char *lk_chain_step(lk_chain_t *c, double now, int join, int ts_up, double
     case CH_TARGET:
         if (join == 1 && !c->via[0]) done(c, "Joined %s", c->to, "");
         else if (join == 1) c->step = CH_TARGET_TS, c->until = now + wait;
-        else if (!join && !c->via[0]) done(c, "Could not join %s", c->to, "");
+        else if (!join && !ret(c)[0]) done(c, "Could not join %s", c->to, "");
         else if (!join) return back(c, "Could not join %.24s: back on %.24s");
         break;
     case CH_TARGET_TS:
@@ -549,7 +625,7 @@ const char *lk_chain_step(lk_chain_t *c, double now, int join, int ts_up, double
         break;
     case CH_BACK:
         if (join == 1) done(c, "%s", c->back_note, "");
-        else if (!join) done(c, "Could not get back on %s", c->via, "");
+        else if (!join) done(c, "Could not get back on %s", ret(c), "");
         break;
     }
     return NULL;
@@ -653,6 +729,7 @@ static void wifi_pump(lk_t *l)
     static char *const dev[] = {"nmcli", "-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "device", NULL};
     if (!l->w_want || nm_busy(l) || l->job[J_DEV].state != JS_IDLE) return;
     l->w_want = 0;
+    l->dev_gen0 = l->sys_gen;
     job_start(l, J_DEV, dev);
 }
 
@@ -682,10 +759,16 @@ static void merge_signal(lk_t *l)
 static void on_cons(lk_t *l)
 {
     static char *argv[8 + NETS] = {"nmcli", "-t", "-f",
-        "connection.id,connection.uuid,connection.timestamp,connection.autoconnect,802-11-wireless.ssid,802-11-wireless.mode",
+        "connection.id,connection.uuid,connection.timestamp,connection.autoconnect,connection.autoconnect-priority,"
+        "802-11-wireless.ssid,802-11-wireless.mode,802-11-wireless-security.key-mgmt",
         "connection", "show"};
     int n = l->job[J_CONS].code ? 0 : lk_nm_wifi_uuids(l->job[J_CONS].out, l->uuids, NETS);
-    if (!n) { l->n_net = 0; list_start(l); return; }
+    if (!l->job[J_CONS].code) {
+        char f[3][96];
+        l->bt_have = 0;
+        LINES(p, l->job[J_CONS].out) l->bt_have |= lk_nm_fields(p, f, 3) == 3 && !strcmp(f[2], BT_CON);
+    }
+    if (!n) { l->n_net = 0; l->nets_read |= l->nets_ok |= !l->job[J_CONS].code; list_start(l); return; }
     for (int i = 0; i < n; i++) argv[6 + i] = l->uuids[i];
     argv[6 + n] = NULL;
     if (job_start(l, J_DETAIL, argv)) list_start(l);
@@ -693,7 +776,7 @@ static void on_cons(lk_t *l)
 
 static void on_dev(lk_t *l, const char *was)
 {
-    static char *const cons[] = {"nmcli", "-t", "-f", "UUID,TYPE", "connection", "show", NULL};
+    static char *const cons[] = {"nmcli", "-t", "-f", "UUID,TYPE,NAME", "connection", "show", NULL};
     if (l->job[J_DEV].code) { l->n_scan = 0; merge_signal(l); return; }   /* NetworkManager is down */
     if (strcmp(was, l->w_con)) l->w_dirty = 1;   /* a join: its timestamp moved */
     if (!l->w_dirty || job_start(l, J_CONS, cons)) list_start(l);
@@ -703,6 +786,8 @@ static void on_dev(lk_t *l, const char *was)
 static void on_detail(lk_t *l)
 {
     l->n_net = l->job[J_DETAIL].code ? 0 : lk_nm_profiles(l->job[J_DETAIL].out, l->net, NETS);
+    l->nets_ok |= !l->job[J_DETAIL].code;
+    l->nets_read |= l->nets_ok;
     for (int i = 0; i < l->n_net; i++) snprintf(l->net[i].via, sizeof l->net[i].via, "%s", via_of(l, l->net[i].ssid));
     merge_signal(l);
     list_start(l);
@@ -758,6 +843,239 @@ static int ts_blocked(const lk_t *l)
     return !strcmp(l->ts.state, "Running") && !l->ts.online && l->reach_at && l->now - l->reach_at < PING_OK_S;
 }
 
+static void prefs_refresh(lk_t *l)
+{
+    static char *const argv[] = {"tailscale", "debug", "prefs", NULL};
+    if (busy(l, J_TSPREFS)) { l->pf_want = 1; return; }
+    l->pf_want = l->pf_step = 0;
+    l->pf_at = l->now;
+    job_start(l, J_TSPREFS, argv);
+}
+
+/* the last output line with an https:// link (`serve` asking to enable Serve, a login page), else "": the link
+ * alone when the line doesn't fit */
+static void url_line(const char *out, char *o, size_t n)
+{
+    const char *u = NULL, *s;
+    for (const char *p = out; (p = strstr(p, "https://")); p++) u = p;
+    o[0] = 0;
+    if (!u) return;
+    for (s = u; s > out && s[-1] != '\n'; s--) {}
+    while (*s == ' ' || *s == '\t') s++;
+    size_t len = strcspn(s, "\r\n");
+    if (len < n) snprintf(o, n, "%.*s", (int)len, s);
+    else snprintf(o, n, "%.*s", (int)strcspn(u, " \t\r\n"), u);
+}
+
+/* why a tailscale child failed, for a note; "" if it exited 0 */
+static void why(const job_t *j, char *e, size_t n)
+{
+    e[0] = 0;
+    if (j->code == C_TIMEOUT) {   /* waiting on a page to visit: that link, not a bare timeout */
+        url_line(j->out, e, n);
+        if (!e[0]) snprintf(e, n, "tailscale did not finish");
+    }
+    else if (j->code == C_NORUN) snprintf(e, n, "cannot run tailscale");
+    else if (j->code == C_SIGNAL) snprintf(e, n, "tailscale died on a signal");
+    else if (j->code) {
+        last_line(j->out, e, n);
+        if (!e[0]) snprintf(e, n, "tailscale failed (exit %d)", j->code);
+    }
+}
+
+static void prefs_done(lk_t *l)
+{
+    static char *const serve[] = {"tailscale", "serve", "status", "--json", NULL};
+    const job_t *j = &l->job[J_TSPREFS];
+    const char *o = ws(j->out);
+    if (!l->pf_step) {
+        prefs_t p = {0};
+        why(j, l->pf_err, sizeof l->pf_err);
+        if (!l->pf_err[0] && (*o != '{' || !js_obj(o, prefs_fn, &p))) snprintf(l->pf_err, sizeof l->pf_err, "prefs unreadable");
+        if (l->pf_err[0]) memset(&p, 0, sizeof p);
+        p.ok = !l->pf_err[0];
+        p.serve = l->pf.serve;
+        l->pf = p;
+        l->pf_step = 1;
+        job_start(l, J_TSPREFS, serve);
+        return;
+    }
+    l->pf.serve = !j->code && *o == '{' && *ws(o + 1) != '}';   /* {} when nothing is served */
+    if (l->pf_want) prefs_refresh(l);
+}
+
+/* the cached prefs as the action leaves them, so a `ts info` right after it shows the change; the refresh it starts
+ * confirms or corrects that */
+static void prefs_patch(lk_t *l)
+{
+    prefs_t *p = &l->pf;
+    switch (l->act_verb) {
+    case CTL_TS_OFFER_EXIT: p->offer = l->act_on; break;
+    case CTL_TS_ACCEPT_ROUTES: p->routes = l->act_on; break;
+    case CTL_TS_ACCEPT_DNS: p->dns = l->act_on; break;
+    case CTL_TS_SERVE: p->serve = l->act_on; break;
+    case CTL_TS_HOSTNAME: snprintf(p->host, sizeof p->host, "%s", l->act_arg); break;
+    case CTL_TS_EXIT: snprintf(p->exit_ip, sizeof p->exit_ip, "%.47s", l->act_arg), p->exit_id[0] = 0; break;   /* a 100.x */
+    default: break;
+    }
+}
+
+/* the J_TSACT action finished: its error note, the cached prefs, the waiting reply, fresh status and prefs */
+static void act_done(lk_t *l)
+{
+    const job_t *j = &l->job[J_TSACT];
+    int v = l->act_verb;
+    char e[sizeof l->act_err];
+    why(j, e, sizeof e);
+    if (!j->code) prefs_patch(l);
+    if (j->code == C_TIMEOUT && (v == CTL_TS_UP || v == CTL_TS_LOGIN)) snprintf(e, sizeof e, "login not finished: Enter tries again");
+    if (j->code && (v == CTL_TS_UP || v == CTL_TS_DOWN || v == CTL_TS_LOGIN)) snprintf(l->ts_err, sizeof l->ts_err, "%.79s", e);
+    snprintf(l->act_err, sizeof l->act_err, "%s", e);
+    later_t *x = &l->later[LK_LATER_ACT - 1];
+    if (x->wait) snprintf(x->r, sizeof x->r, "%s%s", j->code ? "ERR " : "OK", e), x->done = 1;
+    ts_refresh(l);
+    prefs_refresh(l);
+}
+
+/* put_w, ahead of its section */
+static void put_w(char *r, size_t n, const char *w);
+
+/* `tailscale ping -c 1`: "pong from laptop (100.64.0.5) via DERP(fra) in 114ms" or "... via 192.0.2.7:41641 in 3ms",
+ * whatever the exit code (1 after a relayed pong: "direct connection not established") */
+static void ping_done(lk_t *l)
+{
+    const job_t *j = &l->job[J_TSPING];
+    later_t *x = &l->later[LK_LATER_PING - 1];
+    const char *p = strstr(j->out, "pong from ");
+    char via[64], unit[4] = "", e[80];
+    double v;
+    if ((p = p ? strstr(p, " via ") : NULL) && sscanf(p, " via %63s in %lf%3s", via, &v, unit) == 3) {
+        int relay = !isdigit((unsigned char)via[0]) && via[0] != '[';   /* not an ip:port: DERP or a peer relay */
+        if (!strncmp(via, "DERP(", 5)) memmove(via, via + 5, strlen(via + 5) + 1), via[strcspn(via, ")")] = 0;
+        snprintf(x->r, sizeof x->r, "OK %.0f %s", strcmp(unit, "s") ? v : v * 1000, relay ? "relay" : "direct");
+        put_w(x->r, sizeof x->r, via);
+    } else {
+        why(j, e, sizeof e);
+        snprintf(x->r, sizeof x->r, "ERR %s", e[0] && j->code != C_TIMEOUT ? e : "no answer");
+    }
+    x->done = 1;
+}
+
+/* the actions (w LK_LATER_ACT) and/or pings (LK_LATER_PING; 0 both) that finished answer their waiting replies */
+static void act_poll(lk_t *l, int w)
+{
+    if (w != LK_LATER_PING && job_poll(l, J_TSACT)) act_done(l);
+    if (w != LK_LATER_ACT && job_poll(l, J_TSPING)) ping_done(l);
+}
+
+int lk_later(lk_t *l, int w, char *r, size_t n)
+{
+    later_t *x = &l->later[w - 1];
+    if (!x->done && l->now < x->until) return 0;
+    snprintf(r, n, "%s", x->done ? x->r : w == LK_LATER_PING ? "ERR no answer in 5 s" : "ERR tailscale did not finish in 10 s");
+    x->wait = x->done = 0;
+    return 1;
+}
+
+void lk_cancel(lk_t *l, int w) { l->later[w - 1].wait = l->later[w - 1].done = 0; }
+
+/* the reply waits up to secs for the child: now if it is done already (a fake runner), else LK_LATER_* */
+static int later(lk_t *l, int w, double secs, char *r, size_t n)
+{
+    l->later[w - 1] = (later_t){.wait = 1, .until = l->now + secs};
+    act_poll(l, w);   /* only its own job: another waiter's result stays for that waiter */
+    if (!lk_later(l, w, r, n)) return w;
+    return strncmp(r, "OK", 2) ? -1 : 0;
+}
+
+/* a peer word (ctl.c checked it): an address as it is, else a name from the last status; NULL unknown */
+static const char *peer_addr(const lk_t *l, const char *s)
+{
+    struct in_addr a;
+    if (inet_pton(AF_INET, s, &a) == 1) return s;
+    for (int i = 0; i < l->ts.n_all; i++)
+        if (!strcasecmp(l->ts.all[i].name, s) && l->ts.all[i].addr[0]) return l->ts.all[i].addr;
+    return NULL;
+}
+
+static int err(char *r, size_t n, const char *fmt, const char *a);
+
+/* one action at a time in J_TSACT; up, down, login and serve on answer at once, the rest wait for tailscale's exit */
+static int ts_action(lk_t *l, const ctl_cmd_t *c, char *r, size_t n)
+{
+    static const char *const tf[] = {"false", "true"};
+    char set[96] = "", *argv[] = {"tailscale", "set", set, NULL, NULL};
+    const char *arg = c->arg1;
+    int wait = 1;
+    switch (c->verb) {
+    case CTL_TS_UP: case CTL_TS_DOWN: argv[1] = c->verb == CTL_TS_UP ? "up" : "down", argv[2] = NULL, wait = 0; break;
+    case CTL_TS_LOGIN: argv[1] = "login", argv[2] = "--timeout=300s", wait = 0; break;
+    case CTL_TS_LOGOUT: argv[1] = "logout", argv[2] = NULL; break;
+    case CTL_TS_EXIT: {
+        if (c->arg1[0] && !(arg = peer_addr(l, c->arg1))) return err(r, n, "no such peer%s", "");
+        for (int i = 0; arg[0] && i < l->ts.n_all; i++)   /* all traffic into a dead peer would cut this JumpBox off */
+            if (!strcmp(l->ts.all[i].addr, arg) && !l->ts.all[i].online) return err(r, n, "%s is offline", l->ts.all[i].name);
+        snprintf(set, sizeof set, "--exit-node=%s", arg);
+        /* else Tailscale's default route (table 52) takes the replies to hotspot and LAN hosts into tailscale0. Off
+         * leaves the flag set: it does nothing without an exit node */
+        if (arg[0]) argv[3] = "--exit-node-allow-lan-access=true";
+        break;
+    }
+    /* offer-exit and VLANs over Tailscale (jbd.c's `set --advertise-routes`) both write AdvertiseRoutes: two at once
+     * can race, the later one's view wins (device checklist) */
+    case CTL_TS_OFFER_EXIT: snprintf(set, sizeof set, "--advertise-exit-node=%s", tf[c->onoff]); break;
+    case CTL_TS_ACCEPT_ROUTES: snprintf(set, sizeof set, "--accept-routes=%s", tf[c->onoff]); break;
+    case CTL_TS_ACCEPT_DNS: snprintf(set, sizeof set, "--accept-dns=%s", tf[c->onoff]); break;
+    case CTL_TS_HOSTNAME: snprintf(set, sizeof set, "--hostname=%s", c->arg1); break;
+    default:   /* CTL_TS_SERVE: jbweb (8780) behind Tailscale HTTPS on 443 */
+        argv[1] = "serve";
+        if (c->onoff) argv[2] = "--bg", argv[3] = "8780", wait = 0;   /* to confirm on the device's `tailscale version` */
+        else argv[2] = "--https=443", argv[3] = "off";                /* to confirm on the device's `tailscale version` */
+    }
+    later_t *x = &l->later[LK_LATER_ACT - 1];
+    job_t *j = &l->job[J_TSACT];
+    /* down / logout end a running action nobody waits for (a login: 300 s; serve on waiting for Serve to be enabled)
+     * instead of queueing behind it; a login with a waiter gets the ERR first, then this verb can run */
+    int cancel = (c->verb == CTL_TS_DOWN || c->verb == CTL_TS_LOGOUT) && busy(l, J_TSACT) &&
+                 (!x->wait || l->act_verb == CTL_TS_LOGIN);
+    char note[sizeof l->ts_err] = "login cancelled";
+    if (cancel) {
+        if (l->act_verb != CTL_TS_LOGIN) {   /* the link it waited on, if any, says what it needed */
+            url_line(j->out, note, sizeof note);
+            if (!note[0]) snprintf(note, sizeof note, "the last change was cancelled");
+        }
+        job_kill(j);
+        j->state = JS_IDLE;
+        if (x->wait) {
+            snprintf(x->r, sizeof x->r, "ERR login cancelled");
+            x->done = 1;
+        }
+    }
+    if (busy(l, J_TSACT) || x->wait) return err(r, n, "busy: wait%s", "");   /* until delivered */
+    l->act_verb = c->verb;
+    l->act_on = c->onoff;
+    snprintf(l->act_arg, sizeof l->act_arg, "%s", arg);
+    l->act_err[0] = 0;
+    if (c->verb == CTL_TS_UP || c->verb == CTL_TS_DOWN || c->verb == CTL_TS_LOGIN) l->ts_err[0] = 0;
+    if (cancel) snprintf(l->ts_err, sizeof l->ts_err, "%s", note);
+    if (job_start(l, J_TSACT, argv)) return err(r, n, "cannot run tailscale%s", "");
+    if (c->verb != CTL_TS_UP && c->verb != CTL_TS_LOGIN) j->end = l->now + TS_SET_S;
+    if (!wait) prefs_patch(l);   /* serve on answers now: its switch shows on now (act_done's refresh corrects it) */
+    return wait ? later(l, LK_LATER_ACT, 10, r, n) : (snprintf(r, n, "OK"), 0);
+}
+
+static int ts_ping_cmd(lk_t *l, const char *peer, char *r, size_t n)
+{
+    const char *a = peer_addr(l, peer);
+    char addr[16];
+    if (!a) return err(r, n, "no such peer%s", "");
+    snprintf(addr, sizeof addr, "%s", a);
+    char *argv[] = {"tailscale", "ping", "-c", "1", "--timeout", "3s", addr, NULL};
+    if (busy(l, J_TSPING) || l->later[LK_LATER_PING - 1].wait) return err(r, n, "busy: wait%s", "");
+    if (job_start(l, J_TSPING, argv)) return err(r, n, "cannot run tailscale%s", "");
+    return later(l, LK_LATER_PING, 5, r, n);
+}
+
 static void chain_tick(lk_t *l)
 {
     lk_chain_t *c = &l->ch;
@@ -770,7 +1088,9 @@ static void chain_tick(lk_t *l)
     snprintf(c->why, sizeof c->why, "%s", l->ts.health[0] ? l->ts.health : run ? "" : l->ts.state);
     int jr = busy(l, J_JOIN) ? -1 : l->join_res;
     l->join_res = -1;
+    int was = c->step;
     const char *s = lk_chain_step(c, l->now, jr, ts_up, l->wait);
+    if (was == CH_TARGET && c->step == CH_BACK && !c->via[0]) snprintf(l->sw_failed, sizeof l->sw_failed, "%s", c->to);
     if (s) join(l, s);
     if ((c->step == CH_VIA_TS || c->step == CH_TARGET_TS) && l->now - l->ts_at >= CHAIN_POLL) ts_refresh(l);
     if (c->step == CH_IDLE && !c->owe) {
@@ -828,8 +1148,23 @@ static int wifi_reply(lk_t *l, char *r, size_t n)
         put_w(r, n, l->net[i].via);
         put_i(r, n, l->net[i].signal);
         put_i(r, n, l->net[i].stamp > 0 && t >= l->net[i].stamp ? t - l->net[i].stamp : -1);
+        put_i(r, n, l->net[i].prio);
+        put_i(r, n, l->net[i].autoconnect);
     }
     return 0;
+}
+
+/* the connect chain to w (through its via, if saved); back: where a failed join without a via goes back to */
+static void chain_join(lk_t *l, const lk_net_t *w, const char *back)
+{
+    const char *via = net_by_ssid(l, w->via) ? w->via : "";
+    l->note[0] = 0;
+    l->w_failed = 0;
+    l->join_res = -1;
+    l->join_done = l->now;
+    lk_chain_start(&l->ch, w->ssid, via, joined_ssid(l), l->now, l->wait);
+    snprintf(l->ch.back, sizeof l->ch.back, "%s", back);
+    chain_tick(l);
 }
 
 static int wifi_cmd(lk_t *l, const ctl_cmd_t *c, char *r, size_t n)
@@ -837,19 +1172,20 @@ static int wifi_cmd(lk_t *l, const ctl_cmd_t *c, char *r, size_t n)
     lk_net_t *w = net_by_ssid(l, c->arg1);
     if (c->verb == CTL_WIFI_ADD && w) return err(r, n, "%s is saved already", c->arg1);
     if (c->verb != CTL_WIFI_ADD && !w) return err(r, n, "no saved network %s", c->arg1);
+    if (c->verb == CTL_WIFI_AUTO && w->via[0]) return err(r, n, "joins through %s: connect by hand", w->via);
     if (chain_busy(l)) return err(r, n, "busy connecting: wait%s", "");
     if (c->verb == CTL_WIFI_CONNECT) {
-        const char *via = net_by_ssid(l, w->via) ? w->via : "";
-        l->note[0] = 0;
-        l->w_failed = 0;
-        l->join_res = -1;
-        l->join_done = l->now;
-        lk_chain_start(&l->ch, w->ssid, via, joined_ssid(l), l->now, l->wait);
-        chain_tick(l);
+        chain_join(l, w, "");
         return snprintf(r, n, "OK"), 0;
     }
     if (busy(l, J_ACT)) return err(r, n, "busy: wait%s", "");
     nm_abort(l);
+    if (c->verb == CTL_WIFI_AUTO) {
+        char *argv[] = {"nmcli", "connection", "modify", "uuid", w->uuid, "connection.autoconnect", c->num ? "yes" : "no", NULL};
+        snprintf(l->act_what, sizeof l->act_what, "change %.32s", c->arg1);
+        if (job_start(l, J_ACT, argv)) return err(r, n, "cannot run nmcli%s", "");
+        return snprintf(r, n, "OK"), 0;
+    }
     if (c->verb == CTL_WIFI_ADD) {
         char *argv[] = {"nmcli", "connection", "add", "type", "wifi", "ifname", (char *)WLAN, "con-name", (char *)c->arg1,
                         "ssid", (char *)c->arg1, "wifi-sec.key-mgmt", "wpa-psk", "wifi-sec.psk", (char *)c->arg2, NULL};
@@ -913,9 +1249,46 @@ static int ts_reply(lk_t *l, char *r, size_t n)
     put_w(r, n, t->url);
     put_w(r, n, l->ts_err);
     for (int i = 0; i < t->n_peer; i++) {
-        put_w(r, n, t->peer[i].name);
+        char nm[24];
+        snprintf(nm, sizeof nm, "%.23s", t->peer[i].name);   /* cut to 23 as it always was; ts info has it whole */
+        put_w(r, n, nm);
         put_i(r, n, t->peer[i].online);
         put_w(r, n, t->peer[i].addr);
+    }
+    return 0;
+}
+
+static void put_peer(char *r, size_t n, const lk_peer_t *q)
+{
+    put_w(r, n, q->name);
+    put_w(r, n, q->addr);
+    put_i(r, n, q->online);
+    put_i(r, n, q->exit_ok);
+}
+
+static int info_reply(lk_t *l, char *r, size_t n)
+{
+    const lk_ts_t *t = &l->ts;
+    const prefs_t *p = &l->pf;
+    const char *ex = p->exit_ip[0] ? p->exit_ip : p->exit_id[0] ? p->exit_id : "-";   /* by name when status knows it */
+    for (int i = 0; ex[0] != '-' && i < t->n_all; i++)   /* by its IP when known: status' ExitNode may still be the last one */
+        if (p->exit_ip[0] ? !strcmp(t->all[i].addr, p->exit_ip) : t->all[i].exit_on) ex = t->all[i].name;
+    snprintf(r, n, "OK");
+    put_w(r, n, p->host[0] ? p->host : t->host[0] ? t->host : "-");
+    put_w(r, n, ex);
+    put_w(r, n, !p->ok ? "-" : p->offer ? "1" : "0");   /* "-": unknown, the prefs could not be read */
+    put_w(r, n, !p->ok ? "-" : p->routes ? "1" : "0");
+    put_w(r, n, !p->ok ? "-" : p->dns ? "1" : "0");
+    put_i(r, n, p->serve);
+    put_w(r, n, l->act_err[0] ? l->act_err : l->pf_err[0] ? l->pf_err : l->ts_err[0] ? l->ts_err : "-");
+    put_w(r, n, t->dns[0] ? t->dns : "-");
+    int k = 0;
+    for (int i = 0; i < t->n_peer; i++, k++) put_peer(r, n, &t->peer[i]);
+    for (int i = 0; i < t->n_all && k < INFO_PEERS; i++) {   /* exit-capable peers past the first LK_PEERS */
+        const lk_peer_t *q = &t->all[i];
+        int shown = 0;
+        for (int m = 0; m < t->n_peer; m++) shown |= !strcmp(t->peer[m].addr, q->addr) && !strcmp(t->peer[m].name, q->name);
+        if (q->exit_ok && !shown) put_peer(r, n, q), k++;
     }
     return 0;
 }
@@ -1140,7 +1513,8 @@ void lk_ports_read(jb_port_t p[PORT_COUNT], const char *i2c, int jack)
                 sscanf(q, "ce2=%31[^\n]", ce2);
             }
         }
-        int named = name[0] && strcmp(name, "none detected");
+        int old = name[0] && when < lk_boot_time() - 5;   /* before this boot: the Cap may have been swapped since */
+        int named = name[0] && strcmp(name, "none detected") && !old;
         snprintf(what, sizeof what, "%s", k->sum);
         memmove(k->det[2], k->det[0], sizeof k->det[0] * (PORT_LINES - 2));
         snprintf(k->det[0], sizeof k->det[0], "5V OUT   %s", onoff(cap_5v));
@@ -1151,13 +1525,17 @@ void lk_ports_read(jb_port_t p[PORT_COUNT], const char *i2c, int jack)
             time_t tt = (time_t)when;
             struct tm tm;
             if (when > 0 && localtime_r(&tt, &tm)) strftime(t, sizeof t, "%Y-%m-%d %H:%M", &tm);
-            det(k, "Cap      %s", name);
-            det(k, "Detected %s", t);
-            if (ce1[0]) det(k, "CE1      %s", ce1);
-            if (ce2[0]) det(k, "CE2      %s", ce2);
+            if (old) det(k, "Detected %s (before restart)", t);   /* no name, no chips: not checked since restart */
+            else {
+                det(k, "Found    %s", name);   /* by the last Detect: Caps come and go, only Detect looks */
+                det(k, "Detected %s", t);
+                if (ce1[0]) det(k, "CE1      %s", ce1);
+                if (ce2[0]) det(k, "CE2      %s", ce2);
+            }
         }
         if (!dev) det(k, "UART     shared with Grove");
-        if (named && !dev) sum(k, LS_UP, "%.30s, 5V OUT %s", name, onoff(cap_5v));
+        if (old && !dev) sum(k, cap_5v == 1 ? LS_UP : LS_OFF, "not checked since restart, 5V OUT %s", onoff(cap_5v));
+        else if (named && !dev) sum(k, cap_5v == 1 ? LS_UP : LS_OFF, "last Detect: %.24s, 5V OUT %s", name, onoff(cap_5v));
         else sum(k, cap_5v == 1 || dev ? LS_UP : LS_OFF, "5V OUT %s%s%s", onoff(cap_5v), dev ? ", " : "", dev ? what : "");
     }
 
@@ -1265,24 +1643,30 @@ static void ports_refresh(lk_t *l)
     lk_ports_read(l->port, l->i2c, l->jack);
 }
 
-/* wlan0's operstate and carrier are plain file reads: when they change, ask NetworkManager again at once */
+/* wlan0's operstate, carrier and carrier_changes (a flap between two looks too) are plain file reads, every second
+ * whoever asks: on a change the joined profile is unknown (lk_joined_uuid "") until NetworkManager is read again */
 static void net_watch(lk_t *l)
 {
-    char s[24] = "", c[8] = "", k[40];
+    char s[24] = "", c[8] = "", x[16] = "", k[64];
     if (l->now - l->sys_at < 1) return;
     l->sys_at = l->now;
     rd(s, sizeof s, "/sys/class/net/%s/operstate", WLAN);
     rd(c, sizeof c, "/sys/class/net/%s/carrier", WLAN);
-    snprintf(k, sizeof k, "%s/%s", s, c);
-    if (l->sys_key[0] && strcmp(k, l->sys_key) && l->now - l->w_at >= 2) wifi_refresh(l);
+    rd(x, sizeof x, "/sys/class/net/%s/carrier_changes", WLAN);
+    snprintf(k, sizeof k, "%s/%s/%s", s, c, x);
+    if (l->sys_key[0] && strcmp(k, l->sys_key)) {
+        l->sys_gen++;
+        if (l->now - l->w_at >= 2) wifi_refresh(l);
+        else l->w_want = 1;   /* soon after the last read: the next free nmcli reads it */
+    }
     strcpy(l->sys_key, k);
 }
 
 /* the interval polls: only for what was asked, and slower when nobody is looking */
 static void schedule(lk_t *l)
 {
+    net_watch(l);   /* always: the firewall's phone zone hangs on what wlan0 is joined to */
     if (l->w_asked) {
-        net_watch(l);
         int shown = l->now - l->w_ask < SHOWN_S;
         if (l->w_at && l->now - l->w_at >= (shown ? W_SHOWN : W_IDLE)) wifi_refresh(l);
     }
@@ -1291,7 +1675,240 @@ static void schedule(lk_t *l)
     ts_ping(l);
 }
 
+/* ---------------- NetworkManager route metrics and the phone hotspot's priority (the uplink order) ---------------- */
+
+static int pr_find(const lk_t *l, const char *key)
+{
+    for (int i = 0; i < l->n_pr; i++)
+        if (!strcmp(l->pr[i].key, key)) return i;
+    return -1;
+}
+
+/* uuid's priority from the preferred order: 10 x (n - i) for the i-th of the n listed that are saved (a uuid no longer
+ * saved is skipped). 1 with it in *p, 0 not listed */
+static int order_prio(const lk_t *l, const char *uuid, int *p)
+{
+    int n = 0, at = -1;
+    for (const char *s = l->wo; *s;) {
+        size_t len = strcspn(s, ",");
+        for (int k = 0; k < l->n_net; k++)
+            if (strlen(l->net[k].uuid) == len && !strncmp(l->net[k].uuid, s, len)) {
+                if (at < 0 && !strcmp(l->net[k].uuid, uuid)) at = n;
+                n++;
+                break;
+            }
+        s += len + (s[len] == ',');
+    }
+    if (at < 0) return 0;
+    *p = 10 * (n - at);
+    return 1;
+}
+
+/* the phone hotspot's autoconnect-priority: just above every other saved network when phone-hotspot comes before wifi
+ * in the order, else just below (as NetworkManager has them, or as the preferred order is writing them) */
+static int hs_priority(const lk_t *l)
+{
+    int hi = 0, lo = 0, any = 0;
+    for (int i = 0; i < l->n_net; i++) {
+        int p = l->net[i].prio;
+        if (!strcmp(l->net[i].uuid, l->ul_hs)) continue;
+        order_prio(l, l->net[i].uuid, &p);
+        if (!any || p > hi) hi = p;
+        if (!any || p < lo) lo = p;
+        any = 1;
+    }
+    int p = uplink_priority(l->ul_order, UL_PHONE_HS) > uplink_priority(l->ul_order, UL_WIFI) ? hi + 1 : lo - 1;
+    return p > 999 ? 999 : p < -999 ? -999 : p;   /* NetworkManager's range */
+}
+
+/* key's (metric, priority) not written yet: noted now, tried once per value, failed or not (never a retry loop) */
+static int pr_owed(lk_t *l, const char *key, int m, int p)
+{
+    int k = pr_find(l, key);
+    if (k >= 0 && l->pr[k].m == m && l->pr[k].p == p) return 0;
+    if (k < 0 && l->n_pr == NETS + 2) l->n_pr = 0;   /* full of forgotten profiles: write them all again */
+    if (k < 0) k = l->n_pr++, snprintf(l->pr[k].key, sizeof l->pr[k].key, "%s", key);
+    l->pr[k].m = m, l->pr[k].p = p;
+    return 1;
+}
+
+/* the next profile whose route metric (and, for the phone hotspot and the preferred order's networks, priority) isn't
+ * written yet, if nmcli is free: one per call. Metrics from the order (uplink_metric) on every saved Wi-Fi profile, the
+ * phone hotspot and phone-bt; then live on wlan0 for the network it is on (a profile's new metric applies at its next
+ * activation) */
+static void prio_pump(lk_t *l)
+{
+    char mv[12], pv[12], *argv[] = {"nmcli", "connection", "modify", "uuid", NULL, "ipv4.route-metric", mv, "ipv6.route-metric",
+                                    mv, "connection.autoconnect-priority", pv, NULL};
+    if (!l->ul_order[0] || busy(l, J_ACT) || nm_busy(l) || chain_busy(l)) return;
+    for (int i = 0; i <= l->n_net; i++) {
+        int bt = i == l->n_net;
+        if (bt && !l->ul_bt[0]) break;
+        const char *key = bt ? BT_CON : l->net[i].uuid;
+        int hs = !bt && l->ul_hs[0] && !strcmp(key, l->ul_hs);
+        int m = uplink_metric(l->ul_order, bt ? UL_PHONE_BT : hs ? UL_PHONE_HS : UL_WIFI), p = hs ? hs_priority(l) : 0;
+        int listed = !bt && !hs && order_prio(l, key, &p);   /* p >= 10: never the unlisted 0 */
+        if (!pr_owed(l, key, m, p)) continue;
+        snprintf(mv, sizeof mv, "%d", m);
+        snprintf(pv, sizeof pv, "%d", p);
+        if (bt) argv[3] = "id";
+        if (!hs && !listed) argv[9] = NULL;
+        argv[4] = (char *)key;
+        snprintf(l->act_what, sizeof l->act_what, "set the route of %.24s", bt ? BT_CON : l->net[i].ssid);
+        l->act_prio = !job_start(l, J_ACT, argv);
+        snprintf(l->act_uuid, sizeof l->act_uuid, "%s", !bt && (hs || listed) ? key : "");
+        l->act_p = p;
+        return;
+    }
+    /* shortcut: wlan0 only; the phone-bt bnep (not watched here) takes its profile's metric at its next connection */
+    const char *ju = lk_joined_uuid(l);
+    int m = uplink_metric(l->ul_order, l->ul_hs[0] && !strcmp(ju, l->ul_hs) ? UL_PHONE_HS : UL_WIFI);
+    if (!ju[0] || !pr_owed(l, WLAN, m, 0)) return;
+    char *dv[] = {"nmcli", "device", "modify", (char *)WLAN, "ipv4.route-metric", mv, "ipv6.route-metric", mv, NULL};
+    snprintf(mv, sizeof mv, "%d", m);
+    snprintf(l->act_what, sizeof l->act_what, "set the route of %s", WLAN);
+    l->act_prio = !job_start(l, J_ACT, dv);
+    l->act_uuid[0] = 0;
+}
+
+void lk_set_uplink(lk_t *l, const char *order, const char *phone_hs, const char *phone_bt)
+{
+    snprintf(l->ul_order, sizeof l->ul_order, "%s", order);
+    snprintf(l->ul_hs, sizeof l->ul_hs, "%s", phone_hs);
+    snprintf(l->ul_bt, sizeof l->ul_bt, "%s", phone_bt);   /* prio_pump: what changed value is written again */
+}
+
+void lk_set_wifi_order(lk_t *l, const char *uuids) { snprintf(l->wo, sizeof l->wo, "%s", uuids); }
+
+int lk_wifi_switch(lk_t *l, const char *to, const char *back, char *r, size_t n)
+{
+    lk_net_t *w = net_by_ssid(l, to);
+    if (!w) return err(r, n, "no saved network %s", to);
+    if (chain_busy(l)) return err(r, n, "busy connecting: wait%s", "");
+    chain_join(l, w, back);
+    return snprintf(r, n, "OK"), 0;
+}
+
+int lk_switch_failed(lk_t *l, char *ssid, size_t n)
+{
+    if (!l->sw_failed[0]) return 0;
+    snprintf(ssid, n, "%s", l->sw_failed);
+    l->sw_failed[0] = 0;
+    return 1;
+}
+
+int lk_wifi_busy(const lk_t *l) { return chain_busy(l); }
+
+void lk_wifi_watch(lk_t *l) { wifi_refresh(l); }
+
+const lk_net_t *lk_nets(const lk_t *l, int *n)
+{
+    *n = l->n_net;
+    return l->net;
+}
+
+const char *lk_joined_uuid(const lk_t *l)
+{
+    if (l->dev_gen != l->sys_gen) return "";   /* wlan0 changed since the last device read: unknown */
+    for (int i = 0; l->w_state == LK_W_UP && i < l->n_net; i++)
+        if (!strcmp(l->net[i].id, l->w_con)) return l->net[i].uuid;
+    return "";
+}
+
+int lk_phone_bt_up(lk_t *l, char *r, size_t n)
+{
+    static char *const argv[] = {"nmcli", "-w", "15", "connection", "up", "id", (char *)BT_CON, NULL};   /* J_ACT: 20 s */
+    if (busy(l, J_ACT)) return err(r, n, "busy: wait%s", "");
+    nm_abort(l);
+    snprintf(l->act_what, sizeof l->act_what, "bring up %s", BT_CON);
+    if (job_start(l, J_ACT, argv)) return err(r, n, "cannot run nmcli%s", "");
+    return snprintf(r, n, "OK"), 0;
+}
+
+int lk_phone(lk_t *l, const ctl_cmd_t *c, const char *cur, char *r, size_t n)
+{
+    static const char HS_CON[] = "jumpbox-phone-hs";
+    int hs = c->verb == CTL_PHONE_HS || (c->verb == CTL_PHONE_FORGET && !strcmp(c->arg1, "hotspot"));
+    char *argv[24] = {"nmcli", "connection"};
+    const lk_net_t *w = NULL;
+    int k = 2;
+    if (!l->nets_ok) {   /* which profiles exist is not known yet: never a second jumpbox-phone-hs or -bt */
+        wifi_refresh(l);
+        return err(r, n, "busy: wait%s", "");
+    }
+    if (busy(l, J_ACT) || chain_busy(l)) return err(r, n, "busy: wait%s", "");
+    /* the phone hotspot's profile: the one with the stored uuid, else one named HS_CON (never a second of that name) */
+    for (int i = 0; hs && i < l->n_net && !w; i++)
+        if (!strcmp(l->net[i].uuid, cur)) w = &l->net[i];
+    for (int i = 0; hs && i < l->n_net && !w; i++)
+        if (!strcmp(l->net[i].id, HS_CON)) w = &l->net[i];
+    snprintf(l->ph_id, sizeof l->ph_id, "%s", w ? w->uuid : "");
+    if (c->verb == CTL_PHONE_FORGET) {
+        argv[k++] = "delete";
+        argv[k++] = hs && (w || cur[0]) ? "uuid" : "id";
+        argv[k++] = !hs ? (char *)BT_CON : w ? l->ph_id : cur[0] ? (char *)cur : (char *)HS_CON;
+    } else if (c->verb == CTL_PHONE_BT) {
+        static char *const add[] = {"add", "type", "bluetooth", "con-name", (char *)BT_CON, "bt-type", "panu"};
+        static char *const mod[] = {"modify", "id", (char *)BT_CON};
+        for (size_t i = 0; i < (l->bt_have ? 3 : 7); i++) argv[k++] = l->bt_have ? mod[i] : add[i];
+        argv[k++] = "bluetooth.bdaddr";
+        argv[k++] = (char *)c->arg1;
+        snprintf(l->ph_id, sizeof l->ph_id, "%.17s", c->arg1);   /* a MAC (ctl.c) */
+    } else {
+        if (!w) {
+            FILE *f = fopen("/proc/sys/kernel/random/uuid", "r");
+            if (!f || !fgets(l->ph_id, sizeof l->ph_id, f) || strlen(l->ph_id) < 36) l->ph_id[0] = 0;
+            if (f) fclose(f);
+            l->ph_id[strcspn(l->ph_id, "\n")] = 0;
+            if (!l->ph_id[0]) return err(r, n, "no uuid for the profile%s", "");
+        }
+        static char *const a[] = {"add", "type", "wifi", "ifname", (char *)WLAN, "con-name", (char *)HS_CON, "connection.uuid"};
+        if (!w)
+            for (size_t i = 0; i < 8; i++) argv[k++] = a[i];
+        else
+            argv[k++] = "modify", argv[k++] = "uuid";
+        argv[k++] = l->ph_id;
+        argv[k++] = "ssid";
+        argv[k++] = (char *)c->arg1;
+        argv[k++] = "connection.autoconnect";
+        argv[k++] = "yes";
+        if (c->arg2[0])   /* shortcut: the psk rides in nmcli's argv (visible in ps for a moment), as `wifi add` does */
+            argv[k++] = "wifi-sec.key-mgmt", argv[k++] = "wpa-psk", argv[k++] = "wifi-sec.psk", argv[k++] = (char *)c->arg2;
+        else if (w && w->secure)   /* open now: the saved one's security goes (an open one has none to remove) */
+            argv[k++] = "remove", argv[k++] = "802-11-wireless-security";
+    }
+    argv[k] = NULL;
+    nm_abort(l);
+    snprintf(l->act_what, sizeof l->act_what, "%s the phone's %s", c->verb == CTL_PHONE_FORGET ? "forget" : "save",
+             hs ? "hotspot" : "Bluetooth");
+    snprintf(l->ph_key, sizeof l->ph_key, "%s", hs ? "phone_hotspot" : "phone_bt");
+    l->ph_res = 0;
+    l->ph_pending = c->verb != CTL_PHONE_FORGET;   /* forget: the caller clears the setting at once, whatever nmcli says */
+    if (job_start(l, J_ACT, argv)) return l->ph_pending = 0, err(r, n, "cannot run nmcli%s", "");
+    return snprintf(r, n, "OK"), 0;
+}
+
+int lk_phone_done(lk_t *l, char *key, char *id)
+{
+    int res = l->ph_res;
+    l->ph_res = 0;
+    strcpy(key, l->ph_key);
+    strcpy(id, l->ph_id);
+    return res;
+}
+
 /* ---------------- open, tick, commands ---------------- */
+
+#ifdef JB_TESTS
+void lk_test_finish(lk_t *l, int which, int code, const char *out)
+{
+    job_t *j = &l->job[which == LK_LATER_ACT ? J_TSACT : J_TSPING];
+    snprintf(j->out, jdef[which == LK_LATER_ACT ? J_TSACT : J_TSPING].cap, "%s", out);
+    j->len = strlen(j->out);
+    j->code = code;
+    j->state = JS_DONE;
+}
+#endif
 
 lk_t *lk_open(const char *var_dir, lk_run_t run, int dry)
 {
@@ -1332,6 +1949,7 @@ void lk_tick(lk_t *l, double now)
         char was[sizeof l->w_con];
         memcpy(was, l->w_con, sizeof was);
         l->w_state = j[J_DEV].code ? LK_W_OFF : lk_nm_device(j[J_DEV].out, WLAN, l->w_con, sizeof l->w_con);
+        l->dev_gen = l->dev_gen0;
         on_dev(l, was);
     }
     if (l->w_state == LK_W_UP) l->w_failed = 0;
@@ -1346,8 +1964,16 @@ void lk_tick(lk_t *l, double now)
         char e[80];
         last_line(j[J_ACT].out, e, sizeof e);
         if (j[J_ACT].code) snprintf(l->note, sizeof l->note, "Could not %.30s: %.36s", l->act_what, e[0] ? e : "nmcli failed");
-        l->w_dirty = 1;
-        wifi_refresh(l);
+        /* a phone add/modify: which profiles exist is stale until read again (lk_phone answers busy meanwhile) */
+        if (l->ph_pending) l->ph_pending = 0, l->ph_res = j[J_ACT].code ? -1 : 1, l->nets_ok = 0;
+        if (!l->act_prio) {
+            l->w_dirty = 1;
+            wifi_refresh(l);
+        }
+        /* written: the next "wifi" reply shows the new priority (no re-read follows a priority write) */
+        for (int i = 0; l->act_prio && !j[J_ACT].code && l->act_uuid[0] && i < l->n_net; i++)
+            if (!strcmp(l->net[i].uuid, l->act_uuid)) l->net[i].prio = l->act_p;
+        l->act_prio = 0;
     }
     if (job_poll(l, J_JOIN)) {
         l->join_res = !j[J_JOIN].code;
@@ -1367,11 +1993,8 @@ void lk_tick(lk_t *l, double now)
         }
     }
     if (job_poll(l, J_PING) && !j[J_PING].code && strstr(j[J_PING].out, "pong")) l->reach_at = now;
-    if (job_poll(l, J_TSACT)) {
-        if (j[J_TSACT].code == -1) snprintf(l->ts_err, sizeof l->ts_err, "login not finished: Enter tries again");
-        else if (j[J_TSACT].code) last_line(j[J_TSACT].out, l->ts_err, sizeof l->ts_err);
-        ts_refresh(l);
-    }
+    act_poll(l, 0);
+    if (job_poll(l, J_TSPREFS)) prefs_done(l);
     if (job_poll(l, J_I2C)) {
         char e[64];
         last_line(j[J_I2C].out, e, sizeof e);
@@ -1385,6 +2008,7 @@ void lk_tick(lk_t *l, double now)
         if (was != l->jack) l->port_at = 0;
     }
     chain_tick(l);
+    prio_pump(l);
     wifi_pump(l);
     schedule(l);
 }
@@ -1400,23 +2024,30 @@ int lk_command(lk_t *l, const ctl_cmd_t *c, char *r, size_t n)
         l->w_asked = 1, l->w_ask = l->now;
         if (!l->w_at) wifi_refresh(l);
         return scan_reply(l, r, n);
+    case CTL_WIFI_READ:
+        l->w_asked = 1, l->w_ask = l->now;
+        if (!l->w_at) wifi_refresh(l);
+        return snprintf(r, n, "OK %d", l->nets_read), 0;
     case CTL_WIFI_CONNECT:
     case CTL_WIFI_ADD:
     case CTL_WIFI_FORGET:
     case CTL_WIFI_VIA:
+    case CTL_WIFI_AUTO:
         return wifi_cmd(l, c, r, n);
     case CTL_TS:
         l->ts_asked = 1, l->ts_ask = l->now;
         if (!l->ts_at) ts_refresh(l);
         return ts_reply(l, r, n);
-    case CTL_TS_UP:
-    case CTL_TS_DOWN: {
-        char *argv[] = {"tailscale", c->verb == CTL_TS_UP ? "up" : "down", NULL};
-        if (busy(l, J_TSACT)) return err(r, n, "busy: wait%s", "");
-        l->ts_err[0] = 0;
-        if (job_start(l, J_TSACT, argv)) return err(r, n, "cannot run tailscale%s", "");
-        return snprintf(r, n, "OK"), 0;
-    }
+    case CTL_TS_INFO:
+        l->ts_asked = 1, l->ts_ask = l->now;
+        if (!l->ts_at) ts_refresh(l);
+        if (!l->pf_at || l->now - l->pf_at >= PREFS_S) prefs_refresh(l);
+        return info_reply(l, r, n);
+    case CTL_TS_UP: case CTL_TS_DOWN: case CTL_TS_LOGIN: case CTL_TS_LOGOUT: case CTL_TS_EXIT: case CTL_TS_OFFER_EXIT:
+    case CTL_TS_ACCEPT_ROUTES: case CTL_TS_ACCEPT_DNS: case CTL_TS_HOSTNAME: case CTL_TS_SERVE:
+        return ts_action(l, c, r, n);
+    case CTL_TS_PING:
+        return ts_ping_cmd(l, c->arg1, r, n);
     case CTL_PORTS:
         ports_refresh(l);
         snprintf(r, n, "OK");

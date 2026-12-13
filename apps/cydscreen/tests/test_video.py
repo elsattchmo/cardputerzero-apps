@@ -652,7 +652,8 @@ class Video(unittest.TestCase):
         ctl.used_at = -cz.IN_USE_S
         self.vid = ctl.vsrc = types.SimpleNamespace(state="playing", paused=False, msg="", stats=dict, close=lambda: None,
                                                   apply_sound=lambda: None)
-        return types.SimpleNamespace(last_change=0, link=types.SimpleNamespace(request=lambda *a: None))
+        return types.SimpleNamespace(last_change=0, period=0.1, fast_period=0.03,
+                                     link=types.SimpleNamespace(request=lambda *a: None))
 
     def run_hook(self, m, t0, t1):
         """svc.hook over the fake clock t0..t1 in 0.5 s steps: True when it raised CydSleep."""
@@ -704,6 +705,18 @@ class Video(unittest.TestCase):
         self.vid.paused = True   # at 1003.5
         self.assertFalse(self.run_hook(m, 1003.5, 1004.0))   # sleep_after has not passed since the pause
         self.assertTrue(self.run_hook(m, 1004.5, 1008))
+
+    def test_on_battery_the_cyd_sleeps_sooner(self):
+        m = self.hook_service(after=300)
+        self.svc.ctl.vsrc = None
+        self.svc.cfg.values.update(battery_sleep_after="30")
+        with mock.patch.object(cz, "battery", lambda: (80, True)):   # on battery: battery_sleep_after
+            self.assertFalse(self.run_hook(m, 1000, 1029))
+            self.assertTrue(self.run_hook(m, 1029.5, 1031))
+        self.svc.dark_since, self.svc.bat = None, None
+        with mock.patch.object(cz, "battery", lambda: (80, False)):   # plugged in: sleep_after
+            self.assertFalse(self.run_hook(m, 2000, 2299))
+            self.assertTrue(self.run_hook(m, 2299.5, 2301))
 
     # ---- the tap bar ----
     def fake_video(self, sound=True):

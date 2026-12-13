@@ -20,10 +20,14 @@ KNOWN = {"jumpbox": ("JumpBox", False), "reach": ("Reach", False),
          "serial": ("Serial", False), "usbip": ("USB passthrough", False),
          "files": ("Files", False), "backups": ("Backup server", False),
          "subghz": ("Sub-GHz", True), "links": ("Links", False), "cyd": ("CYD screen", False),
-         "nettools": ("Net tools", True)}
+         "nettools": ("Net tools", True),
+         "tailscale": ("Tailscale", False, {"blurb": "Log in, exit node, peers, serve jbweb", "quick": True}),
+         "setup": ("Set up", False, {"blurb": "Connect wizard: password, Bluetooth, Wi-Fi, Tailscale, uplink order",
+                                     "always": True})}
 # id -> (title, heavy[, ui]); code is imported only when enabled. ui (optional, the page builds from it):
 # {"nav": {label, icon, order}, "blurb": str, "quick": bool (a Quick Launch tile), "settings": str (a System row
-# that opens its settings), "script": static path of its page, "private": bool (shows the Private tag)}
+# that opens its settings), "script": static path of its page, "private": bool (shows the Private tag), "always": bool
+# (can't be turned off: the setup module's sign-in and busy signals)}
 FILE_ROOTS = []   # extra Files roots: {"id", "name", "dir" (under jbweb's state dir)}, listed once the folder exists
 EDITION = {"name": "public"}   # "private" once add_private() has added the add-on: the version then shows "<v> private"
 DOWN = "jumpboxd not running"
@@ -155,12 +159,14 @@ class Hub:
     def call(self, fn, *args):  # shortcut: loop thread only (get_running_loop); nothing uses it yet
         return asyncio.get_running_loop().run_in_executor(None, fn, *args)
 
-    def every(self, seconds_fn, fn, always=False):
+    def every(self, seconds_fn, fn, always=False, saver=True):
         """Run fn every seconds_fn() s on the loop (sync fn goes to the executor). Skipped while no browser
-        is connected unless always. Call on the loop thread. The returned handle's cancel() is immediate."""
+        is connected unless always. saver=False: the battery saver leaves the interval alone (a signal that must
+        arrive before what it sent runs out). Call on the loop thread. The returned handle's cancel() is immediate."""
         loop, h = self.app.loop, Handle()
         # the battery saver scales every module's interval here; the registry's own jobs (core) keep theirs
-        wait = lambda: max(0.01, float(seconds_fn()) * (1 if self.id == "core" else getattr(self.app, "interval_mult", 1)))
+        mult = lambda: 1 if self.id == "core" or not saver else getattr(self.app, "interval_mult", 1)
+        wait = lambda: max(0.01, float(seconds_fn()) * mult())
 
         async def run():
             try:
@@ -290,8 +296,12 @@ class Modules:
         for mid in known:
             app.route("POST", "/api/modules/%s/enabled" % mid, lambda req, m=mid: self._enabled(req, m))
 
+    def always(self, mid):
+        ui = self.known.get(mid, ())[2:]
+        return bool(ui and ui[0].get("always"))
+
     def enabled(self, mid):
-        return bool(self.app.store.get("mod.%s.enabled" % mid, True))
+        return self.always(mid) or bool(self.app.store.get("mod.%s.enabled" % mid, True))
 
     def prune(self):
         """History retention of every live module, then the size cap on hist, log and jobs."""
@@ -418,8 +428,9 @@ class Modules:
                 body = req.json()
                 if not isinstance(body, dict):
                     return Response.error(400)
+            args = (body, req) if getattr(fn, "takes_req", False) else (body,)   # an action that must know how it was reached
             try:
-                res = await fn(body) if inspect.iscoroutinefunction(fn) else                     await asyncio.get_running_loop().run_in_executor(None, fn, body)
+                res = await fn(*args) if inspect.iscoroutinefunction(fn) else                     await asyncio.get_running_loop().run_in_executor(None, fn, *args)
             except ActionError as e:
                 res, status = dict(e.extra, err=e.err), e.status
             except CtlDown:
@@ -461,6 +472,8 @@ class Modules:
         on = req.json().get("on") if isinstance(req.json(), dict) else None
         if not isinstance(on, bool):
             return Response.error(400)
+        if not on and self.always(mid):
+            return Response.json({"err": "this module can't be turned off"}, 409)
         if on:
             try:
                 self.enable(mid)

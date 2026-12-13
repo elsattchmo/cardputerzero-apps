@@ -2,7 +2,8 @@
 // Screen mirror page: the Cardputer's display on a canvas, and its keys (keypad, or typing while the screen has
 // focus) once this viewer takes control. Nothing starts until "Start mirror" is pressed; Stop, a hidden page, or
 // 10 minutes without a key or tap ends it (it costs framebuffer reads on the device). WebSocket messages are binary: 0x00 + JSON control, 0x01 + zlib(RGB565 LE).
-// In Apps mode (the site says apps: true) a cp0 / CYD selector chooses the screen shown; keys go to that screen.
+// With a CYD linked (the site says apps: true) a cp0 / CYD selector chooses the screen shown; keys go to that screen,
+// and on the CYD a click or a finger on the picture is its touchscreen.
 jbw.page("screen", (root) => {
   const { h, api, ui } = jbw;
   const state = h("p", { class: "status", role: "status", text: "Stopped. Press Start mirror to watch." });
@@ -58,6 +59,7 @@ jbw.page("screen", (root) => {
   function show() {
     ctlBtn.textContent = mine === "you" ? "Release control" : "Take control";
     ctlBtn.disabled = !keys || mine === "other";
+    canvas.classList.toggle("touch", mine === "you" && pick.value === "cyd");   // a finger drags on the CYD, not the page
     say(mine === "you" ? "you have control" : mine === "other" ? "watching; another viewer has control"
       : keys ? "watching" : "watching; remote keys are unavailable on the Cardputer");
   }
@@ -91,6 +93,7 @@ jbw.page("screen", (root) => {
       if ("keys" in c) keys = c.keys;
       if ("apps" in c) pick.hidden = !c.apps;
       if (c.screen) pick.value = c.screen;
+      if (c.screen && c.screen !== "cyd") touching = false;
       if ("control" in c) { mine = c.control; if (mine !== "you" && !c.err) want = false; }
       panel.hidden = false;   // the first frame is in: Stop and the controls take over
       empty.hidden = startBtn.hidden = true;
@@ -122,6 +125,26 @@ jbw.page("screen", (root) => {
   };
   canvas.addEventListener("keydown", typed(true));
   canvas.addEventListener("keyup", typed(false));
+  // the CYD's touchscreen: the pointer in the picture's own pixels (the canvas is scaled by CSS); a drag is one touch
+  let touching = false, moved = 0;   // a drag: at most 25 moves a second (the site takes 50 events a second)
+  const at = (e) => {
+    const r = canvas.getBoundingClientRect();
+    return [Math.min(canvas.width - 1, Math.max(0, Math.floor((e.clientX - r.left) * canvas.width / r.width))),
+      Math.min(canvas.height - 1, Math.max(0, Math.floor((e.clientY - r.top) * canvas.height / r.height)))];
+  };
+  const touch = (down) => (e) => {
+    if (mine !== "you" || pick.value !== "cyd" || (!down && !touching)) return;
+    e.preventDefault();
+    if (down && e.type === "pointerdown") canvas.setPointerCapture(e.pointerId);
+    touching = down;
+    moved = e.timeStamp;
+    arm();
+    sendCtrl({ touch: [...at(e), down] });
+  };
+  canvas.addEventListener("pointerdown", touch(true));
+  canvas.addEventListener("pointermove", (e) => { if (touching && e.timeStamp - moved >= 40) { moved = e.timeStamp; touch(true)(e); } });
+  canvas.addEventListener("pointerup", touch(false));
+  canvas.addEventListener("pointercancel", touch(false));
 
   // the keypad: press and release follow the finger, so holding Esc quits the app as on the device
   const PAD = [["Esc", "Escape"], ["Tab", "Tab"], ["←", "ArrowLeft"], ["↑", "ArrowUp"], ["↓", "ArrowDown"], ["→", "ArrowRight"],

@@ -28,7 +28,7 @@ async function at(st, hash) {
   return p;
 }
 const page = (p) => p.doc.getElementById("page");
-const tileOf = (p, k) => page(p).find((e) => e.className === "tile" && text(e.find((x) => x.className === "k")) === k);
+const tileOf = (p, k) => page(p).find((e) => /(^|\s)tile(\s|$)/.test(e.className) && text(e.find((x) => x.className === "k")) === k);
 const tileText = (p, k) => tileOf(p, k).children.filter((e) => e.className !== "k" && !e.hidden).map(text).filter(Boolean).join(" ");
 const kvs = (el) => Object.fromEntries(el.all((e) => e.className === "kv").map((k) => [text(k.find((x) => x.className === "k")), text(k.find((x) => x.className === "v"))]));
 const red = (p) => p.doc.body.all((e) => /(^|\s)(bad|err|bad-box)(\s|$)/.test(e.className || "") && !e.hidden && text(e)).map(text);
@@ -49,13 +49,14 @@ test("screenshot: header names the real link and says via Tailscale; no 'hotspot
   assert.match(p.doc.getElementById("via").title, /You're connected via Tailscale \(100\.64\.0\.3\)/);
 });
 
-test("screenshot: Home's JumpBox card says what still works; Wi-Fi and Tailscale tiles show the real state", async () => {
+test("screenshot: Home's Connections card says how cp0 is reached and its internet; the tiles show the real state", async () => {
   const p = await at(OFF);
   const t = text(page(p));
-  assert.match(t, /JumpBoxOffHotspot off\. cp0 is still on Wi-Fi The Wifi and Tailscale\. Turned itself off: no clients for 30 min\./);
+  assert.match(t, /ConnectionsInTailscaleOutWi-Fi The Wifi → internet ok/);   // JumpBox off: cp0's own internet
   assert.equal(tileText(p, "Wi-Fi"), "The Wifi internet ok");
-  assert.equal(tileText(p, "Tailscale"), "Connected your connection");
-  assert.equal(tileText(p, "Ethernet"), "No link");
+  assert.equal(tileText(p, "Tailscale"), "On 100.64.0.2");
+  assert.equal(tileText(p, "Ethernet"), "No cable");
+  assert.equal(tileText(p, "Hotspot"), "Off tap: hotspot on");
   noContradictions(p);
 });
 
@@ -96,7 +97,7 @@ test("screenshot: the JumpBox page says off but cp0 still on Wi-Fi and Tailscale
 test("JumpBox on: hotspot + internet for clients, sharing Wi-Fi; header adds the hotspot", async () => {
   const p = await at(ON);
   assert.equal(text(p.doc.getElementById("devsub")), "Wi-Fi The Wifi · hotspot JumpBox-B1B8");
-  assert.match(text(page(p)), /JumpBoxOn · 2 clientsWi-Fi: sharing its internet · channel 6/);
+  assert.equal(tileText(p, "Hotspot"), "On · 2 JumpBox-B1B8");
   await p.go("#m/jumpbox");
   const t = text(page(p));
   assert.match(t, /On \(hotspot \+ internet for clients\) · Wi-Fi: sharing its internet/);
@@ -105,10 +106,19 @@ test("JumpBox on: hotspot + internet for clients, sharing Wi-Fi; header adds the
   noContradictions(p);
 });
 
+test("JumpBox on through the phone: the uplink is named, never 'No internet to share'", async () => {
+  for (const [uplink, label, up] of [["phone-bt", "Phone \\(Bluetooth\\)", "phone BT"], ["phone-hotspot", "Phone \\(hotspot\\)", "phone hotspot"]]) {
+    const p = await at(Object.assign({}, ON, { uplink }));
+    assert.match(text(page(p)), new RegExp("Out" + up + " → internet ok"));   // Home's Out line
+    await p.go("#m/jumpbox");
+    assert.match(text(page(p)), new RegExp(label + ": sharing its internet"));
+    assert.ok(!/No internet to share/.test(text(page(p))));
+  }
+});
+
 test("Hotspot only: no internet for clients, said once; cp0's own internet still ok", async () => {
   const p = await at(ONLY);
-  const t = text(page(p));
-  assert.match(t, /JumpBoxHotspot only · 2 clientsNo internet for clients · channel 6/);
+  assert.match(text(page(p)), /OutWi-Fi The Wifi → internet ok/);   // jumpboxd tracks no uplink: cp0's own internet
   assert.equal(tileText(p, "Wi-Fi"), "The Wifi internet ok");
   await p.go("#m/jumpbox");
   assert.match(text(page(p)), /Hotspot only \(no internet for clients\)/);
@@ -123,6 +133,33 @@ test("a real jumpboxd error stays an error; internet not checked yet says checki
     you: { zone: "hotspot", name: "Hotspot", addr: "10.77.0.23" } }));
   assert.equal(text(q.doc.getElementById("devsub")), "no Wi-Fi");
   assert.equal(text(q.doc.getElementById("via")), "via hotspot");
-  assert.equal(tileText(q, "Tailscale"), "Stopped");
-  assert.equal(tileText(q, "Wi-Fi"), "Not joined");
+  assert.equal(tileText(q, "Tailscale"), "Off");
+  assert.equal(tileText(q, "Wi-Fi"), "Not joined tap: networks");
+});
+
+// words.radioRisk: would turning a radio off cut this browser off, and is there another way back in
+test("radioRisk: over Wi-Fi it warns, strong only when nothing else is up; other ways in; Bluetooth alike", async () => {
+  const { jbw } = await at(OFF);
+  const risk = (radio, st) => { const r = jbw.words.radioRisk(radio, st); return r && JSON.parse(JSON.stringify(r)); };   // out of the vm realm
+  const strong = " No other way in is up: the only way back is the Cardputer's screen.";
+  const WIFI = "You're connected over Wi-Fi: this page will stop working.";
+  assert.deepEqual(risk("wifi", { you: { zone: "wifi" }, eth: { up: true } }), { strong: false, text: WIFI });
+  assert.deepEqual(risk("wifi", { you: { zone: "wifi" }, eth: { up: false } }), { strong: true, text: WIFI + strong });
+  assert.deepEqual(risk("wifi", { you: { zone: "hotspot" }, usb: 1 }), { strong: false, text: WIFI });
+  assert.deepEqual(risk("wifi", { you: { zone: "wifi" }, phone_bt: "10.0.0.2" }).strong, false, "the other radio's link is a way in");
+  assert.equal(risk("wifi", { you: { zone: "eth" }, eth: { up: true } }), null);
+  assert.equal(risk("wifi", { you: { zone: "phone" }, phone_hs: "-", phone_bt: "10.0.0.2" }), null, "the phone link is Bluetooth");
+  assert.equal(risk("wifi", { you: { zone: "phone" }, phone_hs: "192.0.2.2" }).strong, true);
+  assert.equal(risk("wifi", { you: { zone: "tailscale" }, uplink: "wired" }), null);
+  assert.equal(risk("wifi", { you: { zone: "tailscale" }, uplink: "wifi" }).strong, true, "Tailscale riding Wi-Fi alone");
+  assert.equal(risk("wifi", { you: { zone: "bluetooth" } }), null);
+  assert.equal(risk("bt", { you: { zone: "bluetooth" } }).text, "You're connected over Bluetooth: this page will stop working." + strong);
+  assert.equal(risk("bt", { you: { zone: "tailscale" }, uplink: "phone-bt", net: NET }).strong, false, "Wi-Fi is up");
+  assert.equal(risk("bt", { you: { zone: "wifi" } }), null);
+});
+
+test("ajState: Bluetooth's waiting is the back-off (no phone found), Wi-Fi's the idle rule", async () => {
+  const { jbw } = await at(OFF);
+  assert.equal(jbw.words.ajState("waiting", "", "Bluetooth"), "No preferred phone found: trying again soon");
+  assert.equal(jbw.words.ajState("waiting", "", "Wi-Fi"), "Waiting: the link is in use");
 });

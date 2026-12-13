@@ -26,6 +26,15 @@ def wait_for(cond, secs=5.0):
     return cond()
 
 
+def app_source():
+    """The CYD app's C source: its own main.c and the views it shares with JumpBox."""
+    src = ""
+    for name in ("main.c", "views.c"):
+        with open(os.path.join(HERE, "app", name)) as f:
+            src += f.read()
+    return src
+
+
 @unittest.skipUnless(hasattr(socket, "AF_UNIX") and os.name == "posix", "Unix sockets")
 class AppSock(unittest.TestCase):
     def setUp(self):
@@ -59,10 +68,10 @@ class AppSock(unittest.TestCase):
         (cz.MONITOR_PATH, cz.MONITOR_REQUEST, cz.CAPTURES_DIR, cz.FIRMWARE_DIR, cz.SCAN_PATH, cz.battery,
          cz.ota) = self.saved
 
-    def link(self, fw="0.11.0", kind="usb"):
-        """A linked CYD and the screen loop's part (the jobs, monitor_tick) running in a thread."""
+    def link(self, fw="0.11.0", kind="usb", dev=None):
+        """A linked CYD (or dev) and the screen loop's part (the jobs, monitor_tick) running in a thread."""
         svc = self.svc
-        cyd, link, info = linked_cyd(fw, on_scan=svc.on_scan)
+        cyd, link, info = linked_cyd(fw, dev, on_scan=svc.on_scan, on_ble=svc.on_ble, on_sd=svc.on_sd)
         m = cz.Mirror(link, Source([frame(320, 170)]), info, follow_backlight=False, status=False)
         svc.info, svc.kind = info, kind
         svc.status.update(state="linked", port="/dev/ttyUSB0", fps="12.5")
@@ -105,7 +114,13 @@ class AppSock(unittest.TestCase):
     def test_a_command_keeps_the_cyd_awake_for_a_while(self):
         ctl = self.svc.ctl
         self.assertFalse(ctl.in_use())   # nobody asked yet: the CYD may sleep
-        self.ask({"cmd": "status"})
+        for cmd in ("status", "settings", "frame", "diag", "firmware", "screens"):   # reads: Home's polls let it sleep
+            self.ask({"cmd": cmd})
+            self.assertFalse(ctl.in_use(), cmd)
+        self.ask({"cmd": "status", "use": True})   # the CYD page / the mirror: someone is looking
+        self.assertTrue(ctl.in_use())
+        ctl.used_at = -cz.IN_USE_S
+        self.ask({"cmd": "set", "key": "brightness", "value": "40"})   # a change: use
         self.assertTrue(ctl.in_use())
         self.assertFalse(ctl.in_use(ctl.used_at + cz.IN_USE_S + 0.01))   # + a little: (t + S) - t can round below S
         self.ask({"cmd": "nope"})        # an unknown command doesn't count
@@ -164,8 +179,7 @@ class AppSock(unittest.TestCase):
         self.svc.ctl.op = None
 
     def test_app_asks_for_caps_the_service_has(self):
-        with open(os.path.join(HERE, "app", "main.c")) as f:
-            src = f.read()
+        src = app_source()
         asked = set(re.findall(r'cap_ok\(a, "(\w+)"', src)) | set(re.findall(r'tool_row\(a, y, "[^"]+", "(\w+)"', src))
         self.assertEqual(asked, {"firmware", "scan", "monitor", "bench"})
         self.assertLessEqual(asked, set(cz.capabilities("grove", "usb", True, False, None, None, "none")))
@@ -175,8 +189,7 @@ class AppSock(unittest.TestCase):
             self.assertNotIn(old, src.replace("systemctl --user stop \" UNIT", ""))
 
     def test_video_page_uses_only_service_commands(self):
-        with open(os.path.join(HERE, "app", "main.c")) as f:
-            src = f.read()
+        src = app_source()
         cmds = set(re.findall(r'\\"cmd\\":\\"([a-z-]+)\\"', src))
         self.assertTrue({"video", "video-stop", "video-state", "video-pause", "video-mute", "video-volume", "videos",
                          "sinks"} <= cmds)
@@ -184,8 +197,7 @@ class AppSock(unittest.TestCase):
         self.assertIn('"Video"', src)
 
     def test_screens_page_uses_only_service_commands(self):
-        with open(os.path.join(HERE, "app", "main.c")) as f:
-            src = f.read()
+        src = app_source()
         cmds = set(re.findall(r'\\"cmd\\":\\"([a-z-]+)\\"', src))
         self.assertTrue({"screens", "screens-keyboard", "screens-close", "screens-open", "screens-move-up", "set"} <= cmds)
         self.assertTrue(cmds <= set(cz.Control.COMMANDS))
@@ -198,9 +210,10 @@ class AppSock(unittest.TestCase):
         self.assertEqual(len(re.findall(r'"(\w+)"', tabs)), 8)
         self.assertLessEqual(sum(len(t) * 7 + 5 for t in re.findall(r'"(\w+)"', tabs)), 316)   # one line, 7 px a letter
 
-    def test_screens_parser_and_confirm_rule(self):
-        """The C parser on a real-shaped `screens` reply (3 apps: each id keeps its own name), and the "press again"
-        confirmation: any other key cancels it (--selftest-screens, built here with cc)."""
+    def test_views(self):
+        """views.c (the pages the CYD app and JumpBox's CYD tab share) against a fake socket: the screens parser on
+        real-shaped replies (40 apps with the longest ids and names; a 41st doesn't fit), the "press again" rule,
+        set mode, video-stop, screens-close, and a missing service (app/test_views.c, built here with cc)."""
         import shutil
         import subprocess
         import tempfile
@@ -208,41 +221,11 @@ class AppSock(unittest.TestCase):
             self.skipTest("no C compiler")
         lp = os.path.join(HERE, "..", "linkprobe", "src")
         with tempfile.TemporaryDirectory() as d:
-            exe = os.path.join(d, "app")
-            subprocess.run(["cc", "-w", "-I" + lp, "-o", exe, os.path.join(HERE, "app", "main.c"),
-                            os.path.join(HERE, "app", "appsock.c"), os.path.join(lp, "ui", "gfx.c"),
-                            os.path.join(lp, "platform", "plat_fbdev.c")], check=True)
-            reply = {"ok": True, "apps_mode": True, "keyboard": "cp0", "top": {"app": None, "id": None, "frozen": False},
-                     "cp0": {"app": None}, "apps": [{"id": "a-1", "name": "Alpha"}, {"id": "b.2", "name": "Beta"},
-                                                    {"id": "c3", "name": "Gamma"}], "error": ""}
-            out = subprocess.run([exe, "--selftest-screens"], input=json.dumps(reply), capture_output=True, text=True,
-                                 check=True).stdout.split("\n")
-        self.assertEqual(out[:3], ["a-1|Alpha", "b.2|Beta", "c3|Gamma"])
-        # Enter on Close CYD asks; Down cancels; Up; Enter asks again; Right (page) cancels
-        self.assertEqual(out[3], "confirm 126 0 0 126 0")
-
-    def test_screens_parser_lists_40_longest_named_apps(self):
-        """40 apps with the longest ids (63) and names (47) fit the 8192-byte reply and are all listed; a 41st is not."""
-        import shutil
-        import subprocess
-        import tempfile
-        if not shutil.which("cc"):
-            self.skipTest("no C compiler")
-        lp = os.path.join(HERE, "..", "linkprobe", "src")
-        with tempfile.TemporaryDirectory() as d:
-            exe = os.path.join(d, "app")
-            subprocess.run(["cc", "-w", "-I" + lp, "-o", exe, os.path.join(HERE, "app", "main.c"),
-                            os.path.join(HERE, "app", "appsock.c"), os.path.join(lp, "ui", "gfx.c"),
-                            os.path.join(lp, "platform", "plat_fbdev.c")], check=True)
-            apps = [{"id": "%02d" % i + "i" * 61, "name": "%02d" % i + "n" * 45} for i in range(41)]
-            reply = {"ok": True, "apps_mode": True, "keyboard": "cp0", "top": {"app": None, "id": None, "frozen": False},
-                     "cp0": {"app": None}, "apps": apps, "error": ""}
-            text = json.dumps(reply)
-            self.assertLess(len(text) - len(json.dumps(apps[-1])) - 2, 8191)
-            out = subprocess.run([exe, "--selftest-screens"], input=text, capture_output=True, text=True,
-                                 check=True).stdout.split("\n")
-        self.assertEqual(out[:40], ["%s|%s" % (a["id"], a["name"]) for a in apps[:40]])
-        self.assertTrue(out[40].startswith("confirm"))
+            exe = os.path.join(d, "test_views")
+            subprocess.run(["cc", "-I" + lp, "-o", exe, os.path.join(HERE, "app", "test_views.c"),
+                            os.path.join(HERE, "app", "views.c")], check=True)
+            out = subprocess.run([exe], capture_output=True, text=True)
+        self.assertEqual((out.returncode, out.stderr), (0, ""))
 
     def test_status_while_asleep(self):
         self.svc.status.update(state="asleep")   # as CydSleep leaves it: live is None
@@ -259,12 +242,12 @@ class AppSock(unittest.TestCase):
 
     # ---- settings ----
     def test_schema_is_the_apps_settings(self):
-        with open(os.path.join(HERE, "app", "main.c")) as f:
-            src = f.read()
+        src = app_source()
         block = src[src.index("static const opt_t OPTS[] = {"):]
         block = block[:block.index("\n};")]
         opts = re.findall(r'\{"(\w+)", "([^"]+)", \{([^}]*)\}, \{([^}]*)\}\}', block)
-        self.assertEqual(len(opts), 18)
+        self.assertEqual(len(opts), 23)
+        self.assertIn(("layout", "Layout", '"auto", "big", "classic"', '"Auto", "Big screen", "Classic"'), opts)
         pages = re.search(r'PAGE_NAMES\[NPAGES\] = \{([^}]*)\}', src).group(1)
         self.assertEqual(re.findall(r'"(\w+)"', pages), ["Status", "Picture", "Connection", "Touch", "Power", "Tools", "Video", "Screens"])
         for key, label, vals, names in opts:
@@ -272,6 +255,9 @@ class AppSock(unittest.TestCase):
             self.assertEqual((s["type"], s["label"], s["choices"], s["names"]),
                              ("choice", label, re.findall(r'"([^"]*)"', vals), re.findall(r'"([^"]*)"', names)), key)
         self.assertEqual(set(cz.SCHEMA) - {k for k, *_ in opts}, {"wifi_ssid", "wifi_pass"})
+        pic = src[src.index("} PIC[2] = {"):]
+        pic = re.findall(r'\{"(\w+)", "([^"]+)", \{([^}]*)\}, \{([^}]*)\}\}', pic[:pic.index("\n};")])
+        self.assertEqual(pic, [o for o in opts if o[0] in ("mode", "fill")])   # views.c's Mode and fill rows
 
     def test_every_setting_has_a_section(self):
         for k, d in cz.SCHEMA.items():
@@ -324,6 +310,64 @@ class AppSock(unittest.TestCase):
         self.assertEqual(self.ask({"cmd": "scan"}), {"ok": False, "err": "busy: monitor"})
         self.svc.mon_running = False
         self.assertEqual(self.ask({"cmd": "status"})["busy"], "none")
+
+    def test_ble_scan(self):
+        from test_p4 import BLE, RADIO_FEATURES, FakeP4
+        self.assertEqual(self.ask({"cmd": "ble-scan"}), {"ok": False, "err": "no CYD link"})
+        dev = FakeP4()
+        dev.features, dev.ble = RADIO_FEATURES, BLE
+        self.link(dev=dev)
+        st = self.ask({"cmd": "status"})
+        self.assertEqual((st["radio"], st["ble_scan"]), (True, True))
+        self.svc.check_radio_board(self.svc.info, "usb")
+        self.assertEqual(self.svc.status_fields()["radio"], 1)   # the CYD Screen app shows the radio rows
+        for bad in ({"seconds": 0}, {"seconds": 31}, {"seconds": "5"}):
+            self.assertFalse(self.ask(dict(bad, cmd="ble-scan"))["ok"], bad)
+        r = self.ask({"cmd": "ble-scan", "seconds": 3})
+        self.assertTrue(r["ok"], r)
+        self.assertLess(abs(r["at"] - time.time()), 5)
+        self.assertEqual(r["devices"], [
+            {"mac": "00:11:22:33:44:55", "addr_type": "public", "rssi": -48, "company": 76, "name": "phone"},
+            {"mac": "a1:b2:c3:d4:e5:f6", "addr_type": "random", "rssi": -70, "company": None, "name": ""}])
+        self.assertEqual(self.ask({"cmd": "status"})["busy"], "none")
+        dev.radios.append((1, 0))   # Bluetooth switched off
+        self.assertEqual(self.ask({"cmd": "ble-scan"}),
+                         {"ok": False, "err": "Bluetooth is off or a scan is already running"})
+
+    def test_sd(self):
+        """0.26.2: the board's microSD card (CAPS sd): the control socket's sd probes it again, status says it, and
+        --sd-info prints it; the CYD Screen app gets its Share row (status file sd=1)."""
+        from test_p4 import RADIO_FEATURES, FakeP4
+        self.assertEqual(self.ask({"cmd": "sd"}), {"ok": False, "err": "no CYD link"})
+        dev = FakeP4()
+        dev.features = RADIO_FEATURES + ("sd",)
+        self.svc.top = None
+        self.link(dev=dev)
+        self.assertIsNone(self.ask({"cmd": "status"})["sd"])   # not asked yet this link
+        card = {"state": "mounted", "fs": "FAT32", "size": 32 * 10 ** 9, "free": 10 ** 10, "error": ""}
+        self.assertEqual(self.ask({"cmd": "sd"}), {"ok": True, "sd": card})
+        self.assertEqual(self.ask({"cmd": "status"})["sd"], card)
+        self.assertEqual(self.svc.status_fields()["sd"], 1)
+        lines = []
+        self.assertEqual(cz.sd_cli(out=lines.append, sock=self.path), 0)
+        self.assertEqual(lines, ["SD mounted FAT32 32000000000 10000000000 ", "OK microSD 32.0 GB FAT32, 10.0 GB free"])
+
+    def test_sd_on_a_cyd(self):
+        self.svc.top = None
+        self.link()
+        self.assertIsNone(self.ask({"cmd": "status"})["sd"])
+        self.assertEqual(self.svc.status_fields()["sd"], 0)
+        self.assertEqual(self.ask({"cmd": "sd"}), {"ok": False, "err": "this board has no microSD card slot"})
+        lines = []
+        self.assertEqual(cz.sd_cli(out=lines.append, sock=self.path), 1)
+        self.assertEqual(lines, ["FAIL this board has no microSD card slot"])
+
+    def test_ble_scan_on_a_cyd(self):
+        self.link()
+        st = self.ask({"cmd": "status"})
+        self.assertEqual((st["radio"], st["ble_scan"]), (False, False))
+        self.assertEqual(self.svc.status_fields()["radio"], 0)
+        self.assertEqual(self.ask({"cmd": "ble-scan"}), {"ok": False, "err": "this board has no Bluetooth scan"})
 
     def test_scan_old_firmware(self):
         self.link("0.8.0")

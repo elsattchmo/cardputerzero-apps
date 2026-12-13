@@ -6,7 +6,8 @@ an entry '/' separated. Unknown keys are ignored.
   guard=0|1  armed=<secs left to "fw confirm" a new guard, 0 nothing armed>  reverted=0|1 (an unconfirmed guard was
   undone and is held off until "sudo jumpbox-fw arm")
   ftp=<secs left, 0 closed>  ftp_tailscale=0|1  usbip=0|1
-  zones=<zone>/<if>[+<if>]...    wifi/wlan0,eth/eth0+eth0.*,hotspot/ap0,tailscale/tailscale0,bluetooth/pan0+bnep*,other/*
+  zones=<zone>/<if>[+<if>]...    wifi/wlan0,eth/eth0+eth0.*,hotspot/ap0,tailscale/tailscale0,bluetooth/pan0,phone/bnep*,other/*
+                                 ("-": none now: wifi/- and phone/bnep*+wlan0 while cp0 is on the phone's hotspot)
   rules=<zone>/<svc>/<proto>/<ports>/<state>/<secs>   state open|closed|limited|timed, secs left when timed else 0;
                                                       ports "41641+51136": several (tailscaled's)
   drops=<zone>/<packets>    new connections dropped per zone since the guard was loaded
@@ -23,10 +24,11 @@ an entry '/' separated. Unknown keys are ignored.
 """
 from .ctl import CtlDown
 
-ORDER = ("eth", "hotspot", "bluetooth", "tailscale", "wifi", "other")   # the page's card order
+ORDER = ("eth", "hotspot", "bluetooth", "tailscale", "wifi", "phone", "other")   # the page's card order
 ZONES = {"eth": ("Ethernet + VLANs", "OT network"), "hotspot": ("Hotspot", "phones and laptops on the JumpBox Wi-Fi"),
          "tailscale": ("Tailscale", "your devices only"),
          "bluetooth": ("Bluetooth network", "paired, trusted phones and laptops (PAN)"), "wifi": ("Wi-Fi", "the network cp0 joined"),
+         "phone": ("Phone", "cp0 on your phone's hotspot or Bluetooth tethering"),
          "other": ("Other interfaces", "USB networking and anything else")}
 # a rule's service -> (chip, the chip it folds into); None: network basics, in the technical details only
 SERVICES = {"ssh": "SSH", "sftp": "Backup SFTP", "jbweb": "Web", "jbweb-tls": "Web", "ftp": "FTP", "ftp-data": "FTP",
@@ -100,7 +102,7 @@ def parse(ok, text):
     zones = {}
     for z, ifs in _list(kv.get("zones", "-"), 2):
         zones[z] = {"id": z, "name": zone_name(z), "blurb": ZONES.get(z, ("", ""))[1],
-                    "patterns": [] if ifs == "*" else ifs.split("+"), "ifaces": [], "addr": None, "blocked": 0, "services": []}
+                    "patterns": [] if ifs in ("*", "-") else ifs.split("+"), "ifaces": [], "addr": None, "blocked": 0, "services": []}
     for z, n in _list(kv.get("drops", "-"), 2):
         if z in zones:
             zones[z]["blocked"] = _int(n)

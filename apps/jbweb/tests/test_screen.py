@@ -1,5 +1,6 @@
 """Screen mirror: a temp file as the framebuffer, a fake uinput device recording the key events written."""
 import asyncio
+import base64
 import json
 import os
 import shutil
@@ -42,16 +43,14 @@ def screen(fill):
     return row * H
 
 
-W2, H2, STRIDE2 = 6, 3, 14   # the CYD's virtual screen in these tests (a different size, so a switch shows)
+W2, H2 = 6, 3   # the CYD's picture in these tests (a different size, so a switch shows)
 
 
 class Base(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.d = tempfile.mkdtemp()
-        self.gfx, self.dev, self.asked, self.apps_mode = os.path.join(self.d, "gfx"), os.path.join(self.d, "dev"), [], False
+        self.asked, self.cyd, self.cyd_seq = [], None, 0   # cyd: the CYD's picture (raw RGB565), None: no CYD link
         self.top_refused = None   # top-key's answer: cydscreen's err
-        os.mkdir(self.gfx)
-        os.mkdir(self.dev)
         ctl = os.path.join(self.d, "ctl")
         self.fb, sysfs = os.path.join(self.d, "fb0"), os.path.join(self.d, "sys")
         os.mkdir(sysfs)
@@ -69,8 +68,8 @@ class Base(unittest.IsolatedAsyncioTestCase):
         self.keys = FakeKeys()
 
         def make(mid):
-            s = Screen(fb=self.fb, sysfs=sysfs, uinput=lambda: self.keys, ask=self.ask, gfx=self.gfx, dev=self.dev)
-            s.period, s.apps_every = 0.05, 0.2
+            s = Screen(fb=self.fb, sysfs=sysfs, uinput=lambda: self.keys, ask=self.ask)
+            s.period = 0.05
             return s
         self.mods = Modules(self.app, known={"screen": ("Screen", False)}, loader=make)
         self.mods.load()
@@ -83,27 +82,20 @@ class Base(unittest.IsolatedAsyncioTestCase):
 
     def ask(self, obj):   # cydscreen's app socket
         self.asked.append(obj)
-        if obj["cmd"] == "screens":
-            return {"ok": True, "apps_mode": self.apps_mode}
+        if obj["cmd"] == "frame":
+            if self.cyd is None:
+                raise cydsock.CydError("no CYD link")
+            if obj.get("since") == self.cyd_seq:
+                return {"ok": True, "same": True}
+            return {"ok": True, "w": W2, "h": H2, "seq": self.cyd_seq,
+                    "z": base64.b64encode(zlib.compress(self.cyd)).decode()}
         if obj["cmd"] == "top-key" and self.top_refused:
             raise cydsock.CydError(self.top_refused)
         return {"ok": True}
 
-    def make_vfb(self, fill):
-        """The CYD's virtual screen: /sys/class/graphics/fb1/device -> .../cpzvfb.0, and /dev/fb1."""
-        g = os.path.join(self.gfx, "fb1")
-        os.makedirs(g)
-        os.makedirs(os.path.join(self.d, "platform", "cpzvfb.0"))
-        os.symlink(os.path.join(self.d, "platform", "cpzvfb.0"), os.path.join(g, "device"))
-        for name, v in (("virtual_size", "%d,%d" % (W2, H2)), ("stride", str(STRIDE2)), ("bits_per_pixel", "16")):
-            with open(os.path.join(g, name), "w") as f:
-                f.write(v + "\n")
-        self.paint_vfb(fill)
-
-    def paint_vfb(self, fill):
-        row = struct.pack("<%dH" % W2, *[fill] * W2) + b"\xee" * (STRIDE2 - 2 * W2)
-        with open(os.path.join(self.dev, "fb1"), "wb") as f:
-            f.write(row * H2)
+    def paint_cyd(self, fill):
+        """What the CYD shows now (cydscreen's frame), numbered anew."""
+        self.cyd, self.cyd_seq = struct.pack("<H", fill) * (W2 * H2), self.cyd_seq + 1
 
     def paint(self, fill):
         with open(self.fb, "wb") as f:
@@ -255,43 +247,55 @@ class AppsScreenTest(Base):
         await c.ctrl({"screen": which})
         return await self.ctrl_until(c, "screen", which)
 
-    async def test_no_selector_outside_apps_mode(self):
-        self.make_vfb(0x07E0)   # a stale virtual screen without Apps mode: still not offered
+    async def test_no_selector_without_a_cyd(self):
         c = await self.open()
         self.assertFalse(c.hello["apps"])
         self.assertEqual(c.hello["screen"], "cp0")
         await c.ctrl({"screen": "cyd"})
-        m = await self.ctrl_until(c, "err", "Apps mode isn't on")
+        m = await self.ctrl_until(c, "err", "no CYD link")
         self.assertEqual(m["screen"], "cp0")
         c.close()
 
-    async def test_apps_mode_offers_the_selector_and_shows_the_virtual_fb(self):
-        self.apps_mode = True
-        self.make_vfb(0x07E0)
+    async def test_a_linked_cyd_offers_the_selector_and_shows_its_picture(self):
+        self.paint_cyd(0x07E0)
         c = await self.open()
         self.assertTrue(c.hello["apps"])
         self.assertEqual(await self.frame(c), struct.pack("<%dH" % (W * H), *[0x1234] * (W * H)))
         m = await self.pick(c, "cyd")
         self.assertEqual(m["size"], [W2, H2])
-        self.assertEqual(await self.frame(c), struct.pack("<%dH" % (W2 * H2), *[0x07E0] * (W2 * H2)))   # no stride padding
-        self.paint_vfb(0xF800)
+        self.assertEqual(await self.frame(c), struct.pack("<%dH" % (W2 * H2), *[0x07E0] * (W2 * H2)))
+        self.paint_cyd(0xF800)
         self.assertEqual(await self.frame(c), struct.pack("<H", 0xF800) * (W2 * H2))
+        frames = [a for a in self.asked if a["cmd"] == "frame"]   # watching the CYD keeps it awake; the open's probe doesn't
+        self.assertNotIn("use", frames[0])
+        self.assertTrue(len(frames) > 2 and all(a.get("use") is True for a in frames[1:]), frames)
         m = await self.pick(c, "cp0")
         self.assertEqual(m["size"], [W, H])
         self.assertEqual(await self.frame(c), struct.pack("<%dH" % (W * H), *[0x1234] * (W * H)))
         c.close()
 
-    async def test_apps_mode_without_the_virtual_fb_refuses(self):
-        self.apps_mode = True   # the screen isn't there (yet)
-        c = await self.open()
-        self.assertFalse(c.hello["apps"])
-        await c.ctrl({"screen": "cyd"})
-        self.assertEqual((await self.ctrl_until(c, "err", "the CYD's screen isn't there"))["screen"], "cp0")
-        c.close()
+    async def test_the_controllers_touches_go_to_the_cyd_in_its_pixels(self):
+        self.paint_cyd(0x07E0)
+        a, b = await self.open(), await self.open()
+        await a.ctrl({"touch": [1, 2, True]})   # on cp0's screen: no touch
+        await self.pick(a, "cyd")
+        await a.ctrl({"touch": [1, 2, True]})   # not in control yet: ignored
+        await a.ctrl({"control": True})
+        await self.ctrl_until(a, "control", "you")
+        await b.ctrl({"touch": [1, 2, True]})   # watching only: ignored
+        for t in ([W2, 0, True], [0, H2, True], [1, 2, 1], [1, 2]):   # off the picture or malformed
+            await a.ctrl({"touch": t})
+        await a.ctrl({"touch": [1, 2, True]})
+        await a.ctrl({"touch": [1, 2, False]})
+        touches = lambda: [o for o in self.asked if o["cmd"] == "touch"]
+        await until(lambda: len(touches()) == 2, 5)
+        self.assertEqual(touches(), [{"cmd": "touch", "x": 1, "y": 2, "down": True},
+                                     {"cmd": "touch", "x": 1, "y": 2, "down": False}])
+        a.close()
+        b.close()
 
     async def test_only_the_controller_sends_cyd_keys(self):
-        self.apps_mode = True
-        self.make_vfb(0x07E0)
+        self.paint_cyd(0x07E0)
         a, b = await self.open(), await self.open()
         await self.pick(a, "cyd")
         await b.ctrl({"key": "a", "down": True})   # watching only: ignored
@@ -307,8 +311,7 @@ class AppsScreenTest(Base):
         b.close()
 
     async def test_cyd_keys_go_through_top_key_not_the_keyboard(self):
-        self.apps_mode = True
-        self.make_vfb(0x07E0)
+        self.paint_cyd(0x07E0)
         c = await self.open()
         await self.pick(c, "cyd")
         await c.ctrl({"control": True})
@@ -322,8 +325,7 @@ class AppsScreenTest(Base):
         c.close()
 
     async def test_back_to_cp0_releases_the_cyds_held_key_and_keys_return_to_cp0(self):
-        self.apps_mode = True
-        self.make_vfb(0x07E0)
+        self.paint_cyd(0x07E0)
         c = await self.open()
         await self.pick(c, "cyd")
         await c.ctrl({"control": True})
@@ -338,8 +340,7 @@ class AppsScreenTest(Base):
         c.close()
 
     async def test_only_the_controller_or_nobody_switches(self):
-        self.apps_mode = True
-        self.make_vfb(0x07E0)
+        self.paint_cyd(0x07E0)
         a, b = await self.open(), await self.open()
         await a.ctrl({"control": True})
         await self.ctrl_until(a, "control", "you")
@@ -351,23 +352,20 @@ class AppsScreenTest(Base):
         a.close()
         b.close()
 
-    async def test_apps_mode_ending_returns_everyone_to_cp0(self):
-        self.apps_mode = True
-        self.make_vfb(0x07E0)
+    async def test_the_cyd_going_away_returns_everyone_to_cp0(self):
+        self.paint_cyd(0x07E0)
         c = await self.open()
         await self.pick(c, "cyd")
         await self.frame(c)
-        self.apps_mode = False   # the virtual screen stays (cpzvfb is never unloaded): Apps mode is checked again
+        self.cyd = None   # unplugged, or asleep
         m = await self.ctrl_until(c, "screen", "cp0")
         self.assertEqual(m["size"], [W, H])
-        self.assertIn("Apps mode", m["err"])
+        self.assertIn("no CYD link", m["err"])
         self.assertEqual(await self.frame(c), struct.pack("<%dH" % (W * H), *[0x1234] * (W * H)))
         c.close()
 
     async def test_a_refused_cyd_key_returns_everyone_to_cp0(self):
-        self.apps_mode = True
-        self.make_vfb(0x07E0)
-        self.mod.apps_every = 60   # only the refusal tells
+        self.paint_cyd(0x07E0)
         c = await self.open()
         await self.pick(c, "cyd")
         await c.ctrl({"control": True})
@@ -380,24 +378,21 @@ class AppsScreenTest(Base):
         await until(lambda: self.keys.ev == [(A, 0)], 5)   # cp0's keyboard from now on
         c.close()
 
-    async def test_an_unreadable_cyd_screen_never_spins(self):
-        self.apps_mode = True
-        self.make_vfb(0x07E0)
+    async def test_a_lost_cyd_never_spins(self):
+        self.paint_cyd(0x07E0)
         c = await self.open()
         await self.pick(c, "cyd")
         await self.frame(c)
-        reads, read = [], self.mod._read
-        self.mod._read = lambda fb, geo: reads.append(fb) or read(fb, geo)
-        os.unlink(os.path.join(self.dev, "fb1"))   # gone, and cp0's screen can't be shown either
+        self.cyd = None   # gone, and cp0's screen can't be shown either
         os.unlink(os.path.join(self.mod.sysfs, "virtual_size"))
+        n = len(self.asked)
         await asyncio.sleep(0.5)
-        self.assertLess(len(reads), 30)   # period 0.05: about 10, never a hot loop
+        self.assertLess(len(self.asked) - n, 30)   # period 0.05: about 10, never a hot loop
         self.assertEqual(self.mod.which, "cyd")
         c.close()
 
     async def test_a_new_session_starts_on_cp0(self):
-        self.apps_mode = True
-        self.make_vfb(0x07E0)
+        self.paint_cyd(0x07E0)
         c = await self.open()
         await self.pick(c, "cyd")
         c.close()

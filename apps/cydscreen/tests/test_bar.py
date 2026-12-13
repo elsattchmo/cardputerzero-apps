@@ -112,6 +112,37 @@ class Mapping(unittest.TestCase):
         self.assertEqual(m.oy, 11)
         self.assertEqual(m.screen_to_source(10, 111), (10, 100))
 
+    def test_picture_taps_map_back_to_the_screen(self):
+        # jbweb's mirror taps the picture; source_to_screen undoes screen_to_source through zoom, offset and 1:1
+        centred = self.mirror(320, 170)
+        centred.set_fill("off")
+        centred.set_status(False)
+        for m in (self.mirror(160, 96, quality=50, half=True), self.mirror(320, 170), centred):
+            for x, y in ((0, 0), (10, 20), (m.vw - 1, m.vh - 1)):
+                self.assertEqual(m.screen_to_source(*m.source_to_screen(x, y)), (x, y))
+        self.assertEqual(centred.source_to_screen(10, 100), (10, 111))
+
+    def test_frame_and_touch_commands(self):
+        import types
+        import base64
+        import zlib
+        got = []
+        m = self.mirror(320, 170)
+        svc = types.SimpleNamespace(live=None, on_touch=lambda x, y, d: got.append((x, y, d)))
+        ctl = cz.Control(svc)
+        self.assertEqual(ctl.cmd_frame({}), cz._err("no CYD link"))
+        svc.live = m
+        self.assertEqual(ctl.cmd_frame({}), cz._err("no CYD picture yet"))
+        m.shown, m.frames = bytes(range(256)) * 425, 7   # 320 x 170 RGB565
+        r = ctl.cmd_frame({})
+        self.assertEqual((r["w"], r["h"], r["seq"]), (320, 170, 7))
+        self.assertEqual(zlib.decompress(base64.b64decode(r["z"])), m.shown)
+        self.assertEqual(ctl.cmd_frame({"since": 7}), {"ok": True, "same": True})
+        self.assertEqual(ctl.cmd_touch({"x": 10, "y": 20, "down": True}), {"ok": True})
+        self.assertEqual(got, [m.source_to_screen(10, 20) + (True,)])
+        self.assertFalse(ctl.cmd_touch({"x": 320, "y": 0, "down": True})["ok"])   # off the picture
+        self.assertFalse(ctl.cmd_touch({"x": 1, "y": 1, "down": 1})["ok"])
+
     def test_bar_rows_stay_out_of_video_frames(self):
         m = self.mirror(160, 96, quality=50, half=True)
         m.jpeg = lambda pix, w, h, q: b"J" + struct.pack("<2H", w, h)   # a stand-in: its size, not a picture

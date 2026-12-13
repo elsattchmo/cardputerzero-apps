@@ -1,5 +1,6 @@
 """The CYD screen module (cydscreen's app socket): the client against a fake server (absent, ok, error, timeout), the
 actions' checks, and the capture download streamed in capture-read pieces."""
+import asyncio
 import base64
 import json
 import os
@@ -139,7 +140,8 @@ class BorrowWaits(unittest.TestCase):
     """On grove_wifi cydscreen answers a borrowed op only once Grove is linked (up to GROVE_WAIT_S 15 s, then a 5 s job
     wait; a scan then up to 8 s for its result; a Wi-Fi setup's join check 20 s plus its jobs): jbweb must wait that
     long. The service's delay is injected: a request whose timeout is shorter than it fails as the real socket would."""
-    WORST = {"monitor": 15 + 5, "firmware-update": 15 + 5, "scan": 15 + 5 + 8, "set": 20 + 5 + 5}
+    WORST = {"monitor": 15 + 5, "firmware-update": 15 + 5, "scan": 15 + 5 + 8, "set": 20 + 5 + 5, "ble-scan": 5 + 30 + 5,
+             "cast-scan": 10 + 12, "cast-start": 7, "cast-stop": 7, "cast-resume": 7}
 
     def setUp(self):
         self.saved = cydsock.request
@@ -170,6 +172,93 @@ class BorrowWaits(unittest.TestCase):
     def test_setup_switch_waits_for_the_join_check(self):
         self.run_("set", {"key": "setup", "value": "wifi"})
 
+    def test_ble_scan_waits_for_its_seconds(self):   # 30 s: the longest the page can ask for
+        self.run_("ble-scan", {"seconds": 30})
+
+    def test_cast_ops_wait_long_enough(self):   # a scan: its 10 s at most, then the board's answer
+        self.run_("cast-scan", {"seconds": 10})
+        self.run_("cast-start", {"host": "pc"})
+        self.run_("cast-stop", {})
+        self.run_("cast-resume", {})
+
+    def test_cast_timeouts_outlast_cydscreens_waits(self):   # cydscreen: 5 s for the board (+ a scan's seconds + 5)
+        got = {}
+        cydsock.request = lambda obj, timeout=2.0, path=None: got.update({obj["cmd"]: timeout}) or {"ok": True}
+        acts = Cyd(path="/nonexistent").actions()
+        for s in (1, 3, 10):
+            acts["cast-scan"]({"seconds": s})
+            self.assertGreater(got["cast-scan"], 5 + s + 5, s)
+        acts["cast-start"]({"host": "pc"})
+        acts["cast-stop"]({})
+        acts["cast-resume"]({})
+        for op in ("cast-start", "cast-stop", "cast-resume"):
+            self.assertGreater(got[op], 5, op)
+
+    def test_cast_scan_checks_seconds(self):
+        sent = []
+        cydsock.request = lambda obj, timeout=2.0, path=None: sent.append(obj) or {"ok": True}
+        act = Cyd(path="/nonexistent").actions()["cast-scan"]
+        act({})
+        self.assertEqual(sent, [{"cmd": "cast-scan", "seconds": 3}])
+        for bad in (0, 11, "3", True, 2.5):
+            self.assertRaises(ValueError, act, {"seconds": bad})
+        self.assertEqual(len(sent), 1)
+
+    def test_cast_start_checks_its_fields(self):
+        sent = []
+        cydsock.request = lambda obj, timeout=2.0, path=None: sent.append(obj) or {"ok": True}
+        act = Cyd(path="/nonexistent").actions()["cast-start"]
+        for bad in ({}, {"host": "a b"}, {"host": "-pc"}, {"host": "pc\n"}, {"host": "a" * 64}, {"host": 5}, {"host": "pc", "port": 0},
+                    {"host": "pc", "port": 65536}, {"host": "pc", "port": "5900"}, {"host": "pc", "port": True},
+                    {"host": "pc", "password": "123456789"}, {"host": "pc", "password": "p\u00e4"}, {"host": "pc", "password": "a\tb"},
+                    {"host": "pc", "password": 1234}, {"host": "pc", "save": "yes"}):
+            with self.assertRaises(ValueError, msg=bad) as c:
+                act(bad)
+            self.assertNotIn("123456789", str(c.exception))   # an error never repeats the password
+        self.assertEqual(sent, [])   # none reached the service
+        act({"host": "pc", "password": "cast"})
+        act({"host": "my-pc.local", "port": 5901, "password": "", "save": True})
+        act({"host": "a" * 63, "password": " ~!@#$%^"})
+        self.assertEqual(sent, [{"cmd": "cast-start", "host": "pc", "port": 5900, "password": "cast", "save": False},
+                                {"cmd": "cast-start", "host": "my-pc.local", "port": 5901, "password": "", "save": True},
+                                {"cmd": "cast-start", "host": "a" * 63, "port": 5900, "password": " ~!@#$%^", "save": False}])
+
+    def test_accept_casts_ops_check_their_fields(self):   # Accept casts: the switch, the answer, forgetting
+        sent = []
+        cydsock.request = lambda obj, timeout=2.0, path=None: sent.append(obj) or {"ok": True}
+        acts = Cyd(path="/nonexistent").actions()
+        for name, bad in (("cast-accept", {}), ("cast-accept", {"on": "yes"}), ("cast-accept", {"on": 1}),
+                          ("cast-approve", {}), ("cast-approve", {"answer": "maybe"}), ("cast-approve", {"answer": 1}),
+                          ("cast-forget", {}), ("cast-forget", {"addr": "10.0.0.9"}), ("cast-forget", {"addr": "x", "name": ""}),
+                          ("cast-forget", {"addr": 5, "name": ""}), ("cast-forget", {"addr": "10.0.0.9", "name": "n" * 64}),
+                          ("cast-forget", {"all": "yes"}), ("cast-approve", {"answer": "once", "password": "123456789"}),
+                          ("cast-approve", {"answer": "once", "password": "caf\u00e9"}), ("cast-approve", {"answer": "once", "password": 5}),
+                          ("cast-approve", {"answer": "once", "save": "yes"})):
+            with self.assertRaises(ValueError, msg=(name, bad)):
+                acts[name](bad)
+        self.assertEqual(sent, [])
+        acts["cast-accept"]({"on": True})
+        acts["cast-approve"]({"answer": "always"})
+        acts["cast-forget"]({"addr": "10.0.0.9", "name": "<b>Laptop"})
+        acts["cast-forget"]({"all": True})
+        acts["cast-approve"]({"answer": "always", "password": "s3cret", "save": True})   # a cast asking for its password
+        acts["cast-approve"]({"answer": "once", "password": ""})
+        self.assertEqual(sent, [{"cmd": "cast-accept", "on": True}, {"cmd": "cast-approve", "answer": "always"},
+                                {"cmd": "cast-forget", "addr": "10.0.0.9", "name": "<b>Laptop"}, {"cmd": "cast-forget", "all": True},
+                                {"cmd": "cast-approve", "answer": "always", "password": "s3cret", "save": True},
+                                {"cmd": "cast-approve", "answer": "once", "password": "", "save": False}])
+
+    def test_ble_scan_checks_seconds(self):
+        sent = []
+        cydsock.request = lambda obj, timeout=2.0, path=None: sent.append(obj) or {"ok": True}
+        act = Cyd(path="/nonexistent").actions()["ble-scan"]
+        act({})
+        self.assertEqual(sent, [{"cmd": "ble-scan", "seconds": 10}])
+        for bad in (0, 31, "10", True, 2.5):
+            with self.assertRaises(ValueError):
+                act({"seconds": bad})
+        self.assertEqual(len(sent), 1)   # never sent
+
 
 class Module(Base):
     known = {"cyd": ("CYD screen", False)}
@@ -195,13 +284,71 @@ class Module(Base):
         self.assertEqual((st, j), (200, {"running": False, "msg": cydsock.DOWN}))
         st, j = await jcall(self.port, "POST", "/api/m/cyd/scan", {})
         self.assertEqual((st, j["err"], j["down"]), (503, cydsock.DOWN, True))
-        self.assertEqual(self.mods.live["cyd"][0].status(), {"running": False})
+        self.assertEqual(self.mods.live["cyd"][0].status(), {"running": False, "installed": True})   # its folder is there
+        self.assertEqual(Cyd(path="/nonexistent/cydscreen/app.sock").status(), {"running": False, "installed": False})
+
+    async def test_status_for_homes_cyd_card(self):
+        def h(req):
+            if req["cmd"] == "status":
+                return {"ok": True, "link": "grove", "busy": "none", "state": "linked", "mode": "apps",
+                        "connected": {"kind": "grove", "text": "Grove, 2.5 Mbaud", "fps": 1.0},
+                        "powered": {"text": "USB from cp0"}, "on_battery": False,
+                        "touch": {"x": 3, "y": 4, "down": False}, "screen": {"w": 320, "h": 240}, "port": "/dev/ttyAMA0"}
+            return handler(req)
+        f = FakeCyd(self.sock, h)
+        try:
+            st = await asyncio.get_running_loop().run_in_executor(None, self.mods.live["cyd"][0].status)
+        finally:
+            f.close()
+        self.assertFalse([r for r in f.got if "use" in r])   # Home's poll lets the CYD sleep
+        self.assertEqual(st, {"running": True, "link": "grove", "busy": "none", "state": "linked", "mode": "apps",
+                              "connected": "Grove, 2.5 Mbaud", "powered": "USB from cp0", "on_battery": False, "fps": 1.0,
+                              "touch": {"x": 3, "y": 4, "down": False}, "screen": {"w": 320, "h": 240},
+                              "port": "/dev/ttyAMA0"})
+
+    async def test_status_asks_diag_once_a_minute_while_linked(self):
+        DIAG = {"reset": "panic", "boots": 12, "uptime_s": 3725.5, "wifi_drops": 2, "wifi_reason": "beacon timeout", "max_loop_ms": 9}
+        state, refused = ["linked"], [False]
+
+        def h(req):
+            if req["cmd"] == "status":
+                return {"ok": True, "link": "grove", "state": state[0], "connected": {"text": "Grove, 2.5 Mbaud", "fps": 1.0}}
+            if req["cmd"] == "diag":
+                return {"ok": False, "err": "firmware older than 0.12.1"} if refused[0] else {"ok": True, "diag": DIAG}
+            return handler(req)
+        f = FakeCyd(self.sock, h)
+        cyd = self.mods.live["cyd"][0]
+        run = lambda: asyncio.get_running_loop().run_in_executor(None, cyd.status)
+        diags = lambda: [r for r in f.got if r["cmd"] == "diag"]
+        try:
+            st = await run()
+            self.assertEqual((st["uptime_s"], st["boots"], st["reset"], st["wifi_drops"], st["wifi_reason"]),
+                             (3725.5, 12, "panic", 2, "beacon timeout"))
+            self.assertNotIn("max_loop_ms", st)
+            st = await run()
+            self.assertEqual((len(diags()), st["boots"]), (1, 12))   # cached: one diag a minute, never per request
+            self.assertEqual(diags(), [{"cmd": "diag"}])   # a read: no "use"
+            self.assertFalse([r for r in f.got if "use" in r])
+            state[0] = "searching"   # no CYD linked: no diag, no stats
+            st = await run()
+            self.assertEqual(len(diags()), 1)
+            self.assertNotIn("uptime_s", st)
+            state[0], refused[0] = "linked", True   # relinked (cache dropped), old firmware: the stats are left out, no error
+            st = await run()
+            self.assertEqual((len(diags()), st["running"], st["connected"]), (2, True, "Grove, 2.5 Mbaud"))
+            for k in ("uptime_s", "boots", "reset", "wifi_drops", "wifi_reason"):
+                self.assertNotIn(k, st)
+            await run()
+            self.assertEqual(len(diags()), 2)   # the refusal is cached too
+        finally:
+            f.close()
 
     async def test_actions_and_checks(self):
         f = FakeCyd(self.sock, handler)
         try:
             st, j = await jcall(self.port, "POST", "/api/m/cyd/state", {})
             self.assertEqual((st, j["running"], j["fw_bundled"]), (200, True, "1.1"))
+            self.assertIs([r for r in f.got if r["cmd"] == "status"][-1].get("use"), True)   # the open page keeps the CYD awake
             st, j = await jcall(self.port, "POST", "/api/m/cyd/set", {"key": "brightness", "value": 40})
             self.assertEqual((st, j["values"]), (200, {"brightness": 40}))
             st, j = await jcall(self.port, "POST", "/api/m/cyd/set", {"key": "brightness", "value": 400})
@@ -224,6 +371,26 @@ class Module(Base):
             logged = [r["text"] for r in self.store.log_get(kind="action")]
             self.assertFalse([t for t in logged if "cyd/state" in t])   # polled reads stay out of the action log
             self.assertIn("cyd/monitor: ok", logged)
+        finally:
+            f.close()
+
+    async def test_diag(self):
+        DIAG = {"reset": "panic", "reset_code": 4, "boots": 12, "uptime_s": 3725, "max_loop_ms": 180, "max_loop_tag": "wifi",
+                "recent_loop_ms": 9, "recent_loop_tag": "draw", "wifi_drops": 2, "wifi_reason": "beacon timeout"}
+        old = [False]
+
+        def h(req):
+            if req["cmd"] == "diag":
+                return {"ok": False, "err": "firmware older than 0.12.1"} if old[0] else {"ok": True, "diag": DIAG}
+            return handler(req)
+        f = FakeCyd(self.sock, h)
+        try:
+            st, j = await jcall(self.port, "POST", "/api/m/cyd/diag", {})
+            self.assertEqual((st, j["diag"]), (200, DIAG))
+            self.assertEqual(f.got[-1], {"cmd": "diag"})   # a read: no "use"
+            old[0] = True
+            st, j = await jcall(self.port, "POST", "/api/m/cyd/diag", {})
+            self.assertEqual((st, j["err"]), (409, "firmware older than 0.12.1"))
         finally:
             f.close()
 
@@ -272,13 +439,48 @@ class Module(Base):
                                   ("screens-close", {"which": "cyd"}, {"cmd": "screens-close", "which": "cyd"}),
                                   ("screens-open", {"id": "my.app-1_x"}, {"cmd": "screens-open", "id": "my.app-1_x"}),
                                   ("screens-open", {"id": "a" * 63}, {"cmd": "screens-open", "id": "a" * 63}),
-                                  ("screens-move-up", {}, {"cmd": "screens-move-up"}),):
+                                  ("screens-move-up", {}, {"cmd": "screens-move-up"}),
+):
                 st, _ = await jcall(self.port, "POST", "/api/m/cyd/" + a, body)
                 self.assertEqual(st, 200, (a, body))
                 self.assertEqual(f.got[-1], want)
             logged = [r["text"] for r in self.store.log_get(kind="action")]
             self.assertFalse([t for t in logged if "cyd/screens:" in t])   # the polled read stays out of the action log
             self.assertTrue([t for t in logged if "screens-close" in t])    # a close is logged
+        finally:
+            f.close()
+
+    async def test_cast_password_never_logged(self):
+        """The password goes to cydscreen once: never in jbweb's log, its action log or a reply, also when it fails."""
+        import logging
+        fail = [False]
+
+        def h(req):
+            if req["cmd"] in ("cast-start", "cast-stop", "cast-resume", "cast-scan"):
+                return {"ok": False, "err": "a cast is on: stop it first"} if fail[0] else {"ok": True}
+            return handler(req)
+        f = FakeCyd(self.sock, h)
+        try:
+            with self.assertLogs("jbweb", level="DEBUG") as logs:
+                logging.getLogger("jbweb").debug("start")   # assertLogs needs one record
+                st, j = await jcall(self.port, "POST", "/api/m/cyd/cast-start", {"host": "pc", "password": "Se3ret!x", "save": True})
+                self.assertEqual((st, j), (200, {"ok": True}))
+                fail[0] = True
+                st, j = await jcall(self.port, "POST", "/api/m/cyd/cast-start", {"host": "pc", "password": "Se3ret!x"})
+                self.assertEqual((st, j["err"]), (409, "a cast is on: stop it first"))
+                st, j = await jcall(self.port, "POST", "/api/m/cyd/cast-start", {"host": "pc x", "password": "Se3ret!x"})
+                self.assertEqual(st, 400)
+                self.assertNotIn("Se3ret", json.dumps(j))
+            self.assertFalse([r for r in logs.output if "Se3ret" in r])
+            self.assertEqual([g for g in f.got if g["cmd"] == "cast-start"][0],
+                             {"cmd": "cast-start", "host": "pc", "port": 5900, "password": "Se3ret!x", "save": True})
+            logged = [r["text"] for r in self.store.log_get(kind="action")]
+            self.assertIn("cyd/cast-start: ok", logged)
+            self.assertFalse([t for t in logged if "Se3ret" in t])
+            for a in ("cast-stop", "cast-resume", "cast-scan"):
+                st, _ = await jcall(self.port, "POST", "/api/m/cyd/" + a, {})
+                self.assertEqual(st, 409, a)
+            self.assertEqual([g["cmd"] for g in f.got[-3:]], ["cast-stop", "cast-resume", "cast-scan"])
         finally:
             f.close()
 

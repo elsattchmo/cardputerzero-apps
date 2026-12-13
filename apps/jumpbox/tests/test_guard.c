@@ -48,7 +48,7 @@ static void test_ruleset(void)
                                      "\t\tiifname \"wlan0\" jump z_wifi\n\t\tiifname \"eth0\" jump z_eth\n"
                                      "\t\tiifname \"eth0.*\" jump z_eth\n\t\tiifname \"ap0\" jump z_hotspot\n"
                                      "\t\tiifname \"tailscale0\" jump z_tailscale\n\t\tiifname \"pan0\" jump z_bluetooth\n"
-                                     "\t\tiifname \"bnep*\" jump z_bluetooth\n\t\tjump z_other\n\t}") != NULL);
+                                     "\t\tiifname \"bnep*\" jump z_phone\n\t\tjump z_other\n\t}") != NULL);
     /* every row of the matrix becomes exactly its rule, in its zone's chain */
     for (int i = 0; i < fw_nrules; i++) {
         const fw_rule_t *r = &fw_rules[i];
@@ -97,7 +97,7 @@ static void test_ruleset(void)
     CHECK(ban && ban6 && acc && ban < ban6 && ban6 < acc);
     eth = chain(rs, "z_eth");
     CHECK(strstr(eth, "\t\ttcp dport 2222 update @ssh4 {") != NULL);
-    CHECK(count_of(rs, "update @ssh4") == 10 && count_of(rs, "update @ssh6") == 10);   /* 22 x6 zones, 2222 x4 */
+    CHECK(count_of(rs, "update @ssh4") == 11 && count_of(rs, "update @ssh6") == 11);   /* 22 x7 zones, 2222 x4 */
     CHECK(strstr(rs, "\tset banned4 {\n\t\ttype ipv4_addr\n\t\tsize 4096\n\t\tflags dynamic,timeout\n\t\ttimeout 15m\n\t}\n"));
     CHECK(strstr(rs, "\tset banned6 {\n\t\ttype ipv6_addr\n"));
     CHECK(strstr(rs, "\tset ssh4 {\n\t\ttype ipv4_addr\n\t\tsize 4096\n\t\tflags dynamic,timeout\n\t\ttimeout 1m\n\t}\n"));
@@ -111,7 +111,7 @@ static void test_ruleset(void)
     const char *wifi = chain(rs, "z_wifi");
     CHECK(!strstr(wifi, "2222") && !strstr(wifi, "8780 accept") && !strstr(wifi, "@ftp") && !strstr(wifi, "3240"));
     CHECK(strstr(wifi, "udp dport 5353 accept") && !strstr(eth, "5353") && !strstr(chain(rs, "z_tailscale"), "5353"));
-    CHECK(count_of(rs, "8780 accept") == 3 && count_of(rs, "8443 accept") == 3 && strstr(chain(rs, "keep_hotspot"), "8780"));
+    CHECK(count_of(rs, "8780 accept") == 4 && count_of(rs, "8443 accept") == 4 && strstr(chain(rs, "keep_hotspot"), "8780"));
     CHECK(strstr(chain(rs, "keep_tailscale"), "tcp dport 8780 accept") && !strstr(chain(rs, "keep_wifi"), "8780"));
     /* Bluetooth PAN: the hotspot's services, no DNS (none is served there) and no Tailscale */
     const char *bt = chain(rs, "z_bluetooth");
@@ -276,7 +276,7 @@ static void test_sessions(void)
     CHECK(n == 2 && s[0].zone == FW_HOTSPOT && !strcmp(s[0].src, "fe80::5") && s[1].zone == FW_WIFI && !strcmp(s[1].src, "192.0.2.11"));
     CHECK(fw_ssh_sessions("junk\n", ifn, ad, 4, s, 8) == 0 && fw_ssh_sessions(NULL, ifn, ad, 4, s, 8) == 0);
     CHECK(fw_ssh_sessions(v4, ifn, ad, 4, s, 1) == 1);
-    CHECK(fw_zone_of_iface("eth0.30") == FW_ETH && fw_zone_of_iface("bnep0") == FW_BLUETOOTH && fw_zone_of_iface("usb0") == FW_OTHER &&
+    CHECK(fw_zone_of_iface("eth0.30") == FW_ETH && fw_zone_of_iface("bnep0") == FW_PHONE && fw_zone_of_iface("pan0") == FW_BLUETOOTH && fw_zone_of_iface("usb0") == FW_OTHER &&
           fw_zone_of_iface("lo") == -1);
     char c[256];
     CHECK(fw_safe_cmd(1800, c, sizeof c) > 0);
@@ -342,9 +342,9 @@ static void test_coexistence(void)
     for (int pass = 0; pass < 2; pass++) {
         s.internet_passthrough = pass;
         for (int k = 0; k < 3; k++) {
-            int n = k == 0 ? jb_nft_ruleset(&s, "eth0", "wlan0", "eth0", vlans, 2, r, sizeof r)
-                  : k == 1 ? jb_nft_ruleset(&s, "eth0", "wlan0", "wlan0", vlans, 2, r, sizeof r)
-                           : jb_nft_ruleset(&s, "eth0", "wlan0", NULL, NULL, 0, r, sizeof r);
+            int n = k == 0 ? jb_nft_ruleset(&s, "eth0", "wlan0", (const char *[]){"eth0"}, 1, vlans, 2, r, sizeof r)
+                  : k == 1 ? jb_nft_ruleset(&s, "eth0", "wlan0", (const char *[]){"wlan0"}, 1, vlans, 2, r, sizeof r)
+                           : jb_nft_ruleset(&s, "eth0", "wlan0", NULL, 0, NULL, 0, r, sizeof r);
             CHECK(n > 0);
             CHECK(!strstr(r, "hook input") && !strstr(r, "hook prerouting") && !strstr(r, "dport") &&
                   !strstr(r, "type route"));
@@ -442,7 +442,7 @@ static void test_status(void)
     CHECK(fw_status_format(&s, &t, &l, 200, out, sizeof out) > 0);
     CHECK_STR(out,
         "OK guard=1 armed=250 reverted=0 ftp=540 ftp_tailscale=0 usbip=1 "
-        "zones=wifi/wlan0,eth/eth0+eth0.*,hotspot/ap0,tailscale/tailscale0,bluetooth/pan0+bnep*,other/* "
+        "zones=wifi/wlan0,eth/eth0+eth0.*,hotspot/ap0,tailscale/tailscale0,bluetooth/pan0,phone/bnep*,other/* "
         "rules=wifi/ssh/tcp/22/limited/0,wifi/mdns/udp/5353/open/0,wifi/tailscale-wg/udp/41641/open/0,"
         "wifi/cambium-snmp/udp/162/open/0,eth/ssh/tcp/22/limited/0,eth/sftp/tcp/2222/limited/0,"
         "eth/ftp/tcp/21/timed/540,eth/ftp-data/tcp/50000-50009/timed/540,eth/tailscale-wg/udp/41641/open/0,"
@@ -457,14 +457,16 @@ static void test_status(void)
         "bluetooth/ssh/tcp/22/limited/0,bluetooth/sftp/tcp/2222/limited/0,bluetooth/jbweb/tcp/8780/open/0,"
         "bluetooth/jbweb-tls/tcp/8443/open/0,bluetooth/usbip/tcp/3240/open/0,bluetooth/ftp/tcp/21/timed/540,"
         "bluetooth/ftp-data/tcp/50000-50009/timed/540,bluetooth/dhcp/udp/67/open/0,bluetooth/mdns/udp/5353/open/0,"
+        "phone/ssh/tcp/22/limited/0,phone/jbweb/tcp/8780/open/0,phone/jbweb-tls/tcp/8443/open/0,phone/mdns/udp/5353/open/0,"
         "other/ssh/tcp/22/limited/0,other/tailscale-wg/udp/41641/open/0,other/cambium-snmp/udp/162/open/0 "
-        "drops=wifi/3,eth/1234567890123,hotspot/0,tailscale/0,bluetooth/0,other/0 "
+        "drops=wifi/3,eth/1234567890123,hotspot/0,tailscale/0,bluetooth/0,phone/0,other/0 "
         "bans=4 banned=10.1.2.3/842,198.51.100.9/59,203.0.113.1/-1,fe80::1/3723 "
         "fails=10.0.0.8/1/2222/50,10.0.0.9/1/22/100 "
         "events=10/drop/eth/udp/10.20.0.7/161 "
         "keep=wifi/ssh/tcp/22,eth/ssh/tcp/22,hotspot/ssh/tcp/22,hotspot/jbweb/tcp/8780,hotspot/jbweb-tls/tcp/8443,"
         "tailscale/ssh/tcp/22,tailscale/jbweb/tcp/8780,tailscale/jbweb-tls/tcp/8443,bluetooth/ssh/tcp/22,"
-        "bluetooth/jbweb/tcp/8780,bluetooth/jbweb-tls/tcp/8443 custom=- safe=0 blocked=eth/udp/10.20.0.7/161/1/10/10 "
+        "bluetooth/jbweb/tcp/8780,bluetooth/jbweb-tls/tcp/8443,phone/ssh/tcp/22,phone/jbweb/tcp/8780,"
+        "phone/jbweb-tls/tcp/8443 custom=- safe=0 blocked=eth/udp/10.20.0.7/161/1/10/10 "
         "cambium=1 cpeers=-");
     /* closed, nothing loaded, nothing seen */
     fw_nft_t none;
@@ -658,7 +660,7 @@ static void test_switch_table_order(void)
     CHECK(fw_status_format(&s, &t, &l, 200, out, sizeof out) > 0);
     CHECK_STR(out,
         "OK guard=1 armed=250 reverted=0 ftp=540 ftp_tailscale=0 usbip=1 "
-        "zones=wifi/wlan0,eth/eth0+eth0.*,hotspot/ap0,tailscale/tailscale0,bluetooth/pan0+bnep*,other/* "
+        "zones=wifi/wlan0,eth/eth0+eth0.*,hotspot/ap0,tailscale/tailscale0,bluetooth/pan0,phone/bnep*,other/* "
         "rules=wifi/ssh/tcp/22/limited/0,wifi/mdns/udp/5353/open/0,wifi/tailscale-wg/udp/41641/open/0,"
         "wifi/cambium-snmp/udp/162/open/0,eth/ssh/tcp/22/limited/0,eth/sftp/tcp/2222/limited/0,"
         "eth/ftp/tcp/21/timed/540,eth/ftp-data/tcp/50000-50009/timed/540,eth/tailscale-wg/udp/41641/open/0,"
@@ -673,14 +675,16 @@ static void test_switch_table_order(void)
         "bluetooth/ssh/tcp/22/limited/0,bluetooth/sftp/tcp/2222/limited/0,bluetooth/jbweb/tcp/8780/open/0,"
         "bluetooth/jbweb-tls/tcp/8443/open/0,bluetooth/usbip/tcp/3240/open/0,bluetooth/ftp/tcp/21/timed/540,"
         "bluetooth/ftp-data/tcp/50000-50009/timed/540,bluetooth/dhcp/udp/67/open/0,bluetooth/mdns/udp/5353/open/0,"
+        "phone/ssh/tcp/22/limited/0,phone/jbweb/tcp/8780/open/0,phone/jbweb-tls/tcp/8443/open/0,phone/mdns/udp/5353/open/0,"
         "other/ssh/tcp/22/limited/0,other/tailscale-wg/udp/41641/open/0,other/cambium-snmp/udp/162/open/0 "
-        "drops=wifi/3,eth/1234567890123,hotspot/0,tailscale/0,bluetooth/0,other/0 "
+        "drops=wifi/3,eth/1234567890123,hotspot/0,tailscale/0,bluetooth/0,phone/0,other/0 "
         "bans=4 banned=10.1.2.3/842,198.51.100.9/59,203.0.113.1/-1,fe80::1/3723 "
         "fails=10.0.0.8/1/2222/50,10.0.0.9/1/22/100 "
         "events=10/drop/eth/udp/10.20.0.7/161 "
         "keep=wifi/ssh/tcp/22,eth/ssh/tcp/22,hotspot/ssh/tcp/22,hotspot/jbweb/tcp/8780,hotspot/jbweb-tls/tcp/8443,"
         "tailscale/ssh/tcp/22,tailscale/jbweb/tcp/8780,tailscale/jbweb-tls/tcp/8443,bluetooth/ssh/tcp/22,"
-        "bluetooth/jbweb/tcp/8780,bluetooth/jbweb-tls/tcp/8443 custom=- safe=0 blocked=eth/udp/10.20.0.7/161/1/10/10 "
+        "bluetooth/jbweb/tcp/8780,bluetooth/jbweb-tls/tcp/8443,phone/ssh/tcp/22,phone/jbweb/tcp/8780,"
+        "phone/jbweb-tls/tcp/8443 custom=- safe=0 blocked=eth/udp/10.20.0.7/161/1/10/10 "
         "cambium=1 cpeers=-");
 }
 
@@ -758,6 +762,35 @@ static void test_register_order_and_saved_value(void)
     test_switch_table_order();
 }
 
+/* the phone zone: cp0 as the phone's client. bnep* (PANU: never a port of pan0, whose ports reach input as pan0) always;
+ * wlan0 only while it is joined to the phone's hotspot, else wlan0 stays Wi-Fi */
+static void test_phone_zone(void)
+{
+    char out[4096];
+    fw_nft_t none;
+    fw_log_t empty;
+    fw_state_t st = { 1, 0, 0, 0, 0, 0, 0 };
+    memset(&none, 0, sizeof none);
+    memset(&empty, 0, sizeof empty);
+    fw_policy_default(&fw_policy);
+    fw_phone_wlan = 0;
+    CHECK(fw_guard_ruleset(rs, sizeof rs) > 0);
+    CHECK(strstr(chain(rs, "input"), "\t\tiifname \"wlan0\" jump z_wifi\n") && !strstr(chain(rs, "input"), "\"wlan0\" jump z_phone"));
+    CHECK(!strstr(chain(rs, "z_wifi"), "8780 accept") && !strstr(chain(rs, "keep_wifi"), "8780"));
+    CHECK(strstr(chain(rs, "input"), "\t\tiifname \"bnep*\" jump z_phone\n") != NULL);
+    CHECK(fw_zone_of_iface("wlan0") == FW_WIFI);
+    fw_phone_wlan = 1;
+    CHECK(fw_guard_ruleset(rs, sizeof rs) > 0);
+    CHECK(strstr(chain(rs, "input"), "\t\tiifname \"wlan0\" jump z_phone\n") && !strstr(chain(rs, "input"), "\"wlan0\" jump z_wifi"));
+    CHECK(strstr(chain(rs, "z_phone"), "\t\tjump keep_phone\n") != NULL);
+    CHECK(strstr(chain(rs, "keep_phone"), "\t\ttcp dport 8780 accept\n") && strstr(chain(rs, "keep_phone"), "\t\ttcp dport 8443 accept\n"));
+    CHECK(strstr(chain(rs, "z_phone"), "\t\tudp dport 5353 accept\n") && !strstr(chain(rs, "z_phone"), "2222"));
+    CHECK(fw_zone_of_iface("wlan0") == FW_PHONE && fw_zone_of_iface("bnep0") == FW_PHONE);
+    CHECK(fw_status_format(&st, &none, &empty, 0, out, sizeof out) > 0);
+    CHECK(strstr(out, " zones=wifi/-,eth/eth0+eth0.*,hotspot/ap0,tailscale/tailscale0,bluetooth/pan0,phone/bnep*+wlan0,other/* ") != NULL);
+    fw_phone_wlan = 0;
+}
+
 int main(void)
 {
     test_ruleset();
@@ -777,6 +810,7 @@ int main(void)
     test_switch_table_order();
     test_register_duplicate_and_full();
     test_register_order_and_saved_value();
+    test_phone_zone();
     if (failures) { printf("%d failure(s)\n", failures); return 1; }
     printf("test_guard: all passed\n");
     return 0;

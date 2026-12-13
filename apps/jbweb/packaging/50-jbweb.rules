@@ -6,7 +6,7 @@ polkit.addRule(function (action, subject) {
         subject.user == "jbweb" &&
         action.lookup("verb") == "start" &&
         (/^jbweb-update@([a-z0-9._-]+\.deb|set-[a-z0-9]{8,32})\.service$/.test(action.lookup("unit") || "") ||
-         /^jbweb-script@(hdmi-on|tune-status|tune-apply|tune-revert|reboot|svc-status|svc-(lightdm|bluetooth|btaudio|nfs|udisks2|accounts|raspyjack|caddy|gps|zeroclaw)-(on|off)|usb-(share|unshare)-[0-9]+-[0-9.]+|usb-(mount|mountrw|umount)-sd[a-z][0-9]*|usb-eject-sd[a-z]|backup-passwd|ftp-(start|start-ts|stop)|bt-(list|scan)|bt-(pair|connect|disconnect|trust|remove|rfbind|rfrelease)-[0-9a-f]{12}|cap-(on|off|detect|sw0-low|sw0-uart)|usb-replug-[234]|cam-(on|off))\.service$/.test(action.lookup("unit") || ""))) {
+         /^jbweb-script@(hdmi-on|tune-status|tune-apply|tune-revert|reboot|poweroff|svc-status|svc-(lightdm|bluetooth|btaudio|nfs|udisks2|accounts|raspyjack|caddy|gps|zeroclaw)-(on|off)|usb-(share|unshare)-[0-9]+-[0-9.]+|usb-(mount|mountrw|umount)-sd[a-z][0-9]*|usb-eject-sd[a-z]|backup-passwd|ftp-(start|start-ts|stop)|bt-(list|scan)|bt-(pair|connect|disconnect|trust|remove|rfbind|rfrelease)-[0-9a-f]{12}|cap-(on|off|detect|sw0-low|sw0-uart)|usb-replug-[234]|cam-(on|off))\.service$/.test(action.lookup("unit") || ""))) {
         return polkit.Result.YES;
     }
 });

@@ -358,6 +358,73 @@ class CtlTest(Base):
             await self.app.check_binds()
             self.assertEqual(self.app.bound_hosts(), {"127.0.0.1"})
 
+    async def test_bind_on_the_phones_links_while_the_guard_calls_them_phone(self):
+        Fake(self.cfg.jumpbox_ctl, lambda req: b"OK ap=0 routing=0 err=-\n" if req.startswith(b"status") else b"ERR ?\n")
+        phone = {"addrs": set()}
+        self.app.phone_addrs = lambda: phone["addrs"]
+        await self.app.check_binds()
+        self.assertEqual(self.app.bound_hosts(), {"127.0.0.1"})
+        phone["addrs"] = {"127.0.3.1"}   # cp0 joined the phone's Bluetooth tether
+        await self.app.check_binds()
+        self.assertEqual(self.app.bound_hosts(), {"127.0.0.1", "127.0.3.1"})
+        self.assertEqual((await raw(self.port, get("/api/ping"), host="127.0.3.1"))[0], 200)
+        self.assertNotIn("127.0.3.1", self.app.tls_servers)
+        phone["addrs"] = None   # jumpboxd busy: the bind stays
+        await self.app.check_binds()
+        self.assertEqual(self.app.bound_hosts(), {"127.0.0.1", "127.0.3.1"})
+        phone["addrs"] = set()   # the tether ended
+        await self.app.check_binds()
+        self.assertEqual(self.app.bound_hosts(), {"127.0.0.1"})
+
+    def test_phone_v4_reads_the_guards_phone_zone(self):
+        from unittest import mock
+        from jbweb import server
+        ctl = mock.Mock()
+        ctl.cmd.return_value = (True, "zones=wifi/-,phone/bnep*+wlan0,other/*")
+        addrs = {"bnep0": "10.112.125.217", "bnep1": "10.78.0.9", "wlan0": "10.20.10.4"}
+        with mock.patch.object(server.os, "listdir", return_value=["bnep0", "bnep1", "lo", "wlan0"]), \
+             mock.patch.object(server.os.path, "exists", side_effect=lambda p: p.endswith("bnep1/master")), \
+             mock.patch.object(server, "iface_v4", side_effect=addrs.get):
+            self.assertEqual(server.phone_v4(ctl), {"10.112.125.217", "10.20.10.4"})   # bnep1: a port of pan0
+        ctl.cmd.return_value = (False, "busy: wait")
+        self.assertIsNone(server.phone_v4(ctl))   # unknown, not "none"
+        ctl.cmd.side_effect = server.CtlDown("down")
+        self.assertIsNone(server.phone_v4(ctl))
+        self.assertTrue(server.host_ok("10.112.125.217:8780", None, {"10.112.125.217"}))
+        self.assertFalse(server.host_ok("10.112.125.217:8780", None))
+
+
+class TabsTest(Base):
+    """/api/ui/tabs: the bottom bar's middle tabs, kept server-side as ui.tabs."""
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        from jbweb.store import Store
+        self.app.store = Store(os.path.join(self.d.name, "db"))
+        self.app.authenticate = lambda req: "sess"
+        self.app.check_csrf = lambda req: True
+
+    async def put(self, tabs):
+        body = json.dumps({"tabs": tabs}).encode()
+        st, _, out = await raw(self.port, get("/api/ui/tabs", "POST", "Content-Length: %d\r\n" % len(body)) + body)
+        return st
+
+    async def stored(self):
+        return json.loads((await raw(self.port, get("/api/ui/tabs")))[2])["tabs"]
+
+    async def test_save_read_and_clear(self):
+        self.assertIsNone(await self.stored())
+        self.assertEqual(await self.put(["jumpbox", "links"]), 200)
+        self.assertEqual(await self.stored(), ["jumpbox", "links"])
+        self.assertTrue(any("UI: tabs jumpbox,links" in r["text"] for r in self.app.store.log_get()))
+        self.assertEqual(await self.put(None), 200)
+        self.assertIsNone(await self.stored())
+
+    async def test_bad_lists_refused_and_nothing_stored(self):
+        await self.put(["links"])
+        for bad in (["home"], ["more"], ["a", "b", "c", "d"], ["a", "a"], ["Bad Id"], [1], "links", ["x" * 25]):
+            self.assertEqual(await self.put(bad), 400, bad)
+        self.assertEqual(await self.stored(), ["links"])
+
 
 if __name__ == "__main__":
     unittest.main()

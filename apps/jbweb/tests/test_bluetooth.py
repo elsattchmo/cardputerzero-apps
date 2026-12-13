@@ -231,9 +231,9 @@ class BtdRoutesTest(SysBase):
         return [r for r in self.btd.got if r["op"] != "watch"]
 
     async def test_state_discoverable_confirm_settings(self):
-        self.answers["status"] = dict(STATE, ok=True)
+        self.answers["status"] = dict(STATE, ok=True, blocked=True)
         st, j = await jcall(self.port, "GET", "/api/bluetooth/state")
-        self.assertEqual((st, j["ok"], j["pan"]["address"]), (200, True, "10.78.0.1"))
+        self.assertEqual((st, j["ok"], j["pan"]["address"], j["blocked"]), (200, True, "10.78.0.1", True))
         self.answers["discoverable"] = {"ok": True, "left": 120}
         st, j = await jcall(self.port, "POST", "/api/bluetooth/discoverable", {})
         self.assertEqual((st, j["left"]), (200, 120))
@@ -290,6 +290,39 @@ class BtdRoutesTest(SysBase):
                                            {"op": "ble_write", "id": "service000a/char000e", "hex": "0aff", "response": True}])
         self.assertEqual(self.sent()[-1], {"op": "ble_stop_notify"})
         self.assertEqual(self.actions(), ["BLE write 2 bytes to service000a/char000e: ok", "BLE connect C0:FF:EE:00:00:01: ok"])
+
+    async def test_diag_route_ctl_line_and_can_tether(self):
+        diag = {"ok": True, "adapter": {"powered": True, "pairable": True, "discoverable": False, "class": 0},
+                "agent": {"registered": True, "default": True}, "window_left": 42, "pending": None,
+                "last_refusals": [{"t": 1, "mac": "AA:BB:CC:DD:EE:01", "why": "no code method"}],
+                "paired": [{"mac": "AA:BB:CC:DD:EE:01", "name": "JBL Flip 5", "trusted": True, "connected": True,
+                            "uuids": [], "can_tether": True, "panu": False}]}
+        self.answers["diag"] = diag
+        st, j = await jcall(self.port, "GET", "/api/bluetooth/diag")
+        self.assertEqual((st, j["window_left"], j["last_refusals"][0]["why"]), (200, 42, "no code method"))
+        self.assertEqual(self.bt.ctl_line("diag"), "OK 1 1 42 0 no_code_method")
+        self.answers["diag"] = dict(diag, last_refusals=[], pending={"mac": "x", "name": "y"}, window_left=0)
+        self.assertEqual(self.bt.ctl_line("diag"), "OK 1 1 0 1 -")
+        self.helper["bt-list"] = (0, LIST)
+        st, j = await jcall(self.port, "GET", "/api/bluetooth")
+        self.assertEqual({d["mac"]: d["can_tether"] for d in j["devices"]}["AA:BB:CC:DD:EE:01"], True)
+        self.assertEqual(sum(d["can_tether"] for d in j["devices"]), 1)   # only the one btd says can
+        self.answers["diag"] = {"ok": False, "err": "Bluetooth is not ready"}
+        self.assertEqual(self.bt.ctl_line("diag"), "ERR Bluetooth is not ready")
+
+    async def test_list_survives_a_hung_or_odd_btd(self):
+        self.helper["bt-list"] = (0, LIST)
+        self.answers["diag"] = {"ok": True, "paired": "garbage"}
+        st, j = await jcall(self.port, "GET", "/api/bluetooth")
+        self.assertEqual((st, sum(d["can_tether"] for d in j["devices"])), (200, 0))
+        real = self.bt._ask
+
+        async def hung(obj, timeout=10.0):
+            self.assertLessEqual(timeout, 2.0)
+            return await real(obj, timeout)
+        self.bt._ask = hung
+        st, j = await jcall(self.port, "GET", "/api/bluetooth")
+        self.assertEqual(st, 200)
 
     async def test_btd_not_running_is_bluetooth_off(self):
         self.btd.close()

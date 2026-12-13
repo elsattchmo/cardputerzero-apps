@@ -1,0 +1,3 @@
+# jumpboxd (group jumpbox) may soft-block Bluetooth ("radio bt off"): the bluetooth rfkill node can appear after
+# jumpboxd starts (UART attach at boot), too late for the tmpfiles rule in jumpbox-cpufreq.conf
+ACTION=="add", SUBSYSTEM=="rfkill", ATTR{type}=="bluetooth", RUN+="/bin/chgrp jumpbox /sys%p/soft", RUN+="/bin/chmod 0664 /sys%p/soft"

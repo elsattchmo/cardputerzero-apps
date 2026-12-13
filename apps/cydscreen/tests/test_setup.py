@@ -61,6 +61,11 @@ class Setup(unittest.TestCase):
         self.assertEqual(len(s["help"]), 4)
         self.assertEqual(s["group"], "Connection")
         self.assertEqual(len(s["help"]), len(s["choices"]))
+        for k in ("wifi_radio", "bt_radio"):   # 0.26.0: a CYD ignores them; the help says so
+            self.assertEqual(len(cz.SCHEMA[k]["help"]), 2)
+            self.assertIn("CYD ignores", cz.SCHEMA[k]["help"][1])
+        self.assertEqual(len(cz.SCHEMA["sd_mode"]["help"]), 3)   # 0.26.4: board, cp0, off
+        self.assertIn("CYD ignores", cz.SCHEMA["sd_mode"]["help"][2])
         for k in ("link", "grove_power", "wifi"):
             self.assertNotIn(k, cz.SCHEMA)
         self.assertIn("setup", cz.RELINK)
@@ -526,7 +531,7 @@ class GroveWifi(unittest.TestCase):
         def request(*a, **kw):
             raise cz.LinkError("no reply")
         self.svc.ctl.used_at = time.monotonic()   # wakes it on the first pass
-        self.svc.sleep(Gone(), types.SimpleNamespace(request=request), "wifi")
+        self.svc.sleep(Gone(), types.SimpleNamespace(request=request, parser=cz.Parser()), "wifi")
         self.assertEqual(self.svc.status["state"], "asleep")
 
 

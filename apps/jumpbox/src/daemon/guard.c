@@ -14,7 +14,12 @@ const fw_zone_t fw_zones[FW_NZONES] = {
     [FW_ETH] = { "eth", { "eth0", "eth0.*" } },          /* the gear/OT side: the port and its VLANs */
     [FW_HOTSPOT] = { "hotspot", { "ap0" } },
     [FW_TAILSCALE] = { "tailscale", { "tailscale0" } },
-    [FW_BLUETOOTH] = { "bluetooth", { "pan0", "bnep*" } },   /* PAN clients: jbweb-btd's NAP bridge (bnep* unbridged) */
+    /* PAN clients: jbweb-btd's NAP bridge. Its bnep ports never reach input by their own name: a bridge port hands
+     * what is for cp0 up as the bridge (iifname pan0) */
+    [FW_BLUETOOTH] = { "bluetooth", { "pan0" } },
+    /* cp0 as the phone's client: a bnep* at input is unbridged, so cp0's own PANU link to the phone (phone_bt); wlan0
+     * only while fw_phone_wlan, else it stays Wi-Fi */
+    [FW_PHONE] = { "phone", { "bnep*", "wlan0" } },
     [FW_OTHER] = { "other", { NULL } },
 };
 
@@ -59,6 +64,10 @@ static const fw_rule_t own_rows[] = {
     { FW_BLUETOOTH, "ftp-data", "tcp", "50000-50009", FW_FTP, 0 },
     { FW_BLUETOOTH, "dhcp", "udp", "67", FW_OPEN, 0 },
     { FW_BLUETOOTH, "mdns", "udp", "5353", FW_OPEN, 0 },
+    { FW_PHONE, "ssh", "tcp", "22", FW_LIMITED, 1 },   /* the phone (its hotspot or Bluetooth tethering): its web too */
+    { FW_PHONE, "jbweb", "tcp", "8780", FW_OPEN, 1 },
+    { FW_PHONE, "jbweb-tls", "tcp", "8443", FW_OPEN, 1 },
+    { FW_PHONE, "mdns", "udp", "5353", FW_OPEN, 0 },
     { FW_OTHER, "ssh", "tcp", "22", FW_LIMITED, 0 },
     { FW_OTHER, "tailscale-wg", "udp", NULL, FW_OPEN, 0 },
 };
@@ -84,6 +93,14 @@ void fw_rules_build(void)
 static const char *const set_of[] = { [FW_FTP] = "ftp", [FW_FTP_TS] = "ftp_ts", [FW_USBIP] = "usbip" };
 
 fw_policy_t fw_policy = { .next_id = 1 };   /* the switches' defaults: set as they register */
+int fw_phone_wlan;
+
+/* zone z's k-th interface pattern now, NULL none: wlan0 is the phone zone's while fw_phone_wlan, else Wi-Fi's */
+static const char *zone_if(int z, int k)
+{
+    const char *f = fw_zones[z].ifaces[k];
+    return f && !strcmp(f, "wlan0") && (z == FW_PHONE) != (fw_phone_wlan != 0) ? NULL : f;
+}
 
 int fw_zone_find(const char *name)
 {
@@ -96,14 +113,14 @@ int fw_zone_of_iface(const char *ifname)
 {
     if (!strcmp(ifname, "lo")) return -1;
     for (int z = 0; z < FW_NZONES; z++)
-        for (int k = 0; k < 3 && fw_zones[z].ifaces[k]; k++)
-            if (!fnmatch(fw_zones[z].ifaces[k], ifname, 0)) return z;
+        for (int k = 0; k < 3; k++)
+            if (zone_if(z, k) && !fnmatch(zone_if(z, k), ifname, 0)) return z;
     return FW_OTHER;
 }
 
 const char *fw_zone_label(int z)
 {
-    static const char *const l[FW_NZONES] = { "Wi-Fi", "Ethernet", "the hotspot", "Tailscale", "Bluetooth", "another interface" };
+    static const char *const l[FW_NZONES] = { "Wi-Fi", "Ethernet", "the hotspot", "Tailscale", "Bluetooth", "the phone", "another interface" };
     return z >= 0 && z < FW_NZONES ? l[z] : "?";
 }
 
@@ -511,8 +528,8 @@ int fw_guard_ruleset(char *buf, size_t n)
     fw_put(&o, "\tchain input {\n\t\ttype filter hook input priority filter; policy accept;\n"
             "\t\tiif \"lo\" accept\n\t\tct state established,related accept\n\t\tct state invalid drop\n");
     for (int z = 0; z < FW_NZONES; z++)
-        for (int k = 0; k < 3 && fw_zones[z].ifaces[k]; k++)
-            fw_put(&o, "\t\tiifname \"%s\" jump z_%s\n", fw_zones[z].ifaces[k], fw_zones[z].name);
+        for (int k = 0; k < 3; k++)
+            if (zone_if(z, k)) fw_put(&o, "\t\tiifname \"%s\" jump z_%s\n", zone_if(z, k), fw_zones[z].name);
     fw_put(&o, "\t\tjump z_other\n\t}\n}\n");
     return o.over ? -1 : (int)o.len;
 }
@@ -745,8 +762,10 @@ int fw_status_format(const fw_state_t *s, const fw_nft_t *nft, const fw_log_t *l
         s->reverted, s->ftp_left, s->ftp_ts, s->usbip);
     for (int z = 0; z < FW_NZONES; z++) {
         fw_put(&o, "%s%s/", z ? "," : "", fw_zones[z].name);
-        if (!fw_zones[z].ifaces[0]) fw_put(&o, "*");
-        for (int k = 0; k < 3 && fw_zones[z].ifaces[k]; k++) fw_put(&o, "%s%s", k ? "+" : "", fw_zones[z].ifaces[k]);
+        int any = 0;
+        for (int k = 0; k < 3; k++)
+            if (zone_if(z, k)) fw_put(&o, "%s%s", any++ ? "+" : "", zone_if(z, k));
+        if (!any) fw_put(&o, z == FW_OTHER ? "*" : "-");   /* -: none now (Wi-Fi while wlan0 is the phone's) */
     }
     fw_put(&o, " rules=");
     for (int i = 0; i < fw_nrules; i++) {

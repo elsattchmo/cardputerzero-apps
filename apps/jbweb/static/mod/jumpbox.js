@@ -120,7 +120,33 @@ jbw.page("jumpbox", (root) => {
   const TS_W = { Running: "Connected", Reachable: "Connected (login server blocked here)", Starting: "Starting", NeedsLogin: "Needs login", Stopped: "Stopped", NoState: "Not set up", failed: "Not connecting", missing: "Not installed" };
   const wStat = h("p", { role: "status", text: "Checking…" }), wTs = h("p", { class: "muted" }), wNote = h("p", { class: "note", hidden: "" });
   const wList = h("div", { class: "list" }), wAdd = h("div", { class: "sect" }), wOffer = h("div", { class: "sect" });
-  let wSeq = 0, wf = null, wErr = "", wTimer = 0, wKey = "", scan = null, pick = null, offer = null;
+  // the radio switch (status wifi_radio; absent on an older jumpboxd = on) and the Preferred networks header: master Auto-join + its state line
+  const S = () => Object.assign({}, jbw.status(), st), radioOn = () => S().wifi_radio !== 0;
+  const rSw = h("input", { type: "checkbox", role: "switch", "aria-label": "Wi-Fi" }), rOff = h("div", { class: "sect", hidden: "" });
+  const turnOn = ui.btn("Turn on", "primary");
+  const setRadio = async (on) => {
+    const r = await wApi("radio", { radio: "wifi", on });
+    if (r.ok) { st.wifi_radio = on ? 1 : 0; if (r.j.note) ui.toast(r.j.note); load(); wLoad(); } else ui.toast(ui.errText(r), "bad");
+    return r;
+  };
+  ui.action(turnOn, () => setRadio(true), { busy: "Turning on…", done: "Wi-Fi on" });
+  rSw.addEventListener("change", async () => {
+    const on = rSw.checked, risk = on ? null : jbw.words.radioRisk("wifi", S());
+    rSw.disabled = true;
+    const go = !risk || await ui.confirm(risk.text, { ok: "Turn Wi-Fi off", danger: true });
+    if (!go || !(await setRadio(on)).ok) rSw.checked = !on;
+    rSw.disabled = false;
+  });
+  const ajSw = h("input", { type: "checkbox", role: "switch", "aria-label": "Auto-join preferred networks" }), ajLine = h("span", { class: "s muted" });
+  const ajRow = h("div", { class: "li", hidden: "" }, h("label", { class: "grow" }, ajSw, " Auto-join preferred networks"), ajLine);
+  ajSw.addEventListener("change", async () => {
+    ajSw.disabled = true;
+    const r = await wApi("autojoin", { wifi: ajSw.checked });
+    if (r.ok) aj = r.j; else ui.toast(ui.errText(r), "bad");
+    ajSw.disabled = false; wKey = ""; drawW();
+  });
+  const wOn = h("div", {});   // everything that needs the radio on
+  let aj = null, wSeq = 0, wf = null, wErr = "", wTimer = 0, wKey = "", scan = null, pick = null, offer = null;
   const wBusy = () => !!wf && (wf.step !== "idle" || wf.state === "connecting");
   const none = (v) => (v && v !== "-" ? v : "");
   const sigText = (n) => (n < 0 ? "not in range" : n + "%");
@@ -143,10 +169,12 @@ jbw.page("jumpbox", (root) => {
 
   function drawW() {
     const saved = wf ? wf.nets : [];
-    const rows = saved.map((n) => [n.ssid, none(n.via), sigText(n.signal), ago(n.age)]);
-    const key = JSON.stringify([wf && [wf.state, wf.ssid, wf.signal, wf.step, wf.to, wf.via, wf.note, wf.ts], rows, wErr, offer]);
+    const rows = saved.map((n) => [n.ssid, none(n.via), sigText(n.signal), ago(n.age), n.prio, n.auto]);
+    const key = JSON.stringify([wf && [wf.state, wf.ssid, wf.signal, wf.step, wf.to, wf.via, wf.note, wf.ts], rows, wErr, offer, radioOn(), aj]);
     if (key === wKey) return;
     wKey = key;
+    rSw.checked = radioOn(); wOn.hidden = !radioOn(); rOff.hidden = radioOn();
+    if (!radioOn()) { wList.replaceChildren(); wOffer.replaceChildren(); return; }
     if (!wf) {
       wStat.textContent = wErr || "Checking…"; wTs.textContent = ""; wNote.hidden = true; wList.replaceChildren(); wOffer.replaceChildren();
       return;
@@ -157,7 +185,24 @@ jbw.page("jumpbox", (root) => {
     wTs.textContent = wf.ts ? "Tailscale: " + (TS_W[wf.ts.state] || wf.ts.state) : "";
     wNote.hidden = !wf.note;
     wNote.textContent = wf.note || "";
-    wList.replaceChildren(...saved.map((n) => {
+    ajRow.hidden = !aj;
+    if (aj) {
+      ajSw.checked = aj.wifi.on;
+      const s = aj.wifi.state, orderNote = aj.wifi.order_set ? "" : "No order set: NetworkManager's own choice";
+      ajLine.textContent = jbw.words.ajState(s, aj.wifi.name, "Wi-Fi");
+      if (!aj.wifi.order_set && ["idle", "joining", "waiting"].includes(s)) ajLine.textContent += " · " + orderNote;
+    }
+    const ordered = saved.slice().sort((a, b) => (b.prio || 0) - (a.prio || 0)), hs = aj ? aj.wifi.hotspot : "", movable = ordered.filter((n) => n.ssid !== hs).map((n) => n.ssid);
+    const move = (n, by) => {
+      const i = movable.indexOf(n.ssid), list = movable.slice();
+      [list[i], list[i + by]] = [list[i + by], list[i]];
+      const b = ui.btn(by < 0 ? "↑" : "↓", "icon");
+      b.setAttribute("aria-label", "Move " + n.ssid + (by < 0 ? " up" : " down"));
+      b.disabled = wBusy() || !movable[i + by];
+      ui.action(b, () => wApi("wifi-order", { ssids: list }).then(wDone), { busy: "Saving…" });
+      return b;
+    };
+    wList.replaceChildren(...ordered.map((n) => {
       const on = wf.state === "up" && wf.ssid === n.ssid, via = none(n.via);
       const con = ui.btn("Connect"), fg = ui.btn("Forget", "danger");
       const sel = h("select", { "aria-label": "Via for " + n.ssid }, h("option", { value: "", text: "No via" }),
@@ -167,14 +212,22 @@ jbw.page("jumpbox", (root) => {
         sel.disabled = true;
         const r = await wApi("wifi-via", { ssid: n.ssid, via: sel.value });
         ui.toast(r.ok ? (sel.value ? n.ssid + " now joins via " + sel.value : n.ssid + " joins directly") : ui.errText(r), r.ok ? "ok" : "bad");
-        wLoad();
+        wKey = ""; wLoad();   // the same list would not redraw: a failed change must rebuild the row
       });
       ui.action(con, () => wApi("wifi-connect", { ssid: n.ssid }).then(wDone), { busy: "Connecting…", done: "Connecting to " + n.ssid + "…", confirm: () => dropWarn(n.ssid), ok: "Connect" });
       ui.action(fg, () => wApi("wifi-forget", { ssid: n.ssid }).then(wDone), { busy: "Forgetting…", done: n.ssid + " forgotten", confirm: () => forgetAsk(n.ssid), ok: "Forget", danger: true });
       con.disabled = on || wBusy(); fg.disabled = wBusy(); sel.disabled = wBusy();
+      const au = h("input", { type: "checkbox", role: "switch", "aria-label": "Auto-join " + n.ssid });
+      au.checked = n.auto !== false; au.disabled = !!via || wBusy();
+      au.addEventListener("change", async () => {
+        au.disabled = true;
+        const r = await wApi("wifi-auto", { ssid: n.ssid, on: au.checked });
+        if (!r.ok) { ui.toast(ui.errText(r), "bad"); au.checked = !au.checked; }
+        wKey = ""; wLoad();
+      });
       return h("div", { class: "li" }, h("div", { class: "grow" }, h("span", { class: "t", text: n.ssid + (on ? " (connected)" : "") }),
-        h("span", { class: "s muted", text: [sigText(n.signal), ago(n.age), via ? "goes via " + via : ""].filter(Boolean).join(" · ") })),
-      h("div", { class: "btns" }, con, sel, fg));
+        h("span", { class: "s muted", text: [sigText(n.signal), ago(n.age), via ? "goes via " + via : "", n.ssid === hs ? "placed by Uplink order" : "", via ? "joins through " + via + ": connect by hand" : ""].filter(Boolean).join(" · ") })),
+      h("div", { class: "btns" }, n.ssid === hs ? null : move(n, -1), n.ssid === hs ? null : move(n, 1), h("label", {}, au, " Auto-join"), con, sel, fg));
     }));
     if (!saved.length) wList.append(h("p", { class: "muted", text: "No saved networks yet." }));
     drawOffer();
@@ -233,8 +286,9 @@ jbw.page("jumpbox", (root) => {
 
   async function wLoad() {
     clearTimeout(wTimer);
-    const seq = ++wSeq, r = document.visibilityState === "hidden" ? null : await wApi("wifi-state");
+    const seq = ++wSeq, hid = document.visibilityState === "hidden", [r, a] = hid ? [null] : await Promise.all([wApi("wifi-state"), wApi("autojoin")]);
     if (r && seq === wSeq) { // an older answer that arrives late is dropped
+      aj = a.ok ? a.j : null;
       wf = r.ok ? r.j : null; wErr = r.ok ? "" : ui.errText(r); drawW();
     }
     if (!wDead) wTimer = setTimeout(wLoad, wBusy() || (offer && !(wf && wf.nets.some((n) => n.ssid === offer))) ? 1500 : 4000);
@@ -242,17 +296,63 @@ jbw.page("jumpbox", (root) => {
   let wDead = false;
   drawAdd();
 
+  // ---- the CardputerZero screen's tabs: order and show/hide (jumpboxd's "tabs"); Connect first, Settings always shown ----
+  const TABS = { conn: "Connect", status: "Status", ports: "Ports", wifi: "Wi-Fi", ts: "Tailscale", join: "Join", vlans: "VLANs", cyd: "CYD", settings: "Settings", mesh: "Mesh" };
+  const tList = h("div", { class: "list" }, h("p", { class: "muted", text: "Loading…" }));
+  let tabs = [];   // [{id, on}], conn first
+  function drawTabs() {
+    tList.replaceChildren(...tabs.map((t, i) => {
+      const fixed = t.id === "conn" || t.id === "settings", name = TABS[t.id];
+      const cb = h("input", { type: "checkbox", "aria-label": "Show " + name });
+      cb.checked = t.on; cb.disabled = fixed;
+      cb.addEventListener("change", () => { t.on = cb.checked; });
+      const arrow = (by) => {
+        const b = ui.btn(by < 0 ? "↑" : "↓", "icon", () => { [tabs[i], tabs[i + by]] = [tabs[i + by], tabs[i]]; drawTabs(); });
+        b.setAttribute("aria-label", "Move " + name + (by < 0 ? " up" : " down"));
+        b.disabled = t.id === "conn" || !tabs[i + by] || tabs[i + by].id === "conn";
+        return b;
+      };
+      return ui.li({ title: name, end: h("span", { class: "btns" }, cb, arrow(-1), arrow(1)) });
+    }));
+  }
+  function setTabs(saved) {
+    const m = jbw.modules().find((x) => x.id === "cyd");
+    // cyd: as the screen app has it, cydscreen installed (/run/cydscreen, made at boot), running or not
+    const here = (id) => (id === "mesh" ? jbw.edition === "private" : id === "cyd" ? !!(m && m.status && (m.status.running || m.status.installed)) : true);
+    const all = Object.keys(TABS).filter(here);
+    saved = saved.filter((id) => TABS[id]);   // [] (jumpboxd's "-", unset): every tab here, in the default order
+    tabs = !saved.length ? all.map((id) => ({ id, on: true }))
+      : saved.map((id) => ({ id, on: true })).concat(all.filter((id) => !saved.includes(id)).map((id) => ({ id, on: id === "conn" || id === "settings" })));
+    drawTabs();
+  }
+  const tSave = ui.btn("Save tabs", "primary");
+  ui.action(tSave, async () => {
+    const list = tabs.filter((t) => t.on).map((t) => t.id);   // exact: jumpboxd shows just these
+    const r = await api("/api/m/jumpbox/tabs", { tabs: list });
+    if (r.ok) setTabs(r.j.tabs);
+    return r;
+  }, { busy: "Saving…", done: "Screen tabs saved" });
+  (async () => {
+    const r = await api("/api/m/jumpbox/tabs", {});
+    if (r.ok) setTabs(r.j.tabs); else tList.replaceChildren(h("p", { class: "muted", text: ui.errText(r) }));   // e.g. an older jumpboxd without tabs
+  })();
+
   async function load() {
     const r = await api("/api/m/jumpbox/status");
     st = r.ok ? r.j : { service: "down", text: "JumpBox is not reachable." };
     render(); syncVia();
   }
   const off = jbw.on("jumpbox", (e) => { st = JSON.parse(e.data); render(); syncVia(); });
+  rOff.append(h("p", { text: "Wi-Fi is off" }), h("div", { class: "btns" }, turnOn));
+  wOn.append(wStat, wTs, wNote, h("h3", { text: "Preferred networks" }), ajRow, wList, h("h3", { text: "Add a network" }), wAdd, wOffer);
+  let wCard;
   root.append(ui.head({ title: "JumpBox", sub: "Hotspot, VLAN profiles, QR join & Reach",
     acts: [ui.iconBtn("sliders", "JumpBox settings", () => ui.settingsSheet("jumpbox", "JumpBox", { onSaved: load }))] }),
   bar, note, ui.tiles(tSsid, tClients, tWifi, tTs),
-  ui.cols(ui.card("cp0's Wi-Fi", wStat, wTs, wNote, wList, h("h3", { text: "Add a network" }), wAdd, wOffer), ui.card("Clients", clients), ui.card("VLAN profiles", profs), jbw.modules().some((m) => m.id === "reach" && m.enabled) ? ui.card("Reach (Ping / Trace)", rForm) : null,
-    ui.card("Add profile", addForm()), ui.card("Join by QR", h("p", { class: "muted", text: "Phones scan this to join the hotspot." }), qrBtn, wifi)));
+  ui.cols(wCard = ui.card("cp0's Wi-Fi", h("div", { class: "li" }, h("label", { class: "grow" }, rSw, " Wi-Fi")), rOff, wOn), ui.card("Clients", clients), ui.card("VLAN profiles", profs), jbw.modules().some((m) => m.id === "reach" && m.enabled) ? ui.card("Reach (Ping / Trace)", rForm) : null,
+    ui.card("Add profile", addForm()), ui.card("Join by QR", h("p", { class: "muted", text: "Phones scan this to join the hotspot." }), qrBtn, wifi),
+    ui.card("Screen tabs", h("p", { class: "muted", text: "The tabs on cp0's screen, in this order. Connect stays first; Settings is always shown." }), tList, h("div", { class: "btns" }, tSave))));
+  if (jbw.want === "jumpbox:wifi") { delete jbw.want; if (wCard.scrollIntoView) wCard.scrollIntoView(); }   // Home's Wi-Fi tile
   load();
   wLoad();
   return () => { rDead = true; wDead = true; clearTimeout(wTimer); off(); };

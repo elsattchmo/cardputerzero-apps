@@ -23,7 +23,9 @@ install -D -m 0644 "$HERE/host/cydvideo.py" "$STAGE/usr/lib/cydscreen/cydvideo.p
 install -D -m 0644 "$HERE/host/cydbar.py" "$STAGE/usr/lib/cydscreen/cydbar.py"
 install -D -m 0644 "$HERE/host/cydtop.py" "$STAGE/usr/lib/cydscreen/cydtop.py"
 install -D -m 0644 "$HERE/host/cydhome.py" "$STAGE/usr/lib/cydscreen/cydhome.py"
+install -D -m 0644 "$HERE/host/cydbig.py" "$STAGE/usr/lib/cydscreen/cydbig.py"
 install -D -m 0644 "$HERE/host/cydmaze.py" "$STAGE/usr/lib/cydscreen/cydmaze.py"
+install -D -m 0644 "$HERE/host/cydcast.py" "$STAGE/usr/lib/cydscreen/cydcast.py"
 install -D -m 0644 "$HERE/packaging/cydscreen.service" "$STAGE/usr/lib/systemd/user/cydscreen.service"
 install -D -m 0644 "$HERE/packaging/cydscreen.tmpfiles" "$STAGE/usr/lib/tmpfiles.d/cydscreen.conf"   # the service's app.sock
 # two screens: the slot helper (0750 here; postinst makes it 4750 root:cydnet once the group exists), our launcher, the
@@ -39,6 +41,7 @@ rm "$STAGE/cydscreen-vfb-build.tmp"
 install -D -m 0755 "$HERE/packaging/cydscreen-vfb.kernel-hook" "$STAGE/etc/kernel/postinst.d/cydscreen-vfb"
 # the same hook when the headers arrive after the kernel image (apt does not order them)
 install -D -m 0755 "$HERE/packaging/cydscreen-vfb.kernel-hook" "$STAGE/etc/kernel/header_postinst.d/cydscreen-vfb"
+install -D -m 0644 "$HERE/packaging/60-cydscreen-p4.rules" "$STAGE/usr/lib/udev/rules.d/60-cydscreen-p4.rules"   # the P4 board's bulk interface
 install -D -m 0644 "$HERE/packaging/cydscreen-top.tmpfiles" "$STAGE/usr/lib/tmpfiles.d/cydscreen-top.conf"
 install -D -m 0644 "$HERE/README.md" "$STAGE/usr/share/doc/cydscreen/README.md"
 install -D -m 0644 "$HERE/packaging/copyright" "$STAGE/usr/share/doc/cydscreen/copyright"
@@ -52,6 +55,12 @@ for b in cyd2usb cyd2usb-ili cyd; do
     install -D -m 0644 "$FW/$b/$f" "$STAGE/usr/share/cydscreen/firmware/$b/$f"
   done
 done
+# the ESP32-P4 board (hardware/jc4880p443/firmware/tools/stage.sh puts it in firmware-bin/p4): its own line and VERSION
+if [ -s "$FW/p4/VERSION" ]; then
+  for f in VERSION bootloader.bin partition-table.bin ota_data_initial.bin firmware.bin; do
+    install -D -m 0644 "$FW/p4/$f" "$STAGE/usr/share/cydscreen/firmware/p4/$f"
+  done
+fi
 
 mkdir -p "$STAGE/DEBIAN"
 cat > "$STAGE/DEBIAN/control" <<EOF
@@ -59,7 +68,7 @@ Package: cydscreen
 Version: $VERSION
 Architecture: arm64
 Maintainer: elsattchmo <noreply@example.invalid>
-Depends: libc6, python3, linux-headers-rpi-v8 | linux-headers-rpi-2712, make, gcc
+Depends: libc6, python3, linux-headers-rpi-v8 | linux-headers-rpi-2712, make, gcc, python3-cairo, fonts-dejavu-core, libusb-1.0-0
 Recommends: python3-pil, python3-numpy, esptool, ffmpeg
 Section: misc
 Priority: optional
@@ -92,6 +101,8 @@ systemd-tmpfiles --create cydscreen.conf cydscreen-top.conf || true   # /run/cyd
 # with the wrong group.
 chgrp cydnet /usr/lib/cydscreen/cpzs-slot
 chmod 4750 /usr/lib/cydscreen/cpzs-slot
+# the P4 board's USB bulk interface: group plugdev (pi is in it) may open it, also if it is plugged in now
+udevadm control --reload-rules && udevadm trigger --subsystem-match=usb --attr-match=idVendor=303a || true
 # the virtual screen: built for the running kernel (the kernel hook does later ones); a failure only warns
 /usr/lib/cydscreen/cydscreen-vfb-build "$(uname -r)" || echo "cydscreen: warning: could not build the virtual screen; Apps mode will say it isn't available" >&2
 unload_vfb() {   # up to 5 s for the slot's last fd to close; still in use -> the old build stays until reboot

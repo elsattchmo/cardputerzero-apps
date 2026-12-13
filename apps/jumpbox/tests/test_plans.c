@@ -135,7 +135,7 @@ static void test_nft_ruleset(void)
     jb_settings_t s;
     settings(&s);
     char r[4096];
-    CHECK(jb_nft_ruleset(&s, "eth0", "wlan0", "eth0", vlans, 2, r, sizeof r) > 0);
+    CHECK(jb_nft_ruleset(&s, "eth0", "wlan0", (const char *[]){"eth0"}, 1, vlans, 2, r, sizeof r) > 0);
     CHECK(!strncmp(r, "table inet jumpbox\ndelete table inet jumpbox\ntable inet jumpbox {\n", 64));
     CHECK(!strstr(r, "policy drop"));   /* a drop policy would also drop other tables' forwarding */
     CHECK(strstr(r, "oifname \"eth0.20\" masquerade") != NULL);
@@ -162,23 +162,23 @@ static void test_nft_ruleset(void)
     CHECK(!strcmp(r + strlen(r) - 5, "\t}\n}\n"));
 
     s.internet_passthrough = 0;
-    CHECK(jb_nft_ruleset(&s, "eth0", "wlan0", "eth0", vlans, 2, r, sizeof r) > 0);
+    CHECK(jb_nft_ruleset(&s, "eth0", "wlan0", (const char *[]){"eth0"}, 1, vlans, 2, r, sizeof r) > 0);
     CHECK(!strstr(r, "oifname \"eth0\" masquerade"));
     CHECK(!strstr(r, "oifname \"eth0\" accept"));
     CHECK(strstr(r, "oifname \"eth0.20\" masquerade") != NULL);
     /* NM's shared mode forwards+NATs on its own: hotspot -> eth0/wlan0 must be dropped explicitly */
     CHECK(strstr(r, "iifname \"ap0\" oifname != { \"eth0.20\", \"eth0.30\" } drop\n") != NULL);
     CHECK(!strstr(r, "hook input"));   /* regardless */
-    CHECK(jb_nft_ruleset(&s, "eth0", "wlan0", "eth0", vlans, 2, r, 64) == -1);   /* too small */
+    CHECK(jb_nft_ruleset(&s, "eth0", "wlan0", (const char *[]){"eth0"}, 1, vlans, 2, r, 64) == -1);   /* too small */
     static const char *const evil[] = { "eth0\" accept" };
-    CHECK(jb_nft_ruleset(&s, "eth0", "wlan0", "eth0", evil, 1, r, sizeof r) == -1);
+    CHECK(jb_nft_ruleset(&s, "eth0", "wlan0", (const char *[]){"eth0"}, 1, evil, 1, r, sizeof r) == -1);
 
     /* no VLANs, no uplink: the hotspot reaches nothing */
-    CHECK(jb_nft_ruleset(&s, "eth0", "wlan0", NULL, NULL, 0, r, sizeof r) > 0);
+    CHECK(jb_nft_ruleset(&s, "eth0", "wlan0", NULL, 0, NULL, 0, r, sizeof r) > 0);
     CHECK(strstr(r, "\t\tiifname \"ap0\" drop\n") != NULL);
     CHECK(strstr(r, "\t\tiifname { \"eth0\", \"wlan0\" } ct state new drop\n") != NULL);   /* forward */
     strcpy(s.subnet, "10.77.0.0/24 x");
-    CHECK(jb_nft_ruleset(&s, "eth0", "wlan0", NULL, NULL, 0, r, sizeof r) == -1);   /* subnet goes in the text */
+    CHECK(jb_nft_ruleset(&s, "eth0", "wlan0", NULL, 0, NULL, 0, r, sizeof r) == -1);   /* subnet goes in the text */
 }
 
 static void test_nft_uplink_wifi(void)
@@ -186,12 +186,37 @@ static void test_nft_uplink_wifi(void)
     jb_settings_t s;
     settings(&s);
     char r[4096];
-    CHECK(jb_nft_ruleset(&s, "eth0", "wlan0", "wlan0", vlans, 2, r, sizeof r) > 0);
+    CHECK(jb_nft_ruleset(&s, "eth0", "wlan0", (const char *[]){"wlan0"}, 1, vlans, 2, r, sizeof r) > 0);
     CHECK(strstr(r, "ip saddr 10.77.0.0/24 oifname \"wlan0\" masquerade") != NULL);
-    CHECK(strstr(r, "\t\tiifname { \"eth0.20\", \"eth0.30\", \"eth0\", \"wlan0\" } ct state new drop\n") != NULL);
+    CHECK(strstr(r, "\t\tiifname { \"eth0.20\", \"eth0.30\", \"wlan0\", \"eth0\" } ct state new drop\n") != NULL);
     CHECK(strstr(r, "iifname \"ap0\" oifname \"wlan0\" accept") != NULL);
     CHECK(strstr(r, "iifname \"ap0\" oifname != { \"eth0.20\", \"eth0.30\", \"wlan0\" } drop\n") != NULL);
     CHECK(!strstr(r, "oifname \"eth0\" accept") && !strstr(r, "oifname \"eth0\" masquerade"));
+}
+
+/* every uplink that is up gets NAT: the default route (NetworkManager's metric) may pick one the order didn't */
+static void test_nft_every_up_uplink(void)
+{
+    jb_settings_t s;
+    settings(&s);
+    char r[4096];
+    CHECK(jb_nft_ruleset(&s, "eth0", "wlan0", (const char *[]){"bnep0", "wlan0", "eth0"}, 3, vlans, 2, r, sizeof r) > 0);
+    for (int i = 0; i < 3; i++) {
+        char m[96], a[64];
+        const char *d = i == 0 ? "bnep0" : i == 1 ? "wlan0" : "eth0";
+        snprintf(m, sizeof m, "\t\tip saddr 10.77.0.0/24 oifname \"%s\" masquerade\n", d);
+        snprintf(a, sizeof a, "\t\tiifname \"ap0\" oifname \"%s\" accept\n", d);
+        CHECK(strstr(r, m) != NULL && strstr(r, a) != NULL);
+    }
+    CHECK(strstr(r, "iifname \"ap0\" oifname != { \"eth0.20\", \"eth0.30\", \"bnep0\", \"wlan0\", \"eth0\" } drop\n") != NULL);
+    /* nothing new forwarded in from any uplink: the phone-bt tether too, whatever its number; pan0 untouched */
+    CHECK(strstr(r, "\t\tiifname { \"eth0.20\", \"eth0.30\", \"bnep0\", \"wlan0\", \"eth0\" } ct state new drop\n") != NULL);
+    CHECK(strstr(r, "\t\tiifname \"bnep*\" ct state new drop\n") != NULL && !strstr(r, "pan0"));
+    s.internet_passthrough = 0;   /* no NAT on any of them, and nothing forwarded to them; new inbound still dropped */
+    CHECK(jb_nft_ruleset(&s, "eth0", "wlan0", (const char *[]){"bnep0", "wlan0"}, 2, vlans, 2, r, sizeof r) > 0);
+    CHECK(!strstr(r, "oifname \"bnep0\"") && !strstr(r, "oifname \"wlan0\""));
+    CHECK(strstr(r, "\t\tiifname { \"eth0.20\", \"eth0.30\", \"bnep0\", \"wlan0\", \"eth0\" } ct state new drop\n") != NULL);
+    CHECK(jb_nft_ruleset(&s, "eth0", "wlan0", (const char *[]){"a", "b", "c", "d", "e"}, 5, vlans, 2, r, sizeof r) == -1);
 }
 
 /* nft takes the plan table, with VLANs and an uplink, and bare (jbweb/usbipd ports are the guard's now) */
@@ -200,11 +225,11 @@ static void test_nft_check(void)
     jb_settings_t s;
     settings(&s);
     char r[4096], path[128], cmd[200];
-    CHECK(jb_nft_ruleset(&s, "eth0", "wlan0", "eth0", vlans, 2, r, sizeof r) > 0);
+    CHECK(jb_nft_ruleset(&s, "eth0", "wlan0", (const char *[]){"eth0"}, 1, vlans, 2, r, sizeof r) > 0);
     if (access("/usr/sbin/nft", X_OK) || geteuid()) { printf("skip: nft -c (needs nft and root)\n"); return; }
     snprintf(path, sizeof path, "%s/rules.nft", dir);
     for (int k = 0; k < 2; k++) {   /* with VLANs and an uplink, and bare */
-        if (k) CHECK(jb_nft_ruleset(&s, "eth0", "wlan0", NULL, NULL, 0, r, sizeof r) > 0);
+        if (k) CHECK(jb_nft_ruleset(&s, "eth0", "wlan0", NULL, 0, NULL, 0, r, sizeof r) > 0);
         FILE *f = fopen(path, "w");
         CHECK(f != NULL);
         if (!f) return;
@@ -283,7 +308,7 @@ static void test_plan_arp_ignore(void)
     CHECK_STR(line, "sysctl -w net.ipv4.conf.wlan0.arp_ignore=1");
     join(&st[0].undo, line, sizeof line);
     CHECK(st[0].undo_valid);
-    CHECK_STR(line, "sysctl -w net.ipv4.conf.wlan0.arp_ignore=0");
+    CHECK_STR(line, "sysctl -e -w net.ipv4.conf.wlan0.arp_ignore=0");
     CHECK(jb_plan_arp_ignore_on("eth0", st, 0) == -1);
     CHECK(jb_plan_arp_ignore_on("all", st, 16) == -1);   /* interfaces only */
     CHECK(jb_plan_arp_ignore_on("default", st, 16) == -1);
@@ -312,12 +337,12 @@ static void test_rejects(void)
         CHECK(jb_plan_ap_on(&s, bad[i], 6, st, 16) == -1);
         CHECK(jb_plan_uplink_on(bad[i], st, 16) == -1);
         CHECK(jb_plan_arp_ignore_on(bad[i], st, 16) == -1);
-        CHECK(jb_nft_ruleset(&s, "eth0", "wlan0", bad[i], vlans, 2, r, sizeof r) == -1);
-        CHECK(jb_nft_ruleset(&s, "eth0", bad[i], "eth0", vlans, 2, r, sizeof r) == -1);
-        CHECK(jb_nft_ruleset(&s, bad[i], "wlan0", "eth0", vlans, 2, r, sizeof r) == -1);
+        CHECK(jb_nft_ruleset(&s, "eth0", "wlan0", (const char *[]){bad[i]}, 1, vlans, 2, r, sizeof r) == -1);
+        CHECK(jb_nft_ruleset(&s, "eth0", bad[i], (const char *[]){"eth0"}, 1, vlans, 2, r, sizeof r) == -1);
+        CHECK(jb_nft_ruleset(&s, bad[i], "wlan0", (const char *[]){"eth0"}, 1, vlans, 2, r, sizeof r) == -1);
     }
-    CHECK(jb_nft_ruleset(&s, NULL, "wlan0", "eth0", vlans, 2, r, sizeof r) == -1);   /* wired/station required */
-    CHECK(jb_nft_ruleset(&s, "eth0", NULL, "eth0", vlans, 2, r, sizeof r) == -1);
+    CHECK(jb_nft_ruleset(&s, NULL, "wlan0", (const char *[]){"eth0"}, 1, vlans, 2, r, sizeof r) == -1);   /* wired/station required */
+    CHECK(jb_nft_ruleset(&s, "eth0", NULL, (const char *[]){"eth0"}, 1, vlans, 2, r, sizeof r) == -1);
     strcpy(s.psk, "short7");   /* WPA2: 8-63 */
     CHECK(jb_plan_ap_on(&s, "wlan0", 6, st, 16) == -1);
     memset(s.psk, 'a', 64);
@@ -360,7 +385,9 @@ static void test_undo_validator(void)
         }
     }
     CHECK(seen == 7);
-    CHECK(jb_undo_line_ok("sysctl -w net.ipv4.conf.wlan0.arp_ignore=0"));
+    CHECK(jb_undo_line_ok("sysctl -w net.ipv4.conf.wlan0.arp_ignore=0"));      /* a state file from before 0.8.5 */
+    CHECK(jb_undo_line_ok("sysctl -e -w net.ipv4.conf.eth0.arp_ignore=0"));   /* -e: eth0 gone in USB device mode is fine */
+    CHECK(!jb_undo_line_ok("sysctl -e -w net.ipv4.conf.all.arp_ignore=0"));
     static const char *const bad[] = {
         "iw dev wlan0 del", "nft flush ruleset", "nft delete table inet other", "sysctl -w net.ipv4.ip_forward=1",
         "ip netns exec x sh", "nmcli connection delete jumpbox-ap2", "iw dev ap0 del ", "",
@@ -412,6 +439,7 @@ int main(void)
     test_station_channel();
     test_nft_ruleset();
     test_nft_uplink_wifi();
+    test_nft_every_up_uplink();
     test_nft_check();
     test_undo_already_done();
     test_plan_nft_apply();

@@ -54,9 +54,10 @@ static void test_nm_parsers(void)
     CHECK_STR(w[0].uuid, "24015e53-2fb9-424d-8d20-023b87aae087");
     CHECK(w[0].stamp == 1795725365LL && w[0].autoconnect == 1 && w[0].signal == -1);
     CHECK(lk_nm_profiles("connection.id:preconfigured\nconnection.uuid:u1\nconnection.timestamp:0\n"
-                         "connection.autoconnect:no\n802-11-wireless.ssid:Cafe\\: Guest\n802-11-wireless.mode:\n", w, 4) == 1);
+                         "connection.autoconnect:no\nconnection.autoconnect-priority:-5\n802-11-wireless.ssid:Cafe\\: Guest\n"
+                         "802-11-wireless.mode:\n", w, 4) == 1);
     CHECK_STR(w[0].ssid, "Cafe: Guest");   /* the SSID, not the profile name, names it */
-    CHECK(w[0].autoconnect == 0 && w[0].stamp == 0);
+    CHECK(w[0].autoconnect == 0 && w[0].stamp == 0 && w[0].prio == -5);
 
     lk_scan_t s[8];
     int n = lk_nm_scan(" :Cafe Guest:40::11\n :Cafe Guest:60:WPA2:1\n ::30:WPA2:6\n :a\\:b:20:WPA1 WPA2:6\n", s, 8);
@@ -162,13 +163,33 @@ static void test_chain(void)
     CHECK(j && !strcmp(j, "Home") && c.step == CH_TARGET);
     CHECK(!lk_chain_step(&c, 4, 0, 0, W) && c.step == CH_IDLE);
     CHECK_STR(c.note, "Could not join Home");
+
+    /* no via, a back (auto-join's switch): a failed join goes back to where it was */
+    lk_chain_start(&c, "Van", "", "Home", 0, W);
+    snprintf(c.back, sizeof c.back, "Home");
+    j = lk_chain_step(&c, 0, -1, 0, W);
+    CHECK(j && !strcmp(j, "Van") && c.step == CH_TARGET);
+    j = lk_chain_step(&c, 4, 0, 0, W);
+    CHECK(j && !strcmp(j, "Home") && c.step == CH_BACK);
+    CHECK(!lk_chain_step(&c, 8, 1, 0, W) && c.step == CH_IDLE);
+    CHECK_STR(c.note, "Could not join Van: back on Home");
+    lk_chain_start(&c, "Van", "", "Home", 0, W);
+    snprintf(c.back, sizeof c.back, "Home");
+    lk_chain_step(&c, 0, -1, 0, W);
+    CHECK(!lk_chain_step(&c, 4, 1, 0, W) && c.step == CH_IDLE);   /* joined: no Tailscale wait without a via */
+    CHECK_STR(c.note, "Joined Van");
 }
 
 /* ---- the commands over a fake runner ---- */
 static char log_[8192];
 static int f_join_ok = 1, f_ts_online = 1, f_add_rc, f_peer, f_pong;   /* an online peer; it answers pings */
+static int f_ts_fix, f_serve, f_act_rc;   /* status from ts_status.json; serving; login/logout/set/serve's exit code */
+static int f_prefs_fail;                   /* `tailscale debug prefs` fails */
+static int f_act_pend;                     /* up/login/logout/set/serve keep running (with f_act_out) until their limit */
+static const char *f_act_out = "";
 static const char *f_ts_state = "Running", *f_health = "";
 static int n_nm, n_tsq;   /* spawns: nmcli, tailscale status */
+static int f_bt_prof;     /* NetworkManager has a connection named jumpbox-phone-bt */
 static char f_con[64] = "The Wifi";   /* wlan0's connection */
 
 static int fake_run(char *const argv[], char *out, size_t n)
@@ -182,19 +203,46 @@ static int fake_run(char *const argv[], char *out, size_t n)
     char all[512] = "";
     for (int i = 0; argv[i]; i++) snprintf(all + strlen(all), sizeof all - strlen(all), "%s ", argv[i]);
     if (!strcmp(argv[0], "@i2c")) { snprintf(out, n, "0x44 0x76\n"); return 0; }
+    if (f_ts_fix && strstr(all, "tailscale status")) { snprintf(out, n, "%s", fixture("ts_status.json")); return 0; }
+    if (strstr(all, "tailscale debug prefs")) {
+        snprintf(out, n, "%s", f_prefs_fail ? "failed to connect to local tailscaled\n" : fixture("ts_prefs.json"));
+        return f_prefs_fail;
+    }
+    if (strstr(all, "tailscale serve status --json")) { snprintf(out, n, "%s", f_serve ? fixture("ts_serve.json") : "{}\n"); return 0; }
     if (strstr(all, "tailscale status")) {
         snprintf(out, n, "{\"BackendState\": \"%s\", \"Health\": [%s], \"Self\": {\"Online\": %s, \"TailscaleIPs\": [\"100.64.0.9\"]},"
                  " \"MagicDNSSuffix\": \"t.ts.net\", \"Peer\": {%s}}", f_ts_state, f_health, f_ts_online ? "true" : "false",
                  f_peer == 1 ? "\"k\": {\"DNSName\": \"laptop.t.ts.net.\", \"Online\": true, \"TailscaleIPs\": [\"100.64.0.5\"]}"
-                 : f_peer == 2 ? "\"k\": {\"DNSName\": \"laptop.t.ts.net.\", \"Online\": false, \"TailscaleIPs\": [\"100.64.0.5\"]}" : "");
+                 : f_peer == 2 ? "\"k\": {\"DNSName\": \"laptop.t.ts.net.\", \"Online\": false, \"TailscaleIPs\": [\"100.64.0.5\"]}"
+                 : f_peer == 3 ? "\"k\": {\"DNSName\": \"build-server-in-the-basement-rack-2.t.ts.net.\", \"Online\": true,"
+                                 " \"TailscaleIPs\": [\"100.64.0.7\"]}" : "");
+        if (f_peer == 4) {   /* 6 online peers, then an online and an offline exit node and one more: past LK_PEERS */
+            char *e = out + strlen(out) - 2;   /* back over "}}" */
+            for (int i = 1; i <= 9; i++)
+                e += sprintf(e, "%s\"k%d\": {\"DNSName\": \"%s%d.t.ts.net.\", \"Online\": %s, \"ExitNodeOption\": %s,"
+                             " \"TailscaleIPs\": [\"100.64.1.%d\"]}", i > 1 ? ", " : "", i, i < 7 ? "p" : "x", i,
+                             i == 8 ? "false" : "true", i == 7 || i == 8 ? "true" : "false", i);
+            strcpy(e, "}}");
+        }
         return 0;
     }
     if (strstr(all, "tailscale ping ")) {
-        if (f_pong) snprintf(out, n, "pong from laptop (100.64.0.5) via DERP(fra) in 114ms\n");
+        if (f_pong == 2) snprintf(out, n, "pong from server (100.64.0.6) via 192.0.2.7:41641 in 3ms\n");
+        else if (f_pong) snprintf(out, n, "pong from laptop (100.64.0.5) via DERP(fra) in 114ms\n");
         else snprintf(out, n, "ping \"100.64.0.5\" timed out\n");
         return f_pong ? 0 : 1;
     }
+    if (f_act_pend && (strstr(all, "tailscale up") || strstr(all, "tailscale login") || strstr(all, "tailscale logout") ||
+                       strstr(all, "tailscale set") || strstr(all, "tailscale serve"))) {
+        snprintf(out, n, "%s", f_act_out);
+        return LK_RUN_PENDING;
+    }
     if (strstr(all, "tailscale up") || strstr(all, "tailscale down")) return 0;
+    if (strstr(all, "tailscale login") || strstr(all, "tailscale logout") || strstr(all, "tailscale set") ||
+        strstr(all, "tailscale serve")) {
+        snprintf(out, n, "%s", f_act_out);
+        return f_act_rc;
+    }
     if (strstr(all, " device wifi list ")) {
         snprintf(out, n, "%s:The Wifi:77:WPA2:6\n :Phone:70:WPA2:6\n :Work Corp:55:WPA2:11\n :Cafe Guest:40::1\n",
                  !strcmp(f_con, "The Wifi") ? "*" : " ");
@@ -205,17 +253,24 @@ static int fake_run(char *const argv[], char *out, size_t n)
         snprintf(out, n, "wlan0:wifi:%s:%s\nap0:wifi:connected:jumpbox-ap\n", f_con[0] ? "connected" : "disconnected", f_con);
         return 0;
     }
-    if (strstr(all, "-f UUID,TYPE connection show")) {
-        snprintf(out, n, "u-ap:802-11-wireless\nu-wifi:802-11-wireless\nu-phone:802-11-wireless\nu-work:802-11-wireless\n");
+    if (strstr(all, "-f UUID,TYPE,NAME connection show")) {
+        snprintf(out, n, "u-ap:802-11-wireless:jumpbox-ap\nu-wifi:802-11-wireless:The Wifi\nu-phone:802-11-wireless:Phone\n"
+                 "u-work:802-11-wireless:Work Corp\n%s", f_bt_prof ? "u-bt:bluetooth:jumpbox-phone-bt\n" : "");
         return 0;
+    }
+    if (strstr(all, "connection add type bluetooth ")) {
+        if (f_add_rc) snprintf(out, n, "Error: bluetooth is off\n");
+        f_bt_prof |= !f_add_rc;
+        return f_add_rc;
     }
     if (strstr(all, "connection show u-ap")) {
         snprintf(out, n, "connection.id:jumpbox-ap\nconnection.uuid:u-ap\n802-11-wireless.ssid:JumpBox-1\n802-11-wireless.mode:ap\n\n"
                  "connection.id:The Wifi\nconnection.uuid:u-wifi\nconnection.timestamp:100\nconnection.autoconnect:yes\n"
                  "802-11-wireless.ssid:The Wifi\n802-11-wireless.mode:infrastructure\n\n"
                  "connection.id:Phone\nconnection.uuid:u-phone\nconnection.timestamp:0\nconnection.autoconnect:yes\n"
-                 "802-11-wireless.ssid:Phone\n802-11-wireless.mode:infrastructure\n\n"
-                 "connection.id:Work Corp\nconnection.uuid:u-work\nconnection.timestamp:0\nconnection.autoconnect:yes\n"
+                 "802-11-wireless.ssid:Phone\n802-11-wireless.mode:infrastructure\n802-11-wireless-security.key-mgmt:wpa-psk\n\n"
+                 "connection.id:Work Corp\nconnection.uuid:u-work\nconnection.timestamp:0\nconnection.autoconnect:no\n"
+                 "connection.autoconnect-priority:30\n"
                  "802-11-wireless.ssid:Work Corp\n802-11-wireless.mode:infrastructure\n");
         return 0;
     }
@@ -258,11 +313,16 @@ static void test_wifi_commands(void)
     lk = lk_open(tmp, fake_run, 0);
     CHECK(lk != NULL);
     lk_set_via_wait(lk, 45);
+    CHECK(cmd("wifi read") == 0);   /* nothing read yet: the empty list means "don't know" */
+    CHECK_STR(r, "OK 0");
     CHECK(cmd("wifi") == 0);   /* nothing cached yet: refreshes */
     tick(1);
+    CHECK(cmd("wifi read") == 0);   /* read: sticky from now on */
+    CHECK_STR(r, "OK 1");
     CHECK(cmd("wifi") == 0);
     CHECK(!strncmp(r, "OK up \"The Wifi\" 77 idle \"\" \"\" \"\" ", 34));
-    CHECK(strstr(r, " \"The Wifi\" \"\" 77 ") && strstr(r, " Phone \"\" 70 -1") && strstr(r, " \"Work Corp\" \"\" 55 -1"));
+    /* <name> <via> <signal> <age> <prio> <auto>: priority and autoconnect as NetworkManager has them */
+    CHECK(strstr(r, " \"The Wifi\" \"\" 77 ") && strstr(r, " Phone \"\" 70 -1 0 1 ") && strstr(r, " \"Work Corp\" \"\" 55 -1 30 0"));
     CHECK(!strstr(r, "JumpBox-1"));   /* the hotspot's own profile */
     CHECK(cmd("wifi scan") == 0);
     CHECK_STR(r, "OK \"Cafe Guest\" 40 0");   /* in range and not saved */
@@ -354,6 +414,113 @@ static void test_wifi_commands(void)
     nftw(tmp, rm_entry, 8, FTW_DEPTH | FTW_PHYS);
 }
 
+/* the phone verbs: nmcli argv only; the setting's new value only once nmcli succeeded; bad input refused before any argv */
+static char p_key[16], p_id[40];
+static int phone(const char *line, const char *cur)
+{
+    ctl_cmd_t c;
+    char why[96];
+    if (ctl_parse(line, &c, why, sizeof why)) { snprintf(r, sizeof r, "ERR %s", why); return -1; }
+    return lk_phone(lk, &c, cur, r, sizeof r);
+}
+static int phone_done(void)   /* after a tick: 1 stored (p_key, p_id), -1 failed, 0 nothing */
+{
+    tick(0.5);
+    return lk_phone_done(lk, p_key, p_id);
+}
+
+static void test_phone_commands(void)
+{
+    char want[400];
+    snprintf(tmp, sizeof tmp, "/tmp/jb-links-XXXXXX");
+    CHECK(mkdtemp(tmp) != NULL);
+    lk = lk_open(tmp, fake_run, 0);
+
+    /* the saved profiles not read yet: refused (never a second jumpbox-phone-hs), and they are read now */
+    log_[0] = 0;
+    CHECK(phone("phone hotspot Pixel password1", "") == -1 && !strcmp(r, "ERR busy: wait"));
+    CHECK(!strstr(log_, "[add]"));
+    tick(1);
+    CHECK(strstr(log_, "[UUID,TYPE,NAME] [connection] [show]") != NULL);
+
+    /* new: added with our own uuid, autoconnect on, WPA; the uuid comes back once nmcli is done */
+    log_[0] = 0;
+    CHECK(phone("phone hotspot \"My Phone\" \"pass word1\"", "") == 0 && !strcmp(r, "OK"));
+    CHECK(phone_done() == 1 && !strcmp(p_key, "phone_hotspot"));
+    CHECK(strlen(p_id) == 36 && p_id[8] == '-' && p_id[14] == '4');
+    snprintf(want, sizeof want, "[nmcli] [connection] [add] [type] [wifi] [ifname] [wlan0] [con-name] [jumpbox-phone-hs] "
+             "[connection.uuid] [%s] [ssid] [My Phone] [connection.autoconnect] [yes] [wifi-sec.key-mgmt] [wpa-psk] "
+             "[wifi-sec.psk] [pass word1]\n", p_id);
+    CHECK(strstr(log_, want) != NULL);
+    CHECK(phone_done() == 0);   /* each outcome once */
+    /* saved already (its uuid): modified in place, the uuid kept. Open now: a secured one's security goes */
+    tick(2);
+    log_[0] = 0;
+    CHECK(phone("phone hotspot Pixel", "u-phone") == 0 && phone_done() == 1 && !strcmp(p_id, "u-phone"));
+    CHECK(strstr(log_, "[nmcli] [connection] [modify] [uuid] [u-phone] [ssid] [Pixel] [connection.autoconnect] [yes] "
+                       "[remove] [802-11-wireless-security]\n") != NULL);
+    tick(2);
+    log_[0] = 0;
+    CHECK(phone("phone hotspot Work \"\"", "u-work") == 0 && phone_done() == 1);   /* "" is open too; Work Corp is open */
+    CHECK(strstr(log_, "[modify] [uuid] [u-work] [ssid] [Work] [connection.autoconnect] [yes]\n") != NULL);
+
+    /* Bluetooth: PANU to the phone's MAC (lowercased). Add or modify by whether jumpbox-phone-bt exists, never by the
+     * setting: a failed add (Bluetooth off) stores nothing, and the next one adds again */
+    tick(2);
+    log_[0] = 0;
+    f_add_rc = 2;
+    CHECK(phone("phone bt AA:BB:CC:DD:EE:0F", "aa:bb:cc:dd:ee:0f") == 0 && phone_done() == -1);
+    f_add_rc = 0;
+    CHECK(strstr(log_, "[nmcli] [connection] [add] [type] [bluetooth] [con-name] [jumpbox-phone-bt] [bt-type] [panu] "
+                       "[bluetooth.bdaddr] [aa:bb:cc:dd:ee:0f]\n") != NULL);
+    tick(2);
+    log_[0] = 0;
+    CHECK(phone("phone bt AA:BB:CC:DD:EE:0F", "aa:bb:cc:dd:ee:0f") == 0 && phone_done() == 1);
+    CHECK(!strcmp(p_key, "phone_bt") && !strcmp(p_id, "aa:bb:cc:dd:ee:0f"));
+    CHECK(strstr(log_, "[connection] [add] [type] [bluetooth] ") != NULL);
+    /* right after it, before the connections are read again: busy, never a second add */
+    CHECK(phone("phone bt AA:BB:CC:DD:EE:0F", "aa:bb:cc:dd:ee:0f") == -1 && !strcmp(r, "ERR busy: wait"));
+    {
+        const char *a = strstr(log_, "[add] [type] [bluetooth]");
+        CHECK(a && !strstr(a + 1, "[add] [type] [bluetooth]"));
+    }
+    tick(2);   /* the connections read again: it exists now */
+    log_[0] = 0;
+    CHECK(phone("phone bt 11:22:33:44:55:66", "") == 0 && phone_done() == 1 && !strcmp(p_id, "11:22:33:44:55:66"));
+    CHECK(strstr(log_, "[nmcli] [connection] [modify] [id] [jumpbox-phone-bt] [bluetooth.bdaddr] [11:22:33:44:55:66]\n") != NULL);
+
+    /* forget: the profile deleted (the caller clears the setting) */
+    tick(2);
+    log_[0] = 0;
+    CHECK(phone("phone forget hotspot", "u-phone") == 0 && phone_done() == 0);
+    CHECK(strstr(log_, "[nmcli] [connection] [delete] [uuid] [u-phone]\n") != NULL);
+    tick(2);
+    log_[0] = 0;
+    CHECK(phone("phone forget bt", "11:22:33:44:55:66") == 0);
+    tick(0.5);
+    CHECK(strstr(log_, "[nmcli] [connection] [delete] [id] [jumpbox-phone-bt]\n") != NULL);
+    f_bt_prof = 0;
+    tick(2);
+
+    /* refused before any argv */
+    log_[0] = 0;
+    n_nm = 0;
+    static const char *const bad[] = {
+        "phone bt 11:22:33", "phone bt 11:22:33:44:55:6g", "phone bt 11-22-33-44-55-66", "phone bt",
+        "phone hotspot \"Pix\x01el\" password1", "phone hotspot Pixel \"pass\x7fword\"", "phone hotspot Pixel \"pass\x1bword\"",
+        "phone hotspot Pixel short", "phone hotspot Pixel \"pass\xc3\xa4word\"",
+        "phone hotspot 123456789012345678901234567890123 password1", "phone hotspot \"\" password1",
+        "phone hotspot Pixel 1234567890123456789012345678901234567890123456789012345678901234",
+        "phone forget wifi", "phone forget", "phone", "phone hotspot Pixel password1 extra" };
+    for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {
+        if (phone(bad[i], "") != -1) printf("  accepted: %s\n", bad[i]);
+        CHECK(!strncmp(r, "ERR ", 4));
+    }
+    CHECK(!log_[0] && !n_nm);
+    lk_close(lk);
+    nftw(tmp, rm_entry, 8, FTW_DEPTH | FTW_PHYS);
+}
+
 static void test_ts_commands(void)
 {
     lk = lk_open("/nonexistent", fake_run, 0);
@@ -388,8 +555,256 @@ static void test_ts_commands(void)
     lk_close(lk);
     lk = lk_open("/nonexistent", NULL, 1);   /* dry run, no fake: runs nothing */
     CHECK(cmd("ts") == 0);
+    CHECK(cmd("ts logout") == -1);
+    CHECK_STR(r, "ERR cannot run tailscale");
     tick(1);
     CHECK(cmd("wifi") == 0 && !strncmp(r, "OK off ", 7));
+    lk_close(lk);
+}
+
+/* the verbs added for the Tailscale tab and page: their argv, ts info, busy, errors */
+static void test_ts_actions(void)
+{
+    static const char *const want = "OK cp0 server 0 1 0 1 - cp0.tail-example.ts.net laptop 100.64.0.3 1 0 server 100.64.0.6 1 1 "
+                                    "pc 100.64.0.4 0 0 phone 100.64.0.5 0 0";
+    f_ts_fix = 1, f_serve = 1;
+    lk = lk_open("/nonexistent", fake_run, 0);
+    log_[0] = 0;
+    CHECK(cmd("ts info") == 0);
+    tick(1);
+    CHECK(cmd("ts info") == 0);
+    CHECK_STR(r, want);
+    CHECK(strstr(log_, "[tailscale] [debug] [prefs]") && strstr(log_, "[tailscale] [serve] [status] [--json]"));
+    log_[0] = 0;
+    tick(5);
+    cmd("ts info");
+    CHECK(!strstr(log_, "[debug] [prefs]"));   /* cached for 10 s */
+    tick(6);
+    cmd("ts info");
+    CHECK(strstr(log_, "[debug] [prefs]") != NULL);
+
+    static const char *const verbs[][2] = {
+        {"ts logout", "[tailscale] [logout]\n"},
+        /* the name, resolved from the last status; LAN access kept, else the hotspot and LAN replies go into tailscale0 */
+        {"ts exit server", "[tailscale] [set] [--exit-node=100.64.0.6] [--exit-node-allow-lan-access=true]\n"},
+        {"ts exit SERVER", "[tailscale] [set] [--exit-node=100.64.0.6] [--exit-node-allow-lan-access=true]\n"},
+        {"ts exit 100.64.0.3", "[tailscale] [set] [--exit-node=100.64.0.3] [--exit-node-allow-lan-access=true]\n"},
+        {"ts exit off", "[tailscale] [set] [--exit-node=]\n"},
+        {"ts offer-exit on", "[tailscale] [set] [--advertise-exit-node=true]\n"},
+        {"ts offer-exit off", "[tailscale] [set] [--advertise-exit-node=false]\n"},
+        {"ts accept-routes on", "[tailscale] [set] [--accept-routes=true]\n"},
+        {"ts accept-routes 0", "[tailscale] [set] [--accept-routes=false]\n"},
+        {"ts accept-dns 1", "[tailscale] [set] [--accept-dns=true]\n"},
+        {"ts accept-dns off", "[tailscale] [set] [--accept-dns=false]\n"},
+        {"ts hostname Cp0-B", "[tailscale] [set] [--hostname=cp0-b]\n"},
+        {"ts serve 0", "[tailscale] [serve] [--https=443] [off]\n"},
+    };
+    for (size_t i = 0; i < sizeof verbs / sizeof *verbs; i++) {
+        log_[0] = 0;
+        CHECK(cmd(verbs[i][0]) == 0);   /* waited for the exit */
+        CHECK_STR(r, "OK");
+        if (strncmp(log_, verbs[i][1], strlen(verbs[i][1]))) printf("FAIL %s: %s", verbs[i][0], log_), failures++;
+        tick(1);
+        CHECK(strstr(log_, "[debug] [prefs]") != NULL);   /* fresh prefs after any action */
+    }
+    log_[0] = 0;
+    CHECK(cmd("ts exit nobody") == -1);
+    CHECK_STR(r, "ERR no such peer");
+    CHECK(cmd("ts exit pc") == -1);   /* status says offline: refused here, whichever client asked */
+    CHECK_STR(r, "ERR pc is offline");
+    CHECK(cmd("ts exit 100.64.0.5") == -1);
+    CHECK_STR(r, "ERR phone is offline");
+    CHECK(cmd("ts ping nobody") == -1);
+    CHECK_STR(r, "ERR no such peer");
+    CHECK(!log_[0]);   /* nothing ran */
+
+    /* ping: OK <ms> <direct|relay> <via> */
+    f_pong = 1;
+    CHECK(cmd("ts ping laptop") == 0);
+    CHECK_STR(r, "OK 114 relay fra");
+    CHECK(strstr(log_, "[tailscale] [ping] [-c] [1] [--timeout] [3s] [100.64.0.3]\n") != NULL);
+    f_pong = 2;
+    CHECK(cmd("ts ping 100.64.0.6") == 0);
+    CHECK_STR(r, "OK 3 direct 192.0.2.7:41641");
+    f_pong = 0;
+    CHECK(cmd("ts ping server") == -1);
+    CHECK_STR(r, "ERR ping \"100.64.0.5\" timed out");
+    tick(1);
+
+    /* login and serve 1 answer at once; while one runs, another action is busy, the reads still answer */
+    log_[0] = 0;
+    CHECK(cmd("ts login") == 0);
+    CHECK_STR(r, "OK");
+    CHECK(strstr(log_, "[tailscale] [login] [--timeout=300s]\n") != NULL);
+    CHECK(cmd("ts hostname x") == -1);
+    CHECK_STR(r, "ERR busy: wait");
+    CHECK(cmd("ts serve 1") == -1);
+    CHECK_STR(r, "ERR busy: wait");
+    CHECK(cmd("ts info") == 0 && cmd("ts") == 0);
+    f_pong = 1;
+    CHECK(cmd("ts ping laptop") == 0);
+    f_pong = 0;
+    tick(1);
+    log_[0] = 0;
+    CHECK(cmd("ts serve 1") == 0);
+    CHECK_STR(r, "OK");
+    CHECK(strstr(log_, "[tailscale] [serve] [--bg] [8780]\n") != NULL);
+    tick(1);
+
+    /* logout and down cancel a pending login (it can run 300 s): the login's error says so, then they run */
+    CHECK(cmd("ts login") == 0);
+    CHECK(cmd("ts hostname x") == -1);   /* anything else still waits for it */
+    log_[0] = 0;
+    CHECK(cmd("ts logout") == 0);
+    CHECK_STR(r, "OK");
+    CHECK(strstr(log_, "[tailscale] [logout]\n") != NULL);
+    CHECK(cmd("ts") == 0 && strstr(r, " \"login cancelled\"") != NULL);
+    tick(1);
+    CHECK(cmd("ts login") == 0);
+    log_[0] = 0;
+    CHECK(cmd("ts down") == 0);
+    CHECK(strstr(log_, "[tailscale] [down]\n") != NULL);
+    tick(1);
+
+    /* errors pass through: a later one in ts info's err, a waited one in the reply */
+    f_act_rc = 1, f_act_out = "some note\naccess denied\n";
+    CHECK(cmd("ts serve 1") == 0);
+    tick(1);
+    CHECK(cmd("ts info") == 0);
+    CHECK(strstr(r, "OK cp0 server 0 1 0 1 \"access denied\" cp0.tail-example.ts.net laptop ") == r);
+    CHECK(cmd("ts accept-dns on") == -1);
+    CHECK_STR(r, "ERR access denied");
+    tick(1);
+    f_act_rc = -1, f_act_out = "";   /* no binary */
+    CHECK(cmd("ts logout") == -1);
+    CHECK_STR(r, "ERR cannot run tailscale");
+    tick(1);
+    f_act_rc = 0;
+    CHECK(cmd("ts logout") == 0);
+    tick(1);
+    CHECK(cmd("ts info") == 0 && strstr(r, " 1 - cp0.tail-example.ts.net laptop "));   /* an action that worked clears the error */
+    f_act_rc = -3, f_act_out = "";   /* tailscale killed by a signal: not "cannot run" */
+    CHECK(cmd("ts logout") == -1);
+    CHECK_STR(r, "ERR tailscale died on a signal");
+    f_act_rc = 0;
+    tick(1);
+    lk_close(lk);
+
+    /* the prefs can't be read: unknown ("-"), not off, and why in err */
+    f_prefs_fail = 1;
+    lk = lk_open("/nonexistent", fake_run, 0);
+    cmd("ts info");
+    tick(1);
+    CHECK(cmd("ts info") == 0);
+    CHECK_STR(r, "OK cp0 - - - - 1 \"failed to connect to local tailscaled\" cp0.tail-example.ts.net laptop 100.64.0.3 1 0 "
+                 "server 100.64.0.6 1 1 "
+                 "pc 100.64.0.4 0 0 phone 100.64.0.5 0 0");
+    f_prefs_fail = 0;
+    f_ts_fix = f_serve = 0;
+    lk_close(lk);
+
+    /* a peer name past 23 characters: matched whole, shown whole in ts info, cut to 23 in ts as before */
+    f_peer = 3;
+    lk = lk_open("/nonexistent", fake_run, 0);
+    cmd("ts");
+    tick(1);
+    log_[0] = 0;
+    CHECK(cmd("ts exit build-server-in-the-basement-rack-2") == 0);
+    CHECK(strstr(log_, "[tailscale] [set] [--exit-node=100.64.0.7] [--exit-node-allow-lan-access=true]\n") != NULL);
+    CHECK(cmd("ts exit build-server-in-the-bas") == -1);   /* the 23-character cut is not a name */
+    CHECK(cmd("ts") == 0 && strstr(r, " build-server-in-the-bas 1 100.64.0.7"));
+    CHECK(cmd("ts info") == 0 && strstr(r, " build-server-in-the-basement-rack-2 100.64.0.7 1 0"));
+    f_peer = 0;
+    lk_close(lk);
+}
+
+/* an action that worked shows at once in ts info (the switches don't flip back); the refresh then corrects it */
+static void test_ts_patch(void)
+{
+    f_ts_fix = 1;
+    lk = lk_open("/nonexistent", fake_run, 0);
+    cmd("ts info");
+    tick(1);
+    CHECK(cmd("ts info") == 0 && strstr(r, "OK cp0 server 0 1 0 0 ") == r);   /* offer 0, routes 1, dns 0, serve 0 */
+    CHECK(cmd("ts accept-dns on") == 0 && cmd("ts info") == 0 && strstr(r, "OK cp0 server 0 1 1 0 ") == r);
+    CHECK(cmd("ts offer-exit 1") == 0 && cmd("ts info") == 0 && strstr(r, "OK cp0 server 1 1 1 0 ") == r);
+    CHECK(cmd("ts serve 1") == 0 && cmd("ts info") == 0 && strstr(r, "OK cp0 server 1 1 1 1 ") == r);   /* answers at once */
+    tick(1);
+    CHECK(cmd("ts exit 100.64.0.3") == 0 && cmd("ts info") == 0 && strstr(r, "OK cp0 laptop ") == r);   /* not the old one */
+    CHECK(cmd("ts exit off") == 0 && cmd("ts info") == 0 && strstr(r, "OK cp0 - ") == r);
+    CHECK(cmd("ts hostname jb-2") == 0 && cmd("ts info") == 0 && strstr(r, "OK jb-2 ") == r);
+    f_act_rc = 1;   /* a failed one changes nothing */
+    CHECK(cmd("ts accept-routes off") == -1 && cmd("ts info") == 0 && strstr(r, "OK jb-2 - 0 1 0 0 ") == r);
+    f_act_rc = 0;
+    tick(2);   /* the refresh: the fake's prefs say otherwise, and win */
+    CHECK(cmd("ts info") == 0 && strstr(r, "OK cp0 server 0 1 0 0 ") == r);
+    f_ts_fix = 0;
+    lk_close(lk);
+}
+
+/* the time limits: set verbs and serve 15 s, login and up 300 s; a link tailscale waited on is the error; down and
+ * logout end an action nobody waits for, not one somebody does */
+static void test_ts_limits(void)
+{
+    static const char *const serve_out = "Serve is not enabled on your tailnet.\nTo enable, visit:\n\n"
+                                         "         https://login.tailscale.com/f/serve?node=nExample\n";
+    lk = lk_open("/nonexistent", fake_run, 0);
+    cmd("ts");
+    tick(1);
+    f_act_pend = 1, f_act_out = serve_out;
+    CHECK(cmd("ts serve 1") == 0);
+    tick(14);
+    CHECK(cmd("ts hostname x") == -1 && !strcmp(r, "ERR busy: wait"));
+    tick(2);   /* killed at 15 s: the link it waited on is the error, not "did not finish" */
+    CHECK(cmd("ts info") == 0 && strstr(r, " https://login.tailscale.com/f/serve?node=nExample ") != NULL);
+
+    f_act_out = "";
+    CHECK(cmd("ts accept-dns on") == LK_LATER_ACT);   /* a waited set verb: its client gives up at 10 s */
+    tick(11);
+    CHECK(lk_later(lk, LK_LATER_ACT, r, sizeof r) == 1);
+    CHECK_STR(r, "ERR tailscale did not finish in 10 s");
+    tick(5);   /* and the child is gone at 15 */
+    CHECK(cmd("ts info") == 0 && strstr(r, " \"tailscale did not finish\" ") != NULL);
+
+    CHECK(cmd("ts up") == 0);   /* up may wait for a login: long */
+    tick(20);
+    CHECK(cmd("ts hostname x") == -1 && !strcmp(r, "ERR busy: wait"));
+    f_act_pend = 0;
+    CHECK(cmd("ts down") == 0);   /* nobody waits for up: down ends it */
+    CHECK(strstr(log_, "[tailscale] [down]") != NULL);
+    tick(1);
+
+    f_act_pend = 1, f_act_out = serve_out;
+    CHECK(cmd("ts serve 1") == 0);
+    f_act_pend = 0;
+    CHECK(cmd("ts logout") == 0);   /* a serve on waiting for Serve to be enabled: cancelled, its link kept */
+    CHECK(cmd("ts") == 0 && strstr(r, " https://login.tailscale.com/f/serve?node=nExample") != NULL);
+    tick(1);
+
+    f_act_pend = 1, f_act_out = "";
+    CHECK(cmd("ts accept-dns on") == LK_LATER_ACT);   /* somebody waits: not cancelled */
+    CHECK(cmd("ts down") == -1 && !strcmp(r, "ERR busy: wait"));
+    lk_cancel(lk, LK_LATER_ACT);   /* the waiter hung up */
+    f_act_pend = 0;
+    CHECK(cmd("ts down") == 0);
+    CHECK(cmd("ts") == 0 && strstr(r, " \"the last change was cancelled\"") != NULL);
+    tick(1);
+    lk_close(lk);
+}
+
+/* more than LK_PEERS peers: the exit-capable ones past them are listed too, offline ones included */
+static void test_ts_many_peers(void)
+{
+    f_peer = 4;
+    lk = lk_open("/nonexistent", fake_run, 0);
+    cmd("ts info");
+    tick(1);
+    CHECK(cmd("ts info") == 0);
+    CHECK(strstr(r, " p1 100.64.1.1 1 0 p2 ") && strstr(r, " p6 100.64.1.6 1 0 x7 100.64.1.7 1 1 x8 100.64.1.8 0 1"));
+    CHECK(!strstr(r, "x9"));   /* neither in the first six nor exit-capable */
+    CHECK(cmd("ts exit x7") == 0);
+    CHECK(cmd("ts exit x8") == -1 && !strcmp(r, "ERR x8 is offline"));
+    f_peer = 0;
     lk_close(lk);
 }
 
@@ -413,6 +828,9 @@ static void link_(const char *rel, const char *target)
     snprintf(d, sizeof d, "mkdir -p \"$(dirname '%s')\"", p);
     if (system(d) || symlink(target, p)) exit(1);
 }
+
+static long boot_1764320000(void) { return 1764320000 - 100; }
+static long boot_after(void) { return 1764320000 + 1000; }
 
 static void test_ports(void)
 {
@@ -466,14 +884,15 @@ static void test_ports(void)
     CHECK_STR(p[PORT_POWER].sum, "in, charging 71%");
     CHECK(!strcmp(p[PORT_POWER].det[1], "Battery  71%  3.98 V  +547 mA"));
     CHECK_STR(p[PORT_GROVE].sum, "UART, 5V on");
+    lk_boot_time = boot_1764320000;   /* the results below were found after this boot */
     CHECK_STR(p[PORT_CAP].sum, "5V OUT off");
     /* the Cap card: jbweb's Detect result names the Cap (5 V stays off) */
     put("var/lib/jbweb-cap/cap", "name=CC1101 sub-GHz + NFC\ntime=1764320000\nce1=cc1101 0x14\nce2=absent\nnfc=not checked\n");
     lk_ports_read(p, "", -1);
-    CHECK(p[PORT_CAP].st == 2);
-    CHECK_STR(p[PORT_CAP].sum, "CC1101 sub-GHz + NFC, 5V OUT off");
+    CHECK(p[PORT_CAP].st == 0);   /* remembered, not seen: grey */
+    CHECK_STR(p[PORT_CAP].sum, "last Detect: CC1101 sub-GHz + NFC, 5V OUT off");
     CHECK_STR(p[PORT_CAP].det[0], "5V OUT   off");
-    CHECK_STR(p[PORT_CAP].det[2], "Cap      CC1101 sub-GHz + NFC");
+    CHECK_STR(p[PORT_CAP].det[2], "Found    CC1101 sub-GHz + NFC");
     CHECK(!strncmp(p[PORT_CAP].det[3], "Detected 2025-11-2", 18));   /* 2025-11-28 08:53 UTC, in local time */
     CHECK_STR(p[PORT_CAP].det[4], "CE1      cc1101 0x14");
     CHECK_STR(p[PORT_CAP].det[5], "CE2      absent");
@@ -481,7 +900,20 @@ static void test_ports(void)
     lk_ports_read(p, "", -1);
     CHECK_STR(p[PORT_CAP].sum, "5V OUT off");   /* nothing found: not "attached" */
     CHECK(p[PORT_CAP].st == 0);
-    CHECK_STR(p[PORT_CAP].det[2], "Cap      none detected");
+    CHECK_STR(p[PORT_CAP].det[2], "Found    none detected");
+    /* a result from before this boot is not shown as the hat that is fitted */
+    put("var/lib/jbweb-cap/cap", "name=CC1101 sub-GHz + NFC\ntime=1764320000\nce1=cc1101 0x14\nce2=absent\n");
+    lk_boot_time = boot_after;
+    lk_ports_read(p, "", -1);
+    CHECK_STR(p[PORT_CAP].sum, "not checked since restart, 5V OUT off");
+    CHECK(p[PORT_CAP].st == 0);
+    int named_line = 0, detected = 0;
+    for (int i = 0; i < p[PORT_CAP].n_det; i++) {
+        named_line += !!strstr(p[PORT_CAP].det[i], "CC1101") + !strncmp(p[PORT_CAP].det[i], "CE", 2);
+        detected += !strncmp(p[PORT_CAP].det[i], "Detected 2025-11-2", 18) && strstr(p[PORT_CAP].det[i], "(before restart)") != NULL;
+    }
+    CHECK(named_line == 0 && detected == 1);
+    lk_boot_time = boot_1764320000;
     snprintf(b, sizeof b, "%s/var/lib/jbweb-cap/cap", tmp);
     unlink(b);
     lk_ports_read(p, "", -1);
@@ -576,7 +1008,12 @@ int main(void)
     test_ts_parse();
     test_chain();
     test_wifi_commands();
+    test_phone_commands();
     test_ts_commands();
+    test_ts_actions();
+    test_ts_patch();
+    test_ts_limits();
+    test_ts_many_peers();
     test_ports();
     test_poll_load();
     if (failures) { printf("%d failure(s)\n", failures); return 1; }

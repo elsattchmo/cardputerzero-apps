@@ -12,6 +12,7 @@ static SDL_Renderer *ren;
 static SDL_Texture *tex;
 static uint32_t esc_down_at;
 static int esc_long_sent;
+static int ms_down, ms_x, ms_y, ms_pending;   /* the mouse as touchscreen */
 
 int plat_init(void)
 {
@@ -48,6 +49,10 @@ int plat_poll_key(key_t_ *k)
         return 1;
     }
     while (SDL_PollEvent(&e)) {
+        if ((e.type == SDL_MOUSEBUTTONDOWN || e.type == SDL_MOUSEBUTTONUP) && e.button.button == SDL_BUTTON_LEFT)
+            ms_down = e.type == SDL_MOUSEBUTTONDOWN, ms_x = e.button.x / SCALE, ms_y = e.button.y / SCALE, ms_pending = 1;
+        else if (e.type == SDL_MOUSEMOTION && ms_down)
+            ms_x = e.motion.x / SCALE, ms_y = e.motion.y / SCALE, ms_pending = 1;
         if (e.type == SDL_QUIT) {
             k->kind = KEY_QUIT;
             return 1;
@@ -88,6 +93,16 @@ int plat_poll_key(key_t_ *k)
     }
     return 0;
 }
+
+/* shortcut: touch state is only gathered while plat_poll_key drains SDL events, so apps must call it each frame */
+int plat_poll_touch(int *down, int *x, int *y)
+{
+    if (!ms_pending) return 0;
+    ms_pending = 0;
+    *down = ms_down, *x = ms_x, *y = ms_y;
+    return 1;
+}
+int plat_has_touch(void) { return 1; }
 
 void plat_shutdown(void)
 {

@@ -8,13 +8,14 @@ Helper exit 4: bluetooth.service is off (cp0-tune switches it off): the page say
 cp0's own side (reach cp0 over Bluetooth: PAN, the serial console, the pairing window and its code) and the BLE
 explorer: jbweb-btd (root, jbweb/btd.py) on its socket, one JSON line each way, every field checked here and there.
 A watch connection brings its state, log lines (into jbweb's log) and BLE notifications (SSE "bt", "ble").
-The Cardputer reaches it through jbweb's ctl socket: "bt status", "bt discoverable", "bt confirm 0|1".
+The Cardputer reaches it through jbweb's ctl socket: "bt status", "bt discoverable", "bt confirm 0|1", "bt diag".
 
-GET  /api/bluetooth                {devices: [...]}
+GET  /api/bluetooth                {devices: [...]} (each with can_tether: it offers NAP, so cp0 can use its internet)
+GET  /api/bluetooth/diag           jbweb-btd's pairing diagnostics (adapter, agent, window, last refusals, paired devices)
 POST /api/bluetooth/scan           {devices: [...]}  (about 8 s of listening)
 POST /api/bluetooth/<op> {mac}     {ok, out}
 POST /api/bluetooth/serial {mac, on}   bind/release /dev/rfcommN to the device's SPP channel (from SDP)
-GET  /api/bluetooth/state          jbweb-btd's state; POST .../discoverable {}, .../confirm {accept}, .../settings {pan?, spp?}
+GET  /api/bluetooth/state          jbweb-btd's state (blocked: true while Bluetooth is switched off, rfkill: pairing, scans and PAN then refuse); POST .../discoverable {}, .../confirm {accept}, .../settings {pan?, spp?}
 POST /api/ble/scan {secs} | connect {mac} | read {id} | write {id, hex, response, confirm} | notify {id, on}
      | disconnect {} | stop {} (the page went away: notifications off);  GET /api/ble/tree
 """
@@ -129,6 +130,7 @@ class Bluetooth:
             app.route("POST", "/api/bluetooth/" + op, lambda req, op=op: self._op(req, op))
         app.route("POST", "/api/bluetooth/serial", self._serial)
         app.route("GET", "/api/bluetooth/state", self._state)
+        app.route("GET", "/api/bluetooth/diag", lambda req: self._btd(req, {"op": "diag"}))
         app.route("POST", "/api/bluetooth/discoverable", self._discoverable)
         app.route("POST", "/api/bluetooth/confirm", self._confirm)
         app.route("POST", "/api/bluetooth/settings", self._settings)
@@ -184,6 +186,16 @@ class Bluetooth:
             name = re.sub(r"[^A-Za-z0-9._-]+", "_", name)[:24] or "-"
             return "OK %s %d %s %s" % ("client" if c else "on" if s.get("powered") else "off", s.get("discoverable", 0),
                                        p["code"] if p else "-", name)
+        if rest == "diag":
+            try:
+                r = self.link.request({"op": "diag"})
+            except BtdDown:
+                return "ERR " + OFF
+            if not r.get("ok"):
+                return "ERR " + str(r.get("err") or "failed")[:100]
+            a, last = r.get("adapter") or {}, (r.get("last_refusals") or [{}])[-1].get("why") or "-"
+            return "OK %d %d %d %d %s" % (bool(a.get("powered")), bool(a.get("pairable")), r.get("window_left") or 0,
+                                          bool(r.get("pending")), last.replace(" ", "_"))
         if rest == "discoverable":
             req = {"op": "discoverable"}
         elif rest in ("confirm 0", "confirm 1"):
@@ -215,8 +227,15 @@ class Bluetooth:
         return Response.json({"err": (out or "").strip()[-300:] or "Bluetooth failed (exit %d)" % code}, 502)
 
     async def _list(self, req):
-        r = await self._verb("bt-list")
-        return Response.json({"devices": self._mark(parse(r[1]))}) if r and r[0] == 0 else self._fail(r)
+        r, dg = await asyncio.gather(self._verb("bt-list"), self._ask({"op": "diag"}, 2.0))   # a hung btd must not stall the list
+        if not (r and r[0] == 0):
+            return self._fail(r)
+        devs = self._mark(parse(r[1]))
+        paired = (dg or {}).get("paired")
+        tether = {p.get("mac") for p in paired if isinstance(p, dict) and p.get("can_tether")} if isinstance(paired, list) else set()
+        for d in devs:
+            d["can_tether"] = d["mac"] in tether
+        return Response.json({"devices": devs})
 
     async def _scan(self, req):
         r = await self._verb("bt-scan")

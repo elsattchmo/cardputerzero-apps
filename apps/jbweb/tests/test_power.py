@@ -12,7 +12,7 @@ class Heavy(Ticker):
     id, title, heavy = "heavy", "Heavy", True
 
 
-class PowerTest(Base):
+class PowerBase(Base):
     known = {"tick": ("Tick", False), "heavy": ("Heavy", True)}
 
     def loader(self, mid):
@@ -38,6 +38,8 @@ class PowerTest(Base):
     def saver_log(self):
         return [r["text"] for r in self.store.log_get() if r["kind"] == "power"]
 
+
+class PowerTest(PowerBase):
     async def test_saver_triggers_and_restores_with_hysteresis(self):
         await self.power.evaluate()
         self.assertEqual((self.app.interval_mult, "heavy" in self.mods.live), (1, True))  # 50% is above 25
@@ -230,6 +232,154 @@ class PowerTest(Base):
         st, _ = await jcall(self.port, "POST", "/api/power/resume", {"id": "heavy"})
         self.assertEqual(st, 401)
         self.assertNotIn("heavy", self.mods.live)
+
+
+
+class CriticalTest(PowerBase):
+    """Critical battery: power off through the root helper after 3 low readings spanning 120 s, on battery only."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.t, self.up, self.verbs, self.fired, self.codes = 1000.0, 600.0, [], [], []
+        self.power.now, self.power.uptime, self.power.alert_wait = (lambda: self.t), (lambda: self.up), 0
+        self.app.system = type("S", (), {"_root_verb": lambda s, verb: self.verbs.append(verb) or (
+            self.codes.pop(0) if self.codes else (0, "Powering off."))})()
+        self.on_fire = None
+        self.app.alerts = type("A", (), {"fire": lambda s, rule, text: self.fired.append((rule, text)) or (
+            self.on_fire and self.on_fire())})()
+        self.bat_set(capacity=3, current_now=-300000, status="Discharging")
+
+    async def tick(self, dt=60):   # the production interval (Power.start: every 60 s)
+        await self.power.evaluate()
+        self.t += dt
+        self.up += dt
+
+    def crit_log(self):
+        return [r["text"] for r in self.store.log_get() if r["kind"] == "power"]
+
+    async def test_three_readings_over_120_s_then_powers_off_once(self):
+        for _ in range(2):
+            await self.tick()      # 0 s, 60 s: still waiting
+        self.assertEqual(self.verbs, [])
+        await self.tick()          # third reading, 120 s at 3 %
+        self.assertEqual(self.verbs, ["poweroff"])
+        self.assertEqual(self.fired, [("battery_critical", "Battery at 3%: cp0 is shutting down")])
+        self.assertTrue(any("shutting down" in t for t in self.crit_log()))
+        for _ in range(3):
+            await self.tick()
+        self.assertEqual(self.verbs, ["poweroff"])
+
+    async def test_readings_close_together_are_not_enough(self):
+        for _ in range(5):
+            await self.tick(10)    # 5 readings over 40 s
+        self.assertEqual(self.verbs, [])
+        await self.tick()          # 50 s, 110 s: still under 120 s since the first
+        await self.tick()
+        self.assertEqual(self.verbs, [])
+        await self.tick()          # 170 s
+        self.assertEqual(self.verbs, ["poweroff"])
+
+    async def test_one_good_reading_restarts_the_hold(self):
+        await self.tick()
+        await self.tick()
+        self.bat_set(capacity=4)   # above 3 %
+        await self.tick()
+        self.bat_set(capacity=3)
+        await self.tick()
+        await self.tick()
+        self.assertEqual(self.verbs, [])
+        await self.tick()
+        self.assertEqual(self.verbs, ["poweroff"])
+
+    async def test_never_when_charging_full_or_unreadable(self):
+        for kw in ({"current_now": 200000, "status": "Charging"}, {"current_now": 0, "status": "Full"},
+                   {"current_now": -300000, "status": "Charging"}, {"current_now": 0, "status": "Not charging"}):
+            self.bat_set(**kw)
+            for _ in range(4):
+                await self.tick()
+        os.remove(os.path.join(self.bat, "capacity"))
+        for _ in range(4):
+            await self.tick()
+        self.assertEqual((self.verbs, self.fired), ([], []))
+
+    async def test_zero_percent_needs_a_low_voltage(self):
+        self.bat_set(capacity=0)
+        for _ in range(4):
+            await self.tick()      # no voltage_now: a gauge that says 0 is not trusted
+        self.bat_set(voltage_now=3900000)
+        for _ in range(4):
+            await self.tick()
+        self.assertEqual(self.verbs, [])
+        self.bat_set(voltage_now=3200000)
+        for _ in range(3):
+            await self.tick()
+        self.assertEqual(self.verbs, ["poweroff"])
+
+    async def test_waits_two_minutes_after_boot(self):
+        self.up = 0
+        for _ in range(3):
+            await self.tick(30)    # readings at 0, 30, 60 s of uptime
+        self.t += 120              # held long enough, but only 90 s since boot
+        await self.tick(30)
+        self.assertEqual(self.verbs, [])
+        await self.tick()          # 120 s since boot
+        self.assertEqual(self.verbs, ["poweroff"])
+
+    async def test_unreadable_uptime_is_inactive_and_says_so_once(self):
+        self.power.uptime = lambda: None
+        for _ in range(5):
+            await self.tick()
+        self.assertEqual(self.verbs, [])
+        self.assertEqual(sum("inactive" in t for t in self.crit_log()), 1)
+
+    async def test_failed_poweroff_is_logged_and_tried_again(self):
+        self.codes = [(1, "Access denied")]
+        for _ in range(3):
+            await self.tick()
+        self.assertEqual(self.verbs, ["poweroff"])
+        self.assertTrue(any("power off failed" in t and "Access denied" in t for t in self.crit_log()))
+        await self.tick()          # still critical: the next check tries again
+        self.assertEqual(self.verbs, ["poweroff", "poweroff"])
+
+    async def test_alert_failure_does_not_block_a_retry(self):
+        def boom():
+            raise OSError("ntfy down")
+        self.on_fire = boom
+        for _ in range(3):
+            await self.tick()
+        self.assertEqual(self.verbs, [])
+        self.assertTrue(any("ntfy down" in t for t in self.crit_log()))
+        self.on_fire = None
+        await self.tick()
+        self.assertEqual(self.verbs, ["poweroff"])
+
+    async def test_plugged_in_before_the_call_cancels(self):
+        self.on_fire = lambda: self.bat_set(current_now=400000, status="Charging")
+        for _ in range(3):
+            await self.tick()
+        self.assertEqual(self.verbs, [])
+        self.assertTrue(any("cancelled" in t for t in self.crit_log()))
+
+    async def test_setting_off_and_threshold(self):
+        st, _ = await jcall(self.port, "POST", "/api/power/settings", {"crit_enabled": False})
+        self.assertEqual(st, 200)
+        for _ in range(4):
+            await self.tick()
+        self.assertEqual(self.verbs, [])
+        for bad in ({"crit_pct": 3}, {"crit_pct": "4"}, {"crit_enabled": "yes"}):
+            self.assertEqual((await jcall(self.port, "POST", "/api/power/settings", bad))[0], 400)
+        await jcall(self.port, "POST", "/api/power/settings", {"crit_enabled": True, "crit_pct": "2"})
+        for _ in range(4):
+            await self.tick()
+        self.assertEqual(self.verbs, [])   # 3 % is above 2 %
+        b = (await jcall(self.port, "GET", "/api/power"))[1]
+        self.assertEqual(b["critical"]["values"], {"crit_enabled": True, "crit_pct": "2"})
+
+    async def test_acts_in_low_power_mode(self):
+        self.app.low_power = True
+        for _ in range(3):
+            await self.tick()
+        self.assertEqual(self.verbs, ["poweroff"])
 
 
 if __name__ == "__main__":

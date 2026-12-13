@@ -3,10 +3,17 @@ LP ?= ../../linkprobe/src
 VERSION ?= $(shell sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' ../app-builder.json | head -1)
 CFLAGS ?= -O2 -Wall -Wextra
 
-cydscreen-app: main.c appsock.c $(LP)/ui/gfx.c $(LP)/platform/plat_fbdev.c
+cydscreen-app: main.c views.c appsock.c $(LP)/ui/gfx.c $(LP)/platform/plat_fbdev.c
 	$(CC) $(CFLAGS) -DAPP_VERSION=\"$(VERSION)\" -I$(LP) -o $@ $^
 
-clean:
-	rm -f cydscreen-app
+# views.c against a fake socket and a fake gfx (test_views.c has both)
+test_views: test_views.c views.c
+	$(CC) $(CFLAGS) -I$(LP) -o $@ $^
 
-.PHONY: clean
+test: test_views
+	./test_views
+
+clean:
+	rm -f cydscreen-app test_views
+
+.PHONY: clean test

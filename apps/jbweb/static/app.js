@@ -124,10 +124,11 @@
     card: (title, ...kids) => h("section", { class: "card" }, title ? (typeof title === "string" ? h("h2", { text: title }) : title) : null, ...kids),
     section: (title, ...kids) => h("section", { class: "sect" }, title ? h("h2", { text: title }) : null, ...kids),
     cols: (...kids) => h("div", { class: "cols" }, ...kids),
-    // tile(label, value, sub, subTone); .set(value, sub, subTone) updates it in place
-    tile: (label, value, sub, t) => {
+    // tile(label, value, sub, subTone, tap); .set(value, sub, subTone) updates it in place; tap: {href} a link, {onclick} a button
+    tile: (label, value, sub, t, tap) => {
       const v = h("div", { class: "v", text: value == null ? "—" : String(value) }), s = h("div", { class: "s" });
-      const el = h("div", { class: "tile" }, h("div", { class: "k", text: label }), v, s);
+      const el = h(!tap ? "div" : tap.href ? "a" : "button", Object.assign({ class: tap ? "tile click" : "tile" }, tap && !tap.href ? { type: "button" } : null, tap),
+        h("div", { class: "k", text: label }), v, s);
       el.set = (val, sb, st) => { v.textContent = val == null ? "—" : String(val); s.textContent = sb || ""; s.hidden = !sb; tone(s, st); };
       el.set(value, sub, t);
       return el;
@@ -421,17 +422,26 @@
     const m = location.hash.match(/^#(?:m\/([a-z0-9_-]+)|(power|sched|log|system|files|firewall|bluetooth|ble|more|links))$/);
     return m ? m[1] || m[2] : "home";
   };
-  // five tabs (each about 78 px wide at 390 px); Home's cp0 drawing replaced the I/O tab in 0.5.9; everything else is in More
-  const NAV = [
-    { id: "home", href: "#", label: "Home", icon: "home", order: 0 },
-    { id: "onsite", href: "#m/onsite", label: "OnSite", icon: "camera", anyMod: ["camera", "intercom"], order: 20 },
+  // five tabs (each about 78 px wide at 390 px): Home, up to three the user picks (Gear > Tabs, store key ui.tabs), More.
+  // Unset: OnSite, Links and each add-on's ui.nav tab, by order; Home's cp0 drawing replaced the I/O tab in 0.5.9
+  const HOME = { id: "home", href: "#", label: "Home", icon: "home" }, MORE = { id: "more", href: "#more", label: "More", icon: "more" };
+  // a tab for each module that declares ui.nav (an add-on's), placed by its order
+  const midItems = () => [{ id: "onsite", href: "#m/onsite", label: "OnSite", icon: "camera", anyMod: ["camera", "intercom"], order: 20 },
     { id: "links", href: "#links", label: "Links", icon: "link", order: 30 },
-    { id: "more", href: "#more", label: "More", icon: "more", order: 90 },
-  ];
-  // plus a tab for each module that declares ui.nav (an add-on's), placed by its order
-  const navItems = () => [...NAV, ...modules.filter((m) => m.ui && m.ui.nav).map((m) => ({ id: m.id, href: "#m/" + m.id, mod: 1,
-    label: m.ui.nav.label || m.title, icon: m.ui.nav.icon, order: m.ui.nav.order == null ? 50 : m.ui.nav.order, private: m.private }))]
+    ...modules.filter((m) => m.ui && m.ui.nav).map((m) => ({ id: m.id, href: "#m/" + m.id, mod: 1,
+      label: m.ui.nav.label || m.title, icon: m.ui.nav.icon, order: m.ui.nav.order == null ? 50 : m.ui.nav.order, private: m.private }))]
     .sort((a, b) => a.order - b.order);
+  const PAGE_TABS = [["jumpbox", "JumpBox", "mesh"], ["cyd", "CYD screen", "monitor"], ["screen", "Screen", "monitor"],
+    ["shell", "Shell", "term"], ["files", "Files", "folder", "#files"], ["tailscale", "Tailscale", "shield"]];
+  // everything a tab can be: the default tabs, then the module pages, then Bluetooth (a core page)
+  const TAB_CHOICES = () => {
+    const mid = midItems();
+    return [...mid, ...PAGE_TABS.filter((t) => !mid.some((n) => n.id === t[0])).map((t) => ({ id: t[0], href: t[3] || "#m/" + t[0], mod: 1, label: t[1], icon: t[2] })),
+      { id: "bluetooth", href: "#bluetooth", label: "Bluetooth", icon: "bolt" }];
+  };
+  let tabsPref = null;   // ui.tabs: the user's ids, or null for the default list
+  const navItems = () => [HOME, ...(tabsPref ? [...new Set(tabsPref)].map((id) => TAB_CHOICES().find((c) => c.id === id)).filter((n) => n && navShown(n)).slice(0, 3)
+    : midItems()), MORE];
   const enabled = (id) => modules.some((m) => m.id === id && m.enabled);
   // the battery saver stopped it: still listed (it comes back by itself), never silently gone
   const isPaused = (m) => !m.enabled && (m.status || {}).state === "paused";
@@ -459,7 +469,7 @@
     }
   }
 
-  const loadPage = (id) => (jbw.pages[id] || BUILTIN.includes(id) ? Promise.resolve() : new Promise((ok) => {
+  const loadPage = jbw.loadPage = (id) => (jbw.pages[id] || BUILTIN.includes(id) ? Promise.resolve() : new Promise((ok) => {
     const sc = document.createElement("script");
     const m = modules.find((x) => x.id === id);   // a module may name its own page script (an add-on's static/private/)
     sc.src = CORE.includes(id) ? "/static/" + id + ".js" : "/static/" + ((m && m.ui && m.ui.script) || "mod/" + id + ".js");
@@ -521,10 +531,16 @@
   }
   addEventListener("hashchange", route);
 
+  async function loadTabs() {
+    const r = await api("/api/ui/tabs");
+    if (r.ok) tabsPref = Array.isArray(r.j.tabs) ? r.j.tabs : null;   // offline or old server: the last (or default) list
+  }
+
   // navOnly: after a module is switched on/off, refresh the nav without re-rendering the open page
   async function loadModules(navOnly) {
     const r = await api("/api/modules");
     if (r.ok && Array.isArray(r.j)) modules = r.j;   // offline: nav keeps the last list
+    await loadTabs();
     if (navOnly) renderNav(); else await route();
   }
 
@@ -535,6 +551,8 @@
   const LINK = { tailscale: "Tailscale", hotspot: "hotspot", wifi: "Wi-Fi (LAN)", eth: "Ethernet", bluetooth: "Bluetooth", other: "USB" };
   const TS_WORD = { connected: "Connected", starting: "Starting", login: "Needs login", stopped: "Stopped", failed: "Not connecting",
     missing: "Not installed", unknown: "Checking…" };
+  // jumpboxd's uplink= (status): the link hotspot clients' internet goes out on
+  const UPLINKS = { wired: "Ethernet", wifi: "Wi-Fi", "phone-hotspot": "Phone (hotspot)", "phone-bt": "Phone (Bluetooth)" };
   const words = {
     // how this browser reaches cp0: jbweb says (/api/status "you": the socket's interface -> zone), else a guess by host name
     via: (st) => {
@@ -543,6 +561,24 @@
       return z === "cp0" ? "on cp0" : LINK[z] ? "via " + LINK[z] : y && y.name ? "via " + y.name : null;
     },
     wifiUp: (n) => !!(n && n.wifi && n.wifi.state === "up"),
+    // Turning a radio off while this browser comes in over it (or over something that rides it) cuts this page off:
+    // null when it doesn't, else { text, strong } (strong: no other way in is up). radio: "wifi" | "bt" (Task 7 reuses it).
+    radioRisk: (radio, st) => {
+      const s = st || status, z = s.you && s.you.zone, wf = radio === "wifi", has = (v) => v != null && v !== "" && v !== "-";
+      const uses = z === (wf ? "wifi" : "bluetooth") || (wf && z === "hotspot") || (z === "phone" && has(wf ? s.phone_hs : s.phone_bt))
+        || (z === "tailscale" && (wf ? s.uplink === "wifi" || s.uplink === "phone-hotspot" : s.uplink === "phone-bt"));
+      if (!uses) return null;
+      const other = !!(s.eth && s.eth.up) || s.usb === 1 || (wf ? has(s.phone_bt) : words.wifiUp(s.net) || has(s.phone_hs));
+      return { strong: !other, text: "You're connected over " + (wf ? "Wi-Fi" : "Bluetooth") + ": this page will stop working."
+        + (other ? "" : " No other way in is up: the only way back is the Cardputer's screen.") };
+    },
+    // the CYD page: turning a linked board's own Wi-Fi off (cydscreen's status link "wifi") cuts its only link
+    cydWifiOff: "The board is linked over Wi-Fi, its only link: turning its Wi-Fi off cuts it, and it stays off until you link the board by cable and turn Wi-Fi back on.",
+    // the CYD page's Cast card: macOS Screen Sharing refuses a VNC-password viewer until this is on
+    castMac: 'On a Mac: switch on "VNC viewers may control screen with password" in Screen Sharing.',
+    // the Auto-join state line, one wording for Wi-Fi and Bluetooth (name: the network or phone being joined; radio: "Wi-Fi" | "Bluetooth")
+    ajState: (s, name, radio) => (s === "joining" ? "Joining " + name + "…" : s === "radio-off" ? radio + " is off"
+      : { off: "Off", waiting: radio === "Bluetooth" ? "No preferred phone found: trying again soon" : "Waiting: the link is in use", "no-order": "No order set: NetworkManager's own choice", idle: "Idle" }[s] || s),
     wifi: (n) => !n || !n.wifi ? "—" : n.wifi.state === "up" ? n.wifi.ssid || "Joined" : n.wifi.state === "connecting" ? "Joining…" : "Not joined",
     ts: (n) => (n && n.ts ? TS_WORD[n.ts.state] || "—" : "—"),
     tsOn: (n) => !!(n && n.ts && n.ts.state === "connected"),
@@ -562,8 +598,46 @@
     },
     // jumpboxd's internet= and uplink=: what hotspot clients get (only tracked while the JumpBox is on)
     sharing: (s) => (s.ap !== 1 || !s.routing ? "No internet for clients"
-      : s.uplink === "wired" || s.uplink === "wifi" ? (s.uplink === "wired" ? "Ethernet" : "Wi-Fi") + (s.internet ? ": sharing its internet" : ": no internet to share")
+      : UPLINKS[s.uplink] ? UPLINKS[s.uplink] + (s.internet ? ": sharing its internet" : ": no internet to share")
         : "No internet to share"),
+  };
+  // Connections: one model with the JumpBox screen app (apps/jumpbox/src/screen/conn.c) so the Cardputer, the CYD and
+  // the browser read alike: the In line (the live ways in), the Out line (the uplink, then the internet), six tiles in its
+  // words ("—" where it writes "-"). Never a link up that isn't. A tile's ok is its tone: "ok" up, "warn" on its way, "bad" fault, "" off.
+  words.conn = (st) => {
+    const s = st || status, L = ["Wi-Fi", "Ethernet", "Tailscale", "Phone", "USB", "Hotspot"];
+    const t = (i, big, detail = "", ok = "") => ({ label: L[i], big, detail, ok });
+    if (s.service !== "up") return { inet: null, in_line: "—", out_line: "JumpBox service not running", tiles: L.map((_, i) => t(i, "—", i ? "" : "JumpBox service not running")) };
+    const n = s.net || {}, w = n.wifi, e = s.eth, ts = n.ts, has = (v) => v != null && v !== "" && v !== "-";
+    const wUp = !!(w && w.state === "up"), eUp = !!(e && e.up);
+    // jumpboxd tracks uplink= and internet= only while the JumpBox is on (routing: uplink=none is measured too); off:
+    // cp0's own measured internet (netstate)
+    const tracked = has(s.uplink) && (s.uplink !== "none" || s.routing === 1);
+    const u = tracked ? s.uplink : wUp ? "wifi" : eUp ? "wired" : "";
+    const inet = tracked ? (s.internet === 1 ? true : s.internet === 0 ? false : null)
+      : typeof n.internet === "boolean" ? n.internet : u ? null : false;
+    const UP = { wifi: ("Wi-Fi " + ((w && w.ssid) || "")).trim(), wired: "Ethernet", "phone-hotspot": "phone hotspot", "phone-bt": "phone BT" };
+    const tsOk = !!ts && ts.state === "connected" && inet !== false;   // no internet: not reachable, whatever tailscaled says
+    const pbt = has(s.phone_bt) ? String(s.phone_bt) : "", phs = has(s.phone_hs) ? String(s.phone_hs) : "";
+    // In and Out: the screen app's two lines (one phone word for both its links)
+    const in_line = [tsOk && "Tailscale", pbt && phs ? "Phone · BT+hotspot" : pbt ? "Phone · BT" : phs && "Phone · hotspot"].filter(Boolean).join(", ") || "—";
+    const out_line = (UP[u] ? UP[u] + " " : "") + "→ " + (inet === true ? "internet ok" : inet === false ? "no internet" : "?");
+    const wOn = u === "wifi", eOn = u === "wired" && inet !== null;   // internet words only on the uplink
+    const T = ts && ts.state;
+    const dev = s.usb === 0 || s.usb === 1;   // jumpboxd's usb= is 0/1 only with the USB switch toward device (the hub off)
+    return { in_line, out_line, inet, tiles: [
+      !w ? t(0, "—") : wUp ? t(0, w.ssid || "Joined", !wOn || inet === null ? "tap: networks" : inet ? "internet ok" : "no internet", wOn && inet === false ? "bad" : "ok")
+        : w.state === "connecting" ? t(0, "Joining", "tap: networks", "warn") : t(0, "Not joined", "tap: networks"),
+      !e ? (dev ? t(1, "Off", "device mode") : t(1, "—", "no adapter")) : !eUp ? t(1, "No cable") : t(1, "Link up", eOn ? (inet ? "internet ok" : "no internet") : e.speed > 0 ? e.speed + "M" : "LAN only",
+        eOn && !inet ? "bad" : "ok"),
+      tsOk ? t(2, "On", ts.addr || "", "ok") : T === "stopped" ? t(2, "Off") : T === "login" ? t(2, "Log in", "tap: log in", "warn")
+        : T === "missing" ? t(2, "—", "not installed") : T === "starting" ? t(2, "Starting", "", "warn") : !ts ? t(2, "—")
+          : t(2, "Offline", inet === false ? "needs internet" : "not connected", "bad"),
+      pbt || phs ? t(3, pbt ? "Bluetooth" : "Hotspot", pbt || phs, "ok") : t(3, "Not linked", "tap: set up"),
+      // shortcut: dwc2 on the CM0 never reports a disconnect, so the UDC state can't prove a computer is attached; upgrade if a reliable signal (adbd connection state) is found.
+      s.usb === 1 || s.usb === 0 ? t(4, "Dev mode", "cz.ps1 web") : t(4, "—", "in host mode"),
+      s.ap === 1 ? t(5, "On · " + Math.max(0, s.clients | 0), s.ssid || "", "ok") : t(5, "Off", s.wifi_radio === 0 ? "Wi-Fi is off" : "tap: hotspot on"),
+    ] };
   };
   jbw.words = words;
   const via = () => words.via();
@@ -641,6 +715,7 @@
     if (r.ok) {
       const s = await r.json();
       // with the add-on installed the version reads "<v> private"
+      jbw.edition = s.edition;
       if (s.version) { jbw.version = s.version + (s.edition === "private" ? " private" : ""); $("ver").textContent = "jbweb " + jbw.version; }
       renderHeader(s);
     }
@@ -728,15 +803,60 @@
     const devBox = h("div", { class: "sect" });
     const dv = jbw.deviceView ? jbw.deviceView(devBox) : null;
 
-    const big = h("div", { class: "big", text: "…" }), sub = h("div", { class: "s" });
-    const hsBtn = ui.btn("Turn on", "primary");
+    // Connections: the In and Out lines and six tiles, words.conn's model (the JumpBox screen app's)
+    const cIn = h("span"), cOut = h("span");
+    const banner = h("div", { class: "conn-io" }, h("span", { class: "k", text: "In" }), cIn, h("span", { class: "k", text: "Out" }), cOut);
+    const hsBtn = ui.btn("Turn hotspot on", "primary");
     const jbOpen = h("a", { class: "btn quiet", href: "#m/jumpbox", text: "Open JumpBox ›" });
-    ui.action(hsBtn, () => { want = status.ap !== 1; return api("/api/m/jumpbox/" + (want ? "on" : "off"), {}).then((r) => { refreshStatus(); return r; }); },
-      { busy: () => (status.ap === 1 ? "Turning off…" : "Turning on…"), done: () => (want ? "Hotspot on" : "Hotspot off") });
-    const tWifi = ui.tile("Wi-Fi"), tTs = ui.tile("Tailscale"), tEth = ui.tile("Ethernet");
-    const hot = h("section", { class: "card" }, h("div", { class: "head" }, h("div", { class: "sect" }, h("div", { class: "k", text: "JumpBox" }), big, sub),
+    let rad = false;   // this press turns Wi-Fi on (the radio is off, so there is no hotspot to start)
+    const radioOff = () => status.wifi_radio === 0 && status.ap !== 1;
+    const hsRun = ui.action(hsBtn, () => {
+      if (rad) return api("/api/m/jumpbox/radio", { radio: "wifi", on: true }).then((r) => { refreshStatus(); return r; });
+      want = status.ap !== 1;
+      return api("/api/m/jumpbox/" + (want ? "on" : "off"), {}).then((r) => { refreshStatus(); return r; });
+    }, { busy: () => ((rad = radioOff()) ? "Turning Wi-Fi on…" : status.ap === 1 ? "Turning hotspot off…" : "Turning hotspot on…"),
+      done: () => (rad ? "Wi-Fi on" : want ? "Hotspot on" : "Hotspot off"),
+      confirm: () => (status.ap === 1 && status.clients > 0 ? "Turn the hotspot off? " + status.clients + (status.clients === 1 ? " client is" : " clients are") + " on it." : null),
+      ok: "Turn off", danger: true });
+    const usbHelp = jbw.usbHelp = () => ui.sheet("USB", h("p", { text: "On a computer with the USB cable in device mode, run cz.ps1 web (it runs adb forward tcp:8780 tcp:8780), then open http://localhost:8780." }));
+    const TAPS = [{ href: "#m/jumpbox", onclick: () => { jbw.want = "jumpbox:wifi"; } }, { href: "#io/eth" }, { href: "#m/tailscale" }, { href: "#m/setup" },
+      { onclick: usbHelp }, { onclick: () => { if (!hsBtn.hidden) hsRun(); } }];
+    const cTiles = ["Wi-Fi", "Ethernet", "Tailscale", "Phone", "USB", "Hotspot"].map((k, i) => ui.tile(k, null, "", "", TAPS[i]));
+    const hot = h("section", { class: "card" }, h("div", { class: "head" }, h("div", { class: "sect" }, h("div", { class: "k", text: "Connections" }), banner),
       h("div", { class: "btns" }, hsBtn, jbOpen)),
-      h("div", { class: "tiles t3" }, tWifi, tTs, tEth));
+      h("div", { class: "tiles t3" }, ...cTiles));
+    // the CYD while cydscreen has one (linked or asleep): how it is connected, what it shows, its screen one tap away
+    const cBig = h("div", { class: "v" }), cSub = h("div", { class: "s muted" });
+    const tcLink = ui.tile("Link"), tcMode = ui.tile("Showing"), tcPow = ui.tile("cp0 power"), tcTouch = ui.tile("Touch");   // cydscreen's on_battery is cp0's
+    const tcUp = ui.tile("Uptime"), tcResets = ui.tile("Resets"), tcDrops = ui.tile("Wi-Fi drops");   // from diag: firmware 0.12.1+
+    const cydCard = h("section", { class: "card", hidden: "" }, h("div", { class: "head" }, h("div", { class: "sect" }, h("div", { class: "k", text: "CYD" }), cBig, cSub),
+      h("div", { class: "btns" }, h("a", { class: "btn", href: "#m/screen", text: "Screen" }),
+        h("a", { class: "btn quiet", href: "#m/cyd", text: "Open CYD ›" }))),
+      h("div", { class: "tiles" }, tcLink, tcMode, tcPow, tcTouch, tcUp, tcResets, tcDrops));
+    const upFor = (s) => (s < 3600 ? Math.floor(s / 60) + " min" : s < 86400 ? Math.floor(s / 3600) + " h " + Math.floor(s % 3600 / 60) + " min"
+      : Math.floor(s / 86400) + " d " + Math.floor(s % 86400 / 3600) + " h");
+    const CYD_MODE = { mirror: "cp0's screen", extend: "Extended desktop", swap: "Swapped", apps: "Home and apps", off: "Nothing (off)" };
+    function renderCyd(c) {
+      const on = !!(c && c.running && (c.state === "linked" || c.state === "asleep"));
+      cydCard.hidden = !on;
+      if (!on) return;
+      const asleep = c.state === "asleep";
+      cBig.textContent = asleep ? "Asleep" : "Connected";
+      cSub.textContent = c.connected || "";
+      const [kind, ...speed] = (c.connected || "").split(",");
+      tcLink.set(asleep ? "Asleep" : kind || "—", [asleep ? "" : speed.join(",").trim(), asleep ? "" : c.fps ? c.fps + " fps" : "idle"].filter(Boolean).join(" · "), asleep ? "" : "ok");
+      tcMode.set(CYD_MODE[c.mode] || c.mode || "—", c.busy && c.busy !== "none" ? c.busy : "", "");
+      tcPow.set(c.on_battery == null ? "—" : c.on_battery ? "Battery" : "Plugged in", c.powered || "", "");
+      const t = c.touch;
+      tcTouch.set(!t ? "—" : t.down ? "Touching" : "Ready", t ? "last " + t.x + ", " + t.y : "", t && t.down ? "live" : "");
+      // diag's stats: absent while asleep or on firmware older than 0.12.1 (the module leaves them out)
+      tcUp.hidden = c.uptime_s == null;
+      if (!tcUp.hidden) tcUp.set(upFor(c.uptime_s), "", "");
+      tcResets.hidden = c.boots == null;
+      if (!tcResets.hidden) tcResets.set(c.boots, c.reset ? "last: " + c.reset : "", "");
+      tcDrops.hidden = c.wifi_drops == null;
+      if (!tcDrops.hidden) tcDrops.set(c.wifi_drops, c.wifi_drops && c.wifi_reason ? "last: " + c.wifi_reason : "", c.wifi_drops ? "warn" : "");
+    }
     const liveBox = h("div", { class: "sect" }), liveNote = h("p", { class: "note" });
     const tools = h("div", { class: "tools" });
     const qlCfgBtn = ui.btn("Customize", "quiet", () => openQLSheet());
@@ -762,19 +882,14 @@
     }
 
     function renderHot() {
-      const s = status, up = s.service === "up", n = s.net, e = s.eth;
+      const s = status, up = s.service === "up", v = words.conn(s);
       hsBtn.hidden = !up || !enabled("jumpbox");
-      if (!up) { big.textContent = "Not running"; sub.textContent = s.text || s.err || "jumpboxd is not running"; }
-      else if (s.ap === 1) {
-        big.textContent = words.mode(s) + " · " + (s.clients || 0) + (s.clients === 1 ? " client" : " clients");
-        sub.textContent = words.sharing(s) + (s.channel ? " · channel " + s.channel : "");
-      } else { big.textContent = "Off"; sub.textContent = ["Hotspot off.", words.still(s), words.autoOff(s.err)].filter(Boolean).join(" "); }
-      if (!hsBtn.disabled) { hsBtn.textContent = s.ap === 1 ? "Turn off" : "Turn on"; hsBtn.className = s.ap === 1 ? "quiet" : "primary"; }
-      const wUp = words.wifiUp(n), inet = words.internet(n, wUp || !!(e && e.up));
-      tWifi.set(words.wifi(n), wUp ? inet : "", wUp ? (n.internet === true ? "ok" : n.internet === false ? "warn" : "") : "");
-      tTs.set(words.ts(n), words.tsOn(n) ? (via() === "via Tailscale" ? "your connection" : n.ts.addr || "") : "", words.tsOn(n) ? "ok" : "");
-      const shared = up && s.ap === 1 && s.routing && s.uplink === "wired";
-      tEth.set(!e ? "—" : e.up ? (e.speed > 0 ? e.speed + "M" : "Link up") : "No link", shared ? "shared with the hotspot" : e && e.up && !wUp ? inet : "", "");
+      if (!hsBtn.disabled) { hsBtn.textContent = s.ap === 1 ? "Turn hotspot off" : radioOff() ? "Turn Wi-Fi on" : "Turn hotspot on"; hsBtn.className = s.ap === 1 ? "quiet" : "primary"; }
+      cIn.textContent = v.in_line;
+      cIn.className = v.in_line === "—" ? "muted" : "";
+      cOut.textContent = v.out_line;
+      cOut.className = v.inet === false ? "warn-t" : v.inet === true ? "" : "muted";
+      v.tiles.forEach((x, i) => cTiles[i].set(x.big, x.detail, x.ok));
     }
     async function refreshStatus() {
       const r = await api("/api/status");
@@ -797,6 +912,7 @@
       liveBox.append(liveNote);
       if (dv && y.ok) dv.sys(y.j);   // memory and CPU temperature for the drawing and cp0's inspector
       const byId = Object.fromEntries(modules.map((x) => [x.id, x]));
+      renderCyd(byId.cyd && byId.cyd.enabled ? byId.cyd.status : null);
       const mu = byId.maint && byId.maint.enabled && byId.maint.status && byId.maint.status.updates;
       const nUp = mu && Array.isArray(mu.offers) ? mu.offers.filter((o) => !o.note).length : 0;
       updNote.textContent = "Updates available (" + nUp + ")";
@@ -828,7 +944,7 @@
       timer = setTimeout(refresh, 15000);
     }
 
-    root.append(devBox, hot, updNote, liveBox, h("section", { class: "sect" }, h("div", { class: "head" }, h("h2", { text: "Quick Launch" }), qlCfgBtn), tools), ui.section("Recent", recent));
+    root.append(hot, devBox, cydCard, updNote, liveBox, h("section", { class: "sect" }, h("div", { class: "head" }, h("h2", { text: "Quick Launch" }), qlCfgBtn), tools), ui.section("Recent", recent));
     renderHot();
     refresh();
     const off = jbw.on("jumpbox", () => renderHot());   // renderHeader already merged it into status
@@ -856,6 +972,7 @@
       go("BLE explorer", "Bluetooth Low Energy: services, read, write, notify", "#ble"),
     ].filter(Boolean);
     const dev = [
+      mod("setup", "Set up", "Connect wizard: password, Bluetooth, Wi-Fi, Tailscale & uplink order"),
       mod("health", "Health & GPS", BLURB.health),
       go("System & Power", "Apps, versions, services, scripts, battery saver & modules", "#system"),
       go("Power", BLURB.power, "#power"),
@@ -881,11 +998,54 @@
       ui.list(
         ui.li({ title: "Appearance & Theme", sub: "Color theme, accent color & display density", onclick: () => { d.close(); openThemeSheet(); } }),
         enabled("jumpbox") ? ui.li({ title: "Hotspot settings", sub: "Name, password, internet for clients", onclick: () => { d.close(); ui.settingsSheet("jumpbox", "Hotspot"); } }) : null,
+        ui.li({ title: "Tabs", sub: "Choose the buttons along the bottom", onclick: () => { d.close(); openTabsSheet(); } }),
         ui.li({ title: "Power and modules", sub: BLURB.power, onclick: go("#power") }),
         ui.li({ title: "Alerts", sub: "ntfy, battery and hotspot internet alerts", onclick: go("#log") }),
         enabled("maint") ? ui.li({ title: "Maintenance", sub: BLURB.maint, onclick: go("#m/maint") }) : null,
-        ui.li({ title: "System", sub: BLURB.system, onclick: go("#system") })));
+        ui.li({ title: "System", sub: BLURB.system, onclick: go("#system") }),
+        ui.li({ title: "Log out", sub: "End this session on this phone", onclick: () => { d.close(); logout(); } })));
   });
+
+  // Gear > Tabs: Home first and More last stay; up to three of these in between, in this order
+  function openTabsSheet() {
+    const all = TAB_CHOICES();
+    const cur = (tabsPref ? [...new Set(tabsPref)].map((id) => all.find((c) => c.id === id)).filter((n) => n && navShown(n)) : midItems().filter(navShown)).slice(0, 3);
+    let rows = [...cur, ...all.filter((c) => !cur.includes(c))].map((c) => ({ c, on: cur.includes(c) }));
+    const list = h("div", { class: "form" });
+    const move = (i, d) => { const j = i + d; if (j >= 0 && j < rows.length) { [rows[i], rows[j]] = [rows[j], rows[i]]; draw(); } };
+    function draw() {
+      list.replaceChildren(...rows.map((r, i) => {
+        const sw = h("input", { type: "checkbox", role: "switch", "aria-label": r.c.label });
+        sw.checked = r.on;
+        sw.addEventListener("change", () => {
+          if (sw.checked && rows.filter((x) => x.on).length >= 3) { sw.checked = false; ui.toast("Five tabs fit a phone: turn one off first", "bad"); return; }
+          r.on = sw.checked;
+        });
+        return h("div", { class: "row" }, h("span", { text: r.c.label }), ui.btn("Up", "quiet", () => move(i, -1)), ui.btn("Down", "quiet", () => move(i, 1)), sw);
+      }));
+    }
+    const save = (tabs) => async () => {
+      const r = await api("/api/ui/tabs", { tabs });
+      if (!r.ok) { ui.toast(errText(r), "bad"); return; }
+      dlg.close();
+      await loadTabs();
+      renderNav();
+      ui.toast(tabs ? "Tabs saved" : "Tabs reset");
+    };
+    const dlg = ui.sheet("Tabs", h("p", { class: "note", text: "Home is always first and More last. Pick up to three in between." }), list,
+      h("div", { class: "btns" }, ui.btn("Save", "primary", () => save(rows.filter((r) => r.on).map((r) => r.c.id))()), ui.btn("Reset", "", () => save(null)())));
+    draw();
+  }
+
+  async function logout() {
+    const r = await api("/api/logout", {});
+    if (!r.ok && r.status !== 401) { ui.toast(ui.errText(r), "bad"); return; }   // still logged in: say so, stay
+    const el = $("page");
+    if (el.cleanup) { el.cleanup(); el.cleanup = null; }   // the page's timers stop with it
+    el.textContent = "";
+    if (es) { es.close(); es = null; }
+    start();   // a 401 now: start() shows the login form
+  }
 
   if (!window.isSecureContext) {  // plain http over the hotspot: offer the https listener
     $("login-secure-link").href = "https://" + location.hostname + ":8443/";

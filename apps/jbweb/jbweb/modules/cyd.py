@@ -1,11 +1,13 @@
 """CYD screen: the cydscreen service's controls (status, screen settings, firmware, the CYD radio's scan and listen-only
-monitor, captures, benchmark) over its app socket /run/cydscreen/app.sock (cydsock.py).
+monitor, a board's Bluetooth scan, Cast (a board's VNC viewer), captures, benchmark) over its app socket /run/cydscreen/app.sock (cydsock.py).
 
 With no socket every action answers 503 with cydsock.DOWN and the page shows only that; nothing is logged for it.
 """
 import asyncio
+import os
 import base64
 import re
+import time
 
 from . import ActionError, Module
 from .. import cydsock
@@ -18,10 +20,14 @@ VIDEO_URL = re.compile(r"url:https?://[^\x00-\x20\x7f]{1,490}")   # no spaces or
 VIDEO_QUALITIES = (30, 40, 50, 60, 70, 80, 90, 95)   # the video's JPEG quality: the page's choices (the service: 30-95)
 APP_ID = re.compile(r"[A-Za-z0-9._-]{1,63}")   # an app's id (Screens: open on the CYD)
 KEY = re.compile(r"[A-Za-z0-9_.-]{1,40}")
+CAST_HOST = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]{0,62}")   # what the board takes (cydcast.HOST)
 CHUNK = 65536
 # cydscreen's own waits: on grove_wifi an op borrows Grove (up to 15 s for that link, then 5 s for its start); the scan
 # then waits up to 8 s for its result; a switch to a Wi-Fi setup checks the join for up to 20 s (plus its link jobs)
 BORROW_S, SCAN_S, JOIN_S = 20.0, 30.0, 35.0
+CAST_S = 7.0   # cast-start/stop/resume: cydscreen waits up to 5 s for the board's answer
+DIAG_EVERY_S = 60.0   # Home's CYD card: uptime, resets, Wi-Fi drops from diag, asked at most this often
+DIAG_KEYS = ("uptime_s", "boots", "reset", "wifi_drops", "wifi_reason")
 
 
 def _int(b, key, lo, hi):
@@ -78,11 +84,12 @@ def video_source(b):
 
 class Cyd(Module):
     id, title = "cyd", "CYD screen"
-    quiet = ("state", "settings", "monitor-state", "captures", "firmware", "video-state", "sinks", "videos", "screens")
+    quiet = ("state", "settings", "monitor-state", "captures", "firmware", "video-state", "sinks", "videos", "screens", "diag")
 
     def __init__(self, path=cydsock.PATH):
         super().__init__()
         self.path = path
+        self.diag_t, self.diag = None, {}   # when diag was last asked (monotonic), its DIAG_KEYS ({}: refused or failed)
 
     def ask(self, obj, timeout=2.0):
         try:
@@ -96,13 +103,35 @@ class Cyd(Module):
         try:
             s = cydsock.request({"cmd": "status"}, 1.0, self.path)
         except (cydsock.CydDown, cydsock.CydError):
-            return {"running": False}
-        return {"running": True, "link": s.get("link"), "busy": s.get("busy")}
+            return {"running": False, "installed": os.path.isdir(os.path.dirname(self.path))}   # the screen app's CYD tab test
+        # Home's CYD card: how it is connected and what it is doing (cydscreen's own words)
+        text = lambda k: (s.get(k) or {}).get("text") if isinstance(s.get(k), dict) else None
+        return {"running": True, "link": s.get("link"), "busy": s.get("busy"), "state": s.get("state"), "mode": s.get("mode"),
+                "connected": text("connected"), "powered": text("powered"), "on_battery": s.get("on_battery"),
+                "fps": (s.get("connected") or {}).get("fps") if isinstance(s.get("connected"), dict) else None,
+                "touch": s.get("touch"), "screen": s.get("screen"), "port": s.get("port"), **self.light_diag(s.get("state") == "linked")}
+
+    def light_diag(self, linked):
+        """diag's few stats for Home, asked at most once a minute and only while a CYD is linked (a read: never "use");
+        {} when refused (firmware older than 0.12.1) or failed."""
+        if not linked:
+            self.diag_t = None   # the next link asks at once: the CYD may have restarted
+            return {}
+        now = time.monotonic()
+        if self.diag_t is None or now - self.diag_t >= DIAG_EVERY_S:
+            self.diag_t = now
+            try:
+                d = cydsock.request({"cmd": "diag"}, 3.0, self.path).get("diag")
+            except (cydsock.CydDown, cydsock.CydError):
+                d = None
+            self.diag = {k: d[k] for k in DIAG_KEYS if k in d} if isinstance(d, dict) else {}
+        return self.diag
 
     def actions(self):
         def state(b):
             try:
-                return dict(cydsock.request({"cmd": "status"}, 2.0, self.path), running=True)
+                # "use": the open page keeps the CYD awake (Home's status() doesn't)
+                return dict(cydsock.request({"cmd": "status", "use": True}, 2.0, self.path), running=True)
             except cydsock.CydDown:
                 return {"running": False, "msg": cydsock.DOWN}
             except cydsock.CydError as e:
@@ -122,6 +151,45 @@ class Cyd(Module):
         def bench(b):
             s = _int(b, "seconds", 1, 10)
             return self.ask({"cmd": "bench", "seconds": s}, max(10.0, s + 5.0))
+
+        def ble_scan(b):   # the service: up to 5 s to start it, then the scan's seconds + 5 for its result
+            s = _int({"seconds": b.get("seconds", 10)}, "seconds", 1, 30)
+            return self.ask({"cmd": "ble-scan", "seconds": s}, s + 15.0)
+
+        def cast_scan(b):   # the service: up to 5 s for the board, then the scan's seconds + 5 for its result; 2 s margin
+            s = _int({"seconds": b.get("seconds", 3)}, "seconds", 1, 10)
+            return self.ask({"cmd": "cast-scan", "seconds": s}, s + 12.0)
+
+        def cast_start(b):   # the password goes to cydscreen and nowhere else: never in an error, the log or a reply
+            host, pw = b.get("host"), b.get("password", "")
+            if not isinstance(host, str) or not CAST_HOST.fullmatch(host):
+                raise ValueError("host: a host name or address (letters, digits, dots and dashes)")
+            if not isinstance(pw, str) or len(pw) > 8 or any(not " " <= c <= "~" for c in pw):
+                raise ValueError("password: at most 8 plain characters (letters, digits, symbols)")
+            return self.ask({"cmd": "cast-start", "host": host, "port": _int({"port": b.get("port", 5900)}, "port", 1, 65535),
+                             "password": pw, "save": _bool(b, "save")}, CAST_S)
+
+        def cast_approve(b):   # Accept casts: the answer; a cast asking for its VNC password: the password (sent on, never
+            answer = b.get("answer")   # in an error, the log or a reply) and save (the board keeps it, with always)
+            if not isinstance(answer, str) or answer not in ("deny", "once", "always"):
+                raise ValueError("answer: deny, once or always")
+            req = {"cmd": "cast-approve", "answer": answer}
+            if "password" in b or "save" in b:
+                pw = b.get("password", "")
+                if not isinstance(pw, str) or len(pw) > 8 or any(not " " <= c <= "~" for c in pw):
+                    raise ValueError("password: at most 8 plain characters (letters, digits, symbols)")
+                req.update(password=pw, save=_bool(b, "save"))
+            return self.ask(req, CAST_S)
+
+        def cast_forget(b):   # Accept casts: a device allowed always (who: addr and name as listed), or all of them
+            if _bool(b, "all"):
+                return self.ask({"cmd": "cast-forget", "all": True}, CAST_S)
+            addr, name = b.get("addr"), b.get("name")
+            if not isinstance(addr, str) or not re.fullmatch(r"[0-9.]{7,15}", addr):
+                raise ValueError("addr: the device's address, as listed")
+            if not isinstance(name, str) or len(name) > 63:
+                raise ValueError("name: the device's desktop name, as listed")
+            return self.ask({"cmd": "cast-forget", "addr": addr, "name": name}, CAST_S)
 
         def video(b):
             req = {"cmd": "video", "source": video_source(b), "seconds": _int({"seconds": b.get("seconds", 0)}, "seconds", 0, 3600)}
@@ -182,6 +250,14 @@ class Cyd(Module):
             "settings": lambda b: self.ask({"cmd": "settings"}),
             "set": set_,
             "scan": lambda b: self.ask({"cmd": "scan"}, SCAN_S),
+            "ble-scan": ble_scan,
+            "cast-scan": cast_scan,
+            "cast-start": cast_start,
+            "cast-stop": lambda b: self.ask({"cmd": "cast-stop"}, CAST_S),
+            "cast-resume": lambda b: self.ask({"cmd": "cast-resume"}, CAST_S),
+            "cast-accept": lambda b: self.ask({"cmd": "cast-accept", "on": _bool(b, "on", None)}),   # a setting: no board wait
+            "cast-approve": cast_approve,
+            "cast-forget": cast_forget,
             "monitor": monitor,
             "monitor-stop": lambda b: self.ask({"cmd": "monitor-stop"}),
             "monitor-state": lambda b: self.ask({"cmd": "monitor-state"}),
@@ -190,6 +266,7 @@ class Cyd(Module):
             "firmware": lambda b: self.ask({"cmd": "firmware"}),
             "firmware-update": lambda b: self.ask({"cmd": "firmware-update", "force": _bool(b, "force")}, BORROW_S),
             "bench": bench,
+            "diag": lambda b: self.ask({"cmd": "diag"}, 8.0),   # a read: never "use": true
         }
 
     def routes(self):

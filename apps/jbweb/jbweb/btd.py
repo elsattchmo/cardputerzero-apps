@@ -15,7 +15,7 @@ jbweb talks to it on SOCK (mode 0666; SO_PEERCRED lets only root and jbweb in): 
 line ({"ok": true, ...} or {"ok": false, "err": why}). {"op": "watch"} keeps the connection open and streams events:
 {"ev": "state", ...state()}, {"ev": "log", "seq", "t", "text"}, {"ev": "notify", "id", "hex", "t"}.
 Ops: status | discoverable | confirm {accept} | set {pan?, spp?} | ble_scan {secs} | ble_connect {mac} | ble_tree
-| ble_read {id} | ble_write {id, hex, response} | ble_notify {id, on} | ble_disconnect. A GATT id is the object's path
+| diag | ble_read {id} | ble_write {id, hex, response} | ble_notify {id, on} | ble_disconnect. A GATT id is the object's path
 under the connected device ("service000a/char000b[/desc000d]"); nothing else from jbweb reaches D-Bus.
 
 The logic (Btd, Server) is plain Python over a small bus/loop interface so the tests run it on a fake BlueZ;
@@ -44,12 +44,30 @@ ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"}
 AGETTY = "/sbin/agetty"
 UUID_SPP = "00001101-0000-1000-8000-00805f9b34fb"
 UUID_PANU = "00001115-0000-1000-8000-00805f9b34fb"
+UUID_NAP = "00001116-0000-1000-8000-00805f9b34fb"
 MAC = re.compile(r"[0-9A-F]{2}(:[0-9A-F]{2}){5}")
 GATT_ID = re.compile(r"service[0-9a-f]{4}(/char[0-9a-f]{4}(/desc[0-9a-f]{4})?)?")
 HEX = re.compile(r"([0-9a-f]{2})*")
 DEV, SVC, CHR, DSC = "org.bluez.Device1", "org.bluez.GattService1", "org.bluez.GattCharacteristic1", "org.bluez.GattDescriptor1"
 ADAPTER = "org.bluez.Adapter1"
 MAX_WRITE = 512
+
+
+def bt_blocked(root="/sys/class/rfkill"):
+    """True while any Bluetooth radio is soft-blocked (jumpboxd's `radio bt off`)."""
+    try:
+        for n in os.listdir(root):
+            def rd(f):
+                with open(os.path.join(root, n, f)) as fh:
+                    return fh.read().strip()
+            try:
+                if rd("type") == "bluetooth" and rd("soft") == "1":
+                    return True
+            except OSError:
+                pass
+    except OSError:
+        pass
+    return False
 
 
 def mac_of(path):
@@ -59,8 +77,9 @@ def mac_of(path):
 
 
 class Btd:
-    def __init__(self, bus, loop, settings_path=SETTINGS, run=None, spawn=None, sys_net="/sys/class/net", popen=subprocess.Popen):
-        self.bus, self.loop, self.settings_path, self.sys_net = bus, loop, settings_path, sys_net
+    def __init__(self, bus, loop, settings_path=SETTINGS, run=None, spawn=None, sys_net="/sys/class/net", popen=subprocess.Popen,
+                 rfkill="/sys/class/rfkill"):
+        self.bus, self.loop, self.settings_path, self.sys_net, self.rfkill = bus, loop, settings_path, sys_net, rfkill
         self.run = run or (lambda argv: subprocess.run(argv, env=ENV, capture_output=True, text=True, timeout=10))
         self.spawn = spawn or spawn_getty
         self.popen = popen             # dnsmasq
@@ -81,6 +100,9 @@ class Btd:
         self.consoles = {}             # MAC -> Console
         self.ble = None                # {mac, path, notify: set of ids}
         self.ble_busy = False
+        self.refusals = []             # the last 10 refused or failed pairings: {t, mac, why}
+        self.agent_up = False
+        self.auth_refusals = []        # the last 5 refused service authorizations (not pairing)
 
     # ---- events ----
     def log(self, text):
@@ -89,6 +111,10 @@ class Btd:
         self.events = (self.events + [e])[-50:]
         print(text, flush=True)   # the journal
         self.emit(dict(e, ev="log"))
+
+    def refused(self, mac, why):
+        """Record a refusal or failure (the caller logs it): never the pairing code."""
+        self.refusals = (self.refusals + [{"t": int(time.time()), "mac": mac, "why": why}])[-10:]
 
     def emit(self, ev):
         for w in list(self.watchers):
@@ -102,7 +128,7 @@ class Btd:
 
     def _name(self, path, props=None):
         p = props if props is not None else self._dev(path)
-        return str(p.get("Alias") or p.get("Name") or mac_of(path) or "a device")[:64]
+        return re.sub(r"[\x00-\x1f\x7f]", "", str(p.get("Alias") or p.get("Name") or mac_of(path) or "a device"))[:64]
 
     def window_left(self):
         return max(0, int(round(self.window_until - self.loop.now()))) if self.window_until else 0
@@ -111,13 +137,31 @@ class Btd:
         objs = self.bus.objects() if self.adapter else {}
         ad = objs.get(self.adapter, {}).get(ADAPTER, {}) if self.adapter else {}
         p = self.pending
-        return {"ready": bool(self.adapter), "powered": bool(ad.get("Powered")), "name": ad.get("Alias") or "",
+        return {"ready": bool(self.adapter), "blocked": bt_blocked(self.rfkill), "powered": bool(ad.get("Powered")), "name": ad.get("Alias") or "",
                 "address": ad.get("Address") or "", "discoverable": self.window_left(),
                 "pairing": {"mac": p["mac"], "name": p["name"], "code": p["code"]} if p else None,
                 "settings": dict(self.settings), "pan": {"on": self.pan_up, "address": PAN_GW, "clients": self.pan_clients(objs)},
                 "spp": {"on": self.profile_up, "clients": [{"mac": m, "name": c.name} for m, c in sorted(self.consoles.items())]},
                 "ble": {"mac": self.ble["mac"], "name": self._name(self.ble["path"], objs.get(self.ble["path"], {}).get(DEV, {})),
                         "notify": sorted(self.ble["notify"])} if self.ble else None}
+
+    def diag(self):
+        """Why pairing works or not: adapter, agent, window, pending (no code), the last refusals, the paired devices."""
+        objs = self.bus.objects() if self.adapter else {}
+        ad = objs.get(self.adapter, {}).get(ADAPTER, {}) if self.adapter else {}
+        p, paired = self.pending, []
+        for path, ifs in sorted(objs.items()):
+            d = ifs.get(DEV)
+            if d and d.get("Paired") and mac_of(path):
+                u = [str(x).lower() for x in d.get("UUIDs", [])]
+                paired.append({"mac": mac_of(path), "name": self._name(path, d), "trusted": bool(d.get("Trusted")),
+                               "connected": bool(d.get("Connected")), "uuids": u[:32], "can_tether": UUID_NAP in u,
+                               "panu": UUID_PANU in u})
+        return {"adapter": {"powered": bool(ad.get("Powered")), "pairable": bool(ad.get("Pairable")),
+                            "discoverable": bool(ad.get("Discoverable")), "class": int(ad.get("Class") or 0)},
+                "agent": {"registered_at_start": self.agent_up}, "window_left": self.window_left(),
+                "pending": {"mac": p["mac"], "name": p["name"]} if p else None,
+                "last_refusals": list(self.refusals), "last_authorize_refusals": list(self.auth_refusals), "paired": paired}
 
     # ---- start ----
     def start(self):
@@ -131,6 +175,7 @@ class Btd:
         for k, v in (("Discoverable", False), ("Pairable", False)):   # nobody pairs until "Make discoverable"
             self._set(k, v)
         self.bus.agent()
+        self.agent_up = True
         self.apply()
         self.log("Bluetooth ready (%s)" % (objs[self.adapter][ADAPTER].get("Address") or self.adapter))
         self.changed()
@@ -194,9 +239,11 @@ class Btd:
         mac, name = mac_of(path), self._name(path)
         if not self.window_left():
             self.log("Refused pairing from %s (%s): cp0 is not discoverable" % (name, mac))
+            self.refused(mac, "window closed")
             return err()
         if self.pending:
             self.log("Refused pairing from %s (%s): another pairing is waiting" % (name, mac))
+            self.refused(mac, "another pairing pending")
             return err()
         code = "%06d" % (passkey % 1000000)
         self.pending = {"mac": mac, "name": name, "code": code, "ok": ok, "err": err,
@@ -216,6 +263,7 @@ class Btd:
             self.log("Pairing with %s (%s) confirmed" % (p["name"], p["mac"]))
         else:
             p["err"]()
+            self.refused(p["mac"], "timed out" if why == "no answer" else "rejected")
             self.log("Pairing with %s (%s) rejected%s" % (p["name"], p["mac"], ": " + why if why else ""))
         self.changed()
         return True
@@ -225,7 +273,16 @@ class Btd:
         if p:
             p["timer"].cancel()
             self.log("Pairing with %s (%s) cancelled by the device" % (p["name"], p["mac"]))
+            self.refused(p["mac"], "failed: cancelled by the device")
             self.changed()
+        else:
+            self.log("Pairing cancelled by bluetoothd")
+            self.refused(None, "failed: cancelled by bluez")
+
+    def agent_no_code(self, path, kind):
+        """RequestPinCode / RequestPasskey / DisplayPinCode: the phone wants a PIN or passkey, the agent only does yes/no."""
+        self.log("Refused %s from %s (%s): only numeric comparison" % (kind, self._name(path), mac_of(path)))
+        self.refused(mac_of(path), "no code method")
 
     def agent_authorize(self, path, uuid, ok, err):
         """AuthorizeService (uuid) or RequestAuthorization (None: pairing with no code): paired + trusted only."""
@@ -235,6 +292,10 @@ class Btd:
         self.log("Refused %s from %s (%s): %s" % ("service " + uuid if uuid else "pairing without a code",
                                                  self._name(path, d), mac_of(path), "not paired and trusted" if uuid
                                                  else "only numeric-comparison pairing is accepted"))
+        if uuid:
+            self.auth_refusals = (self.auth_refusals + [{"t": int(time.time()), "mac": mac_of(path), "uuid": uuid}])[-5:]
+        else:
+            self.refused(mac_of(path), "no code method")
         err()
 
     def props_changed(self, path, iface, changed):
@@ -244,6 +305,9 @@ class Btd:
                 self.confirmed.discard(mac)
                 self._set("Trusted", True, path, DEV)
                 self.log("Paired and trusted: %s (%s)" % (self._name(path), mac))
+            if changed.get("Connected") is False and mac in self.confirmed:   # a yes was given, the link dropped before Paired
+                self.log("Pairing with %s (%s) failed: disconnected before it finished" % (self._name(path), mac))
+                self.refused(mac, "failed: disconnected before pairing finished")
             if "Connected" in changed:
                 self.log("%s (%s) %s" % (self._name(path), mac, "connected" if changed["Connected"] else "disconnected"))
                 if not changed["Connected"] and self.ble and self.ble["path"] == path:
@@ -471,15 +535,20 @@ class Btd:
         """One request dict from jbweb; reply(dict) exactly once, maybe later. Everything is validated here too."""
         op = req.get("op") if isinstance(req, dict) else None
         busy_ops = ("ble_scan", "ble_connect")
-        if op not in ("status", "discoverable", "confirm", "set", "ble_scan", "ble_connect", "ble_tree", "ble_read",
+        if op not in ("status", "diag", "discoverable", "confirm", "set", "ble_scan", "ble_connect", "ble_tree", "ble_read",
                       "ble_write", "ble_notify", "ble_disconnect", "ble_stop_notify"):
             return reply({"ok": False, "err": "unknown op"})
-        if op != "status" and not self.adapter:
+        if op not in ("status", "diag") and not self.adapter:
             return reply({"ok": False, "err": "Bluetooth is not ready"})
         if op in busy_ops and self.ble_busy:
             return reply({"ok": False, "err": "a BLE scan or connect is running"})
         if op == "status":
             return reply(dict(self.state(), ok=True, events=self.events[-20:]))
+        if op == "diag":
+            return reply(dict(self.diag(), ok=True))
+        if op in ("discoverable", "ble_scan", "ble_connect") or (op == "set" and req.get("pan") is True):
+            if bt_blocked(self.rfkill):
+                return reply({"ok": False, "err": "Bluetooth is off"})
         if op == "discoverable":
             why = self.discoverable()
             return reply({"ok": False, "err": why} if why else {"ok": True, "left": self.window_left()})
@@ -788,12 +857,12 @@ class Bluez:
 
             @d.service.method("org.bluez.Agent1", in_signature="o", out_signature="s")
             def RequestPinCode(self, device):
-                btd.log("Refused PIN pairing from %s: only numeric comparison" % mac_of(str(device)))
+                btd.agent_no_code(str(device), "RequestPinCode")
                 raise Rejected("PIN pairing is not accepted")
 
             @d.service.method("org.bluez.Agent1", in_signature="o", out_signature="u")
             def RequestPasskey(self, device):
-                btd.log("Refused passkey pairing from %s: only numeric comparison" % mac_of(str(device)))
+                btd.agent_no_code(str(device), "RequestPasskey")
                 raise Rejected("passkey entry is not accepted")
 
             @d.service.method("org.bluez.Agent1", in_signature="ouq", out_signature="")
@@ -802,6 +871,7 @@ class Bluez:
 
             @d.service.method("org.bluez.Agent1", in_signature="os", out_signature="")
             def DisplayPinCode(self, device, pincode):
+                btd.agent_no_code(str(device), "DisplayPinCode")
                 raise Rejected("PIN pairing is not accepted")
 
             @d.service.method("org.bluez.Agent1", in_signature="ou", out_signature="", async_callbacks=("ok", "err"))

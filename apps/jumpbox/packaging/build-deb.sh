@@ -29,6 +29,7 @@ install -D -m 0644 "$PK/dnsmasq-jumpbox.conf" "$STAGE/etc/dnsmasq.d/jumpbox.conf
 install -D -m 0644 "$PK/40-cp0-harden.conf" "$STAGE/etc/ssh/sshd_config.d/40-cp0-harden.conf"
 install -D -m 0644 "$PK/90-jumpbox-zram.conf" "$STAGE/etc/sysctl.d/90-jumpbox-zram.conf"
 install -D -m 0644 "$PK/jumpbox-cpufreq.conf" "$STAGE/usr/lib/tmpfiles.d/jumpbox-cpufreq.conf"
+install -D -m 0644 "$PK/71-jumpbox-rfkill.rules" "$STAGE/usr/lib/udev/rules.d/71-jumpbox-rfkill.rules"
 install -D -m 0644 "$HERE/README.md" "$STAGE/usr/share/doc/jumpbox/README.md"
 install -m 0644 "$PK/copyright" "$STAGE/usr/share/doc/jumpbox/copyright"
 mkdir -p "$STAGE/DEBIAN" "$OUT"

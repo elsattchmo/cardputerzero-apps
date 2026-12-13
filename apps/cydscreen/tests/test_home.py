@@ -191,6 +191,71 @@ class Hud(unittest.TestCase):
         self.assertTrue(0 <= c <= 100)
         self.assertEqual(c, 67)
 
+    def test_net_rates_from_two_reads(self):
+        hdr = "Inter-|a\n face |b\n"
+        row = lambda n, rx, tx: "  %s: %d 1 0 0 0 0 0 0 %d 1 0 0 0 0 0 0\n" % (n, rx, tx)
+        put(self.root, "proc/net/dev", hdr + row("lo", 5, 5) + row("wlan0", 1000, 400))
+        t = [50.0]
+        with mock.patch.object(h, "_now", lambda: t[0]):
+            self.assertEqual(h.net_rates(self.root), {})
+            put(self.root, "proc/net/dev", hdr + row("lo", 9, 9) + row("wlan0", 5000, 1400))
+            t[0] += 2
+            self.assertEqual(h.net_rates(self.root), {"wlan0": (2000.0, 500.0)})
+
+    def test_ip_addrs_full_masks(self):
+        js = ('[{"ifname":"lo","addr_info":[{"family":"inet","local":"127.0.0.1","prefixlen":8}]},'
+              '{"ifname":"wlan0","addr_info":[{"family":"inet6","local":"fe80::1","prefixlen":64},'
+              '{"family":"inet","local":"192.0.2.20","prefixlen":24}]}]')
+        h._slow.clear()
+        self.assertEqual(h.ip_addrs(lambda k: js)["wlan0"], ["192.0.2.20 255.255.255.0"])
+        h._slow.clear()
+        self.assertEqual(h.ip_addrs(lambda k: None), {})
+
+    def test_hud_reads_clients_and_profiles(self):
+        st = "OK ap=1 routing=0 busy=0 ssid=JB channel=6 clients=3 uplink=wifi internet=1 profiles=lab,cam err=-"
+        d = h.hud_read(self.root, lambda k: st if k == "jumpbox" else None)
+        self.assertEqual((d["clients"], d["profiles"], d["uplink"]), (3, "lab,cam", "wifi"))
+        h._slow.clear()
+        d = h.hud_read(self.root, lambda k: None)
+        self.assertEqual((d["clients"], d["profiles"], d["uplink"]), (None, None, None))
+        h._slow.clear()
+        d = h.hud_read(self.root, lambda k: st.replace("lab,cam", "-") if k == "jumpbox" else None)
+        self.assertIsNone(d["profiles"])
+
+    def test_event_log_texts(self):
+        log = h.EventLog()
+        w = time.mktime((2026, 12, 12, 14, 12, 0, 0, 0, -1))
+        base = {"ssid": None, "tailscale": "Stopped", "hotspot": False, "eth": ""}
+        log.feed(base, w)
+        self.assertEqual(log.lines(), [])
+        log.feed(dict(base, ssid="Site"), w)
+        log.feed(dict(base, ssid="Site", tailscale="Running"), w)
+        self.assertEqual(log.lines(), ["14:12 Tailscale connected", "14:12 Wi-Fi joined Site"])
+        log.feed(dict(base, ssid="Site", hotspot=True, eth="up"), w)
+        self.assertEqual(log.lines(4), ["14:12 Ethernet up", "14:12 Hotspot on", "14:12 Tailscale off", "14:12 Tailscale connected"])
+        for i in range(25):
+            log.feed(dict(base, ssid="A" if i % 2 else ""), w)
+        self.assertEqual(len(log.lines(99)), 20)
+
+    def test_event_log_losses_and_failed_reads(self):
+        log = h.EventLog()
+        w = time.mktime((2026, 12, 12, 14, 12, 0, 0, 0, -1))
+        up = {"ssid": "Site", "tailscale": "Running", "hotspot": True, "eth": "up"}
+        log.feed(up, w)
+        log.feed({"ssid": None, "tailscale": None, "hotspot": None, "eth": None}, w)   # failed reads: nothing
+        self.assertEqual(log.lines(), [])
+        log.feed(up, w)
+        self.assertEqual(log.lines(), [])
+        log.feed({"ssid": "", "tailscale": "Stopped", "hotspot": False, "eth": ""}, w)
+        self.assertEqual(sorted(log.lines(9)), sorted(["14:12 Wi-Fi lost", "14:12 Tailscale off", "14:12 Hotspot off",
+                                                       "14:12 Ethernet down"]))
+
+    def test_ip_addrs_skips_malformed(self):
+        js = '[{"ifname":"x","addr_info":[{"family":"inet","local":"203.0.113.4"}]},' \
+             '{"ifname":"eth0","addr_info":[{"family":"inet","local":"10.0.0.2","prefixlen":16}]}]'
+        h._slow.clear()
+        self.assertEqual(h.ip_addrs(lambda k: js), {"eth0": ["10.0.0.2 255.255.0.0"]})
+
 
 def px(buf, x, y):
     return struct.unpack_from("<H", buf, 2 * (y * 320 + x))[0]
@@ -309,7 +374,7 @@ class HistoryTest(unittest.TestCase):
                 super().extend(x)
         hi.d = {k: Spy() for k in hi.KEYS}
         hi.add({}, 0)
-        self.assertEqual((seen, hi.n), ([0] * 3, 1))
+        self.assertEqual((seen, hi.n), ([0] * len(hi.KEYS), 1))
 
     def test_history_old_samples_become_gaps(self):
         hi = h.History()
@@ -617,6 +682,25 @@ class HomePrefs(unittest.TestCase):
         self.assertEqual((h.stat_text("uptime", 59 * 60), h.stat_text("uptime", 2 * 86400 + 3600)), ("59m", "2d 1h"))
         self.assertEqual((h.stat_text("mem", 412), h.stat_text("load", 0.4), h.stat_text("cpu", None)),
                          ("412 MB", "0.40", h.NA))
+
+    def test_cyd_stats(self):
+        """Task 10: the CYD's own stats are choices, parse, and render from the HUD; "no value" is NA."""
+        for k in ("cyd_link", "cyd_fps", "cyd_up"):
+            self.assertIn(k, h.STATS)
+            self.assertIn(k, h.STAT_NAMES)
+            self.assertEqual(h.stat_text(k, None), h.NA)
+        self.assertEqual(h.parse_list("cyd_link,cyd_fps,cyd_up,cpu", h.STATS, 3), ["cyd_link", "cyd_fps", "cyd_up"])
+        self.assertEqual((h.stat_text("cyd_link", "Grove 2.5M"), h.stat_text("cyd_fps", 24.4), h.stat_text("cyd_up", 3 * 3600 + 720)),
+                         ("Grove 2.5M", "24", "3h 12m"))
+        self.assertEqual(h.STAT_INFO["cyd_fps"][3:6], ("cyd_fps", 0, 30))
+
+    @unittest.skipUnless(CAN_DRAW, "needs Pillow and the DejaVu fonts")
+    def test_cyd_stats_draw(self):
+        s = h.HomeSource()
+        s.stats = ["cyd_link", "cyd_fps", "cyd_up"]
+        for hud in ({"cyd_link": "USB", "cyd_fps": 20.0, "cyd_up": 600}, {}):
+            s.hud = hud
+            self.assertTrue(s.read())
 
     def test_mem_levels(self):
         self.assertEqual([h.warn_level({"mem_mb": v})["mem"] for v in (151, 149, 80, 79)], ["ok", "amber", "amber", "red"])

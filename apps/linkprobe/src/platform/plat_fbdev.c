@@ -24,12 +24,15 @@ _Static_assert(KEY_BACK < 32 && KEY_NEXT < 32 && KEY_OK < 32, "plat.h key kinds,
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <time.h>
 #include <unistd.h>
 
 #include "../ui/gfx.h"
 
-static int fb_fd = -1, kb_fd = -1, rk_fd = -1;   /* rk: jbweb's remote keys */
+static int fb_fd = -1, kb_fd = -1, rk_fd = -1, ts_fd = -1;   /* rk: jbweb's remote keys; ts: touchscreen */
+static int ts_down, ts_x, ts_y, ts_dirty, ts_wanted;   /* ts_wanted: the app called plat_has_touch */
 static uint8_t *fb_mem;
 static size_t fb_len;
 static struct fb_var_screeninfo vinfo;
@@ -38,9 +41,11 @@ static double esc_down_at;
 static int esc_long_sent, shift;
 static double rk_next_scan;                       /* look for the remote keys again from then (every 2 s) */
 static const char *input_dir = "/dev/input";      /* tests point these elsewhere */
+static const char *sys_root = "";                 /* "/sys/class/graphics/..." under it */
 static int evdev_name(int fd, char *buf, size_t n) { return ioctl(fd, EVIOCGNAME(n), buf) < 0 ? -1 : 0; }
 static int (*dev_name)(int fd, char *buf, size_t n) = evdev_name;
 #define REMOTE_KEYS "jbweb-remote-keys"
+#define TOUCH_NAME "cydscreen-touch"
 
 static double mono(void)
 {
@@ -139,6 +144,62 @@ static int open_remote_keys(void)
     return found;
 }
 
+static int is_touch(int fd)
+{
+    unsigned long ab[ABS_MAX / (8 * sizeof(unsigned long)) + 1], kb[KEY_MAX / (8 * sizeof(unsigned long)) + 1];
+    memset(ab, 0, sizeof ab);
+    memset(kb, 0, sizeof kb);
+    if (ioctl(fd, EVIOCGBIT(EV_ABS, sizeof ab), ab) < 0 || ioctl(fd, EVIOCGBIT(EV_KEY, sizeof kb), kb) < 0)
+        return 0;
+#define BIT_(a, b) (((a)[(b) / (8 * sizeof(unsigned long))] >> ((b) % (8 * sizeof(unsigned long)))) & 1)
+    return BIT_(ab, ABS_X) && BIT_(ab, ABS_Y) && BIT_(kb, BTN_TOUCH);
+}
+
+/* fb<fbn> is the CYD slot's virtual framebuffer: its sysfs device is a cpzvfb.* platform device */
+static int fb_is_cpzvfb(int fbn)
+{
+    char p[300], l[300];
+    snprintf(p, sizeof p, "%s/sys/class/graphics/fb%d/device", sys_root, fbn);
+    ssize_t n = readlink(p, l, sizeof l - 1);
+    if (n < 0)
+        return 0;
+    l[n] = 0;
+    const char *b = strrchr(l, '/');
+    return !strncmp(b ? b + 1 : l, "cpzvfb", 6);
+}
+
+/* the device named cydscreen-touch (only for an app drawing on fb<fbn> = cpzvfb: the slot's touch is visible to every
+ * process, and the Cardputer's own LCD is no touchscreen), else the first with ABS_X, ABS_Y and BTN_TOUCH */
+static int open_touch(int fbn)
+{
+    int slot = fb_is_cpzvfb(fbn);
+    DIR *d = opendir(input_dir);
+    if (!d)
+        return -1;
+    struct dirent *e;
+    int found = -1, fallback = -1;
+    while (found < 0 && (e = readdir(d))) {
+        if (strncmp(e->d_name, "event", 5))
+            continue;
+        char p[300], name[64] = "";
+        snprintf(p, sizeof p, "%s/%s", input_dir, e->d_name);
+        int fd = open(p, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0)
+            continue;
+        int named = !dev_name(fd, name, sizeof name) && !strcmp(name, TOUCH_NAME);
+        if (named && slot)
+            found = fd;
+        else if (!named && fallback < 0 && is_touch(fd))
+            fallback = fd;
+        else
+            close(fd);
+    }
+    closedir(d);
+    if (found >= 0 && fallback >= 0)
+        close(fallback);
+    return found >= 0 ? found : fallback;
+}
+
 int plat_init(void)
 {
     char path[64];
@@ -160,6 +221,8 @@ int plat_init(void)
     kb_fd = open_kb();
     if (kb_fd < 0)
         fprintf(stderr, "linkprobe: no keyboard found\n");
+    struct stat st;
+    ts_fd = open_touch(fstat(fb_fd, &st) == 0 && S_ISCHR(st.st_mode) ? (int)minor(st.st_rdev) : -1);
     return 0;
 }
 
@@ -331,9 +394,42 @@ int plat_poll_raw(int *code, int *value)
     return 0;
 }
 
+/* one event: 1 and *down, *x, *y set at the SYN that ends a report with a touch change */
+static int touch_event(struct input_event ev, int *down, int *x, int *y)
+{
+    if (ev.type == EV_ABS && ev.code == ABS_X) ts_x = ev.value, ts_dirty = 1;
+    else if (ev.type == EV_ABS && ev.code == ABS_Y) ts_y = ev.value, ts_dirty = 1;
+    else if (ev.type == EV_KEY && ev.code == BTN_TOUCH) ts_down = ev.value != 0, ts_dirty = 1;
+    else if (ev.type == EV_SYN && ev.code == SYN_REPORT && ts_dirty) {
+        ts_dirty = 0;
+        *down = ts_down, *x = ts_x, *y = ts_y;
+        return 1;
+    }
+    return 0;
+}
+
+int plat_poll_touch(int *down, int *x, int *y)
+{
+    struct input_event ev;
+    ssize_t n;
+    if (ts_fd < 0)
+        return 0;
+    while ((n = read(ts_fd, &ev, sizeof ev)) == (ssize_t)sizeof ev)
+        if (touch_event(ev, down, x, y))
+            return 1;
+    if (!(n < 0 && (errno == EAGAIN || errno == EINTR))) {   /* gone: stop polling it */
+        close(ts_fd);
+        ts_fd = -1;
+    }
+    return 0;
+}
+
+int plat_has_touch(void) { ts_wanted = 1; return ts_fd >= 0; }
+
 int plat_input_fds(int *fds, int n)
 {
     int k = 0;
+    if (ts_wanted && ts_fd >= 0 && k < n) fds[k++] = ts_fd;
     if (kb_fd >= 0 && k < n) fds[k++] = kb_fd;
     if (rk_fd >= 0 && k < n) fds[k++] = rk_fd;
     return k;
@@ -378,7 +474,9 @@ void plat_shutdown(void)
     if (fb_fd >= 0) close(fb_fd);
     if (kb_fd >= 0) close(kb_fd);
     if (rk_fd >= 0) close(rk_fd);
+    if (ts_fd >= 0) close(ts_fd);
+    ts_down = ts_dirty = ts_wanted = 0;
     fb_mem = NULL; /* plat_init may follow (cyd-launcher lets go of the screen and keys while an app runs) */
-    fb_fd = kb_fd = rk_fd = -1;
+    fb_fd = kb_fd = rk_fd = ts_fd = -1;
     esc_down_at = 0;
 }

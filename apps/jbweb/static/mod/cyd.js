@@ -1,6 +1,6 @@
 "use strict";
 // CYD screen page: the cydscreen service's controls over its app socket (module cyd). Status and firmware, every screen
-// setting from cydscreen's own schema (the screen link's Wi-Fi too), the CYD radio's Wi-Fi scan, the listen-only monitor with its captures, and the benchmark. Reads every 2 s while visible.
+// setting from cydscreen's own schema (the screen link's Wi-Fi too), the CYD radio's Wi-Fi scan, a board's Bluetooth scan, Cast (a board's VNC viewer), the listen-only monitor with its captures, and the benchmark. Reads every 2 s while visible.
 // Screens: Apps mode on/off, what each screen runs, the keyboard, open and close. With no cydscreen the page says so and shows nothing else.
 jbw.page("cyd", (root) => {
   const { h, api, ui } = jbw;
@@ -69,13 +69,15 @@ jbw.page("cyd", (root) => {
   }
 
   // ---- Screen settings, from cydscreen's schema ----
+  const RADIO_KEYS = ["wifi_radio", "bt_radio"];
   const setForm = h("div", { class: "form" });
   const screenCard = ui.card("Settings", setForm);
   async function loadSettings() {
     const r = await A("settings");
     if (!r.ok) { setForm.replaceChildren(h("p", { class: "err", text: ui.errText(r) })); return; }
     const schema = r.j.schema || {}, vals = r.j.values || {};
-    const keys = Object.keys(schema);
+    // the radio switches only on a board that has them (status.radio)
+    const keys = Object.keys(schema).filter((k) => (st && st.radio) || !RADIO_KEYS.includes(k));
     if (keys.join() === schemaKeys) return;   // already drawn: keep what the user is typing
     schemaKeys = keys.join();
     // sections in the order cydscreen lists them (its schema's "group"); one without a group goes under "Other"
@@ -128,8 +130,9 @@ jbw.page("cyd", (root) => {
   }
   function settingField(k, d, v) {
     const label = d.label || k;
-    let el;
+    let el, onOff = false;
     if (d.type === "bool") { el = h("input", { type: "checkbox" }); el.checked = !!v; }
+    else if (RADIO_KEYS.includes(k)) { el = h("input", { type: "checkbox", role: "switch" }); el.checked = v === "on"; onOff = true; }   // on/off, shown as a switch
     else if (d.type === "choice") el = sel((d.choices || []).map((c, i) => [String(c), String((d.names || [])[i] ?? c)]), String(v));
     else if (d.type === "int") el = num(v == null ? "" : v, d.min, d.max);
     else {
@@ -140,6 +143,18 @@ jbw.page("cyd", (root) => {
     }
     const err = h("p", { class: "err", hidden: "" });
     el.addEventListener("change", async () => {
+      if (onOff) {   // a radio switch: off over its own link asks first; busy while saving; a failure goes back
+        const on = el.checked;
+        el.disabled = true;
+        const go = on || k !== "wifi_radio" || !st || st.link !== "wifi" || await ui.confirm(jbw.words.cydWifiOff, { ok: "Turn Wi-Fi off", danger: true });
+        const r = go ? await A("set", { key: k, value: on ? "on" : "off" }) : null;
+        if (!r || !r.ok) el.checked = !on;
+        el.disabled = false;
+        err.hidden = !r || r.ok;
+        err.textContent = r && !r.ok ? ui.errText(r) : "";
+        if (r && r.ok) ui.toast(label + " saved");
+        return;
+      }
       const value = d.type === "bool" ? el.checked : d.type === "int" ? Number(el.value) : d.type === "choice" && typeof (d.choices || [])[0] === "number" ? Number(el.value) : el.value;
       const r = await A("set", { key: k, value });
       err.hidden = r.ok;
@@ -164,9 +179,140 @@ jbw.page("cyd", (root) => {
     showAge();
     return r;
   }, { busy: "Scanning (up to 8 s)…", done: (r) => (r.j.networks || []).length + " networks" });
-  const showAge = () => { scanAge.hidden = !scanAt; if (scanAt) scanAge.textContent = "Scanned " + ago(scanAt); };
+  const showAge = () => {
+    scanAge.hidden = !scanAt; if (scanAt) scanAge.textContent = "Scanned " + ago(scanAt);
+    bleAge.hidden = !bleAt; if (bleAt) bleAge.textContent = "Scanned " + ago(bleAt);
+  };
   const scanCard = ui.card("Wi-Fi scan (CYD radio)", h("p", { class: "muted", text: "What the CYD's own radio hears. It can't scan while it monitors." }),
     h("div", { class: "btns" }, scanBtn), scanWhy, scanAge, scanTbl);
+
+  // ---- Bluetooth scan (a board with its own Bluetooth: status.ble_scan). Names come from the air: text nodes only. ----
+  const bleBtn = ui.btn("Scan", "primary"), bleAge = h("p", { class: "note", hidden: "" });
+  const bleTbl = ui.table(["Name", "MAC", "Signal", "Company"], []);
+  let bleAt = null;
+  const company = (c) => (c == null ? "—" : "0x" + c.toString(16).toUpperCase().padStart(4, "0"));
+  ui.action(bleBtn, async () => {
+    const r = await A("ble-scan", { seconds: 10 });
+    if (!r.ok) return r;
+    bleAt = r.j.at;
+    bleTbl.rows((r.j.devices || []).map((x) => [x.name || "(no name)", x.mac + (x.addr_type === "random" ? " (random)" : ""), sig(x.rssi), company(x.company)]));
+    showAge();
+    return r;
+  }, { busy: "Scanning (10 s)…", done: (r) => (r.j.devices || []).length + " devices" });
+  const bleCard = ui.card("Bluetooth scan", h("p", { class: "muted", text: "Bluetooth LE devices the board's own radio hears in 10 s, strongest first." }),
+    h("div", { class: "btns" }, bleBtn), bleAge, bleTbl);
+  bleCard.hidden = true;
+
+  // ---- Cast (a board with CAPS vnc: status.vnc): the board shows a PC or phone over Wi-Fi (VNC). Names come from the
+  // network: text nodes only. Only the form's Cast sends a password (once, then the field is cleared, success or not); a row's
+  // Cast never does: scan rows come from mDNS, and anyone on the board's network can advertise one. Its Use puts it in the form.
+  // Accept casts (status.cast.accept not null): the switch, the answer to a cast that is asking, the devices allowed always.
+  let castFound = [], castRows = "", allowRows = "", castTried = null;
+  const castNet = h("p", { class: "note", hidden: "" }), castLine = h("p", { role: "status" });
+  const castTbl = ui.table(["Name", "Address", ""], []);
+  const cHost = h("input", { maxlength: "69", autocomplete: "off", placeholder: "my-pc.local or 192.0.2.20:1" });
+  const cPass = h("input", { type: "password", autocomplete: "off", maxlength: "8" }), cSave = h("input", { type: "checkbox" });
+  const cGo = h("button", { type: "submit", class: "primary", text: "Cast" });
+  const cForm = h("form", { class: "form" }, ui.field("Host[:port]", cHost, "After the colon: a display (0–99) or a port"),
+    ui.field("Password", cPass, "Up to 8 characters; empty if none or saved on the board"), ui.field("Remember password on the board", cSave), h("div", { class: "btns" }, cGo));
+  const castThen = (r) => { tick(); return r; };
+  const castTo = (host, port, password, save) => A("cast-start", { host, port, password, save }).then(castThen);
+  const netWords = (n) => n.state === "connected" ? "Board on " + ([n.ssid, n.ip].filter(Boolean).join(" · ") || "Wi-Fi")
+    : n.state === "connecting" ? "Board joining " + (n.ssid || "its network") + "…"
+    : n.radio === false ? "Board Wi-Fi off" : n.ssid ? "Board not on " + n.ssid : "Board has no Wi-Fi network set";
+  const cAccept = h("input", { type: "checkbox" }), acceptNote = h("p", { class: "note", hidden: "" });
+  const listenNote = h("p", { class: "note", hidden: "", text: "The board isn't listening now: its Wi-Fi isn't joined, it is asleep, or it is short of memory." });
+  cAccept.addEventListener("change", async () => {
+    const on = cAccept.checked, r = await A("cast-accept", { on });
+    acceptNote.hidden = r.ok;
+    if (!r.ok) { cAccept.checked = !on; acceptNote.textContent = ui.errText(r); }
+    tick();
+  });
+  const aOnce = ui.btn("Allow this time", "primary"), aAlways = ui.btn("Always allow"), aDeny = ui.btn("Deny", "danger");
+  // a cast asking for its VNC password (status.cast.needs_password): the field goes with the answer once, then is cleared;
+  // empty: what was typed on the Cardputer. Saved on the board only with Save and Always allow
+  const aPass = h("input", { type: "password", autocomplete: "off", maxlength: "8" }), aSave = h("input", { type: "checkbox" });
+  const askPw = h("div", { hidden: "" }, ui.field("Its VNC password", aPass, "Up to 8 characters; or type it on the Cardputer"), ui.field("Save it on the board (with Always allow)", aSave));
+  for (const [b, answer] of [[aOnce, "once"], [aAlways, "always"], [aDeny, "deny"]])
+    ui.action(b, () => {
+      const body = { answer };
+      if (!askPw.hidden && answer !== "deny") Object.assign(body, { password: aPass.value, save: aSave.checked });
+      aPass.value = "";
+      return A("cast-approve", body).then(castThen);
+    }, { busy: "Answering…", done: answer === "deny" ? "Denied" : "Allowed" });
+  const castAsk = h("div", { hidden: "" }, askPw, h("div", { class: "btns" }, aOnce, aAlways, aDeny));
+  const allowTbl = ui.table(["Allowed device", "Address", ""], []), allowNone = h("p", { class: "muted", text: "No devices allowed always." });
+  const aForgetAll = ui.btn("Forget all", "danger");
+  ui.action(aForgetAll, () => A("cast-forget", { all: true }).then(castThen), { confirm: () => "Forget every device allowed always? They will be asked again.", ok: "Forget all", busy: "Forgetting…", done: "Forgotten" });
+  const castListen = h("div", { hidden: "" }, ui.field("Accept casts from PCs and phones", cAccept), h("p", { class: "note", text: "The PC or phone connects to the board's port 5500: droidVNC-NG's reverse connection, TightVNC's \"attach listening viewer\", x11vnc -connect. A device not allowed yet is asked on the board (and here)." }),
+    acceptNote, listenNote, h("p", { class: "note", text: "Allowed always: these start at once, without asking. A device is known by its address and desktop name: a convenience, not a check of who it is." }),
+    allowNone, allowTbl, h("div", { class: "btns" }, aForgetAll));
+  ui.action(cGo, () => {   // host, host:N (N < 100: display N, port 5900 + N) or host:port, as on the board
+    const password = cPass.value, v = cHost.value.trim(), i = v.indexOf(":"), host = i < 0 ? v : v.slice(0, i), p = i < 0 ? "0" : v.slice(i + 1);
+    cPass.value = "";
+    if (!/^[0-9]{1,5}$/.test(p) || Number(p) > 65535) return { ok: false, j: { err: "After the colon: a display (0–99) or a port (100–65535)." } };
+    const n = Number(p);
+    return castTo(host, n < 100 ? 5900 + n : n, password, cSave.checked);
+  }, { form: cForm, busy: "Connecting…", done: "Connecting…" });
+  const cScan = ui.btn("Scan", "primary"), cResume = ui.btn("Resume last"), cStop = ui.btn("Stop", "danger"), cWifi = ui.btn("Turn Wi-Fi on");
+  ui.action(cScan, async () => {
+    const r = await A("cast-scan", { seconds: 3 });
+    if (!r.ok) return r;
+    const n = r.j.network || {};
+    castNet.hidden = false;
+    castNet.textContent = netWords(n);
+    castFound = r.j.sources || [];
+    if (st && st.cast) renderCast(st.cast);
+    return r;
+  }, { busy: "Looking (3 s)…", done: (r) => (r.j.sources || []).length + " found" });
+  ui.action(cResume, () => A("cast-resume").then(castThen), { busy: "Connecting…", done: "Connecting…" });
+  ui.action(cStop, () => A("cast-stop").then(castThen), { busy: "Stopping…", done: "Cast stopped" });
+  ui.action(cWifi, () => A("set", { key: "wifi_radio", value: "on" }).then(castThen), { busy: "Turning on…", done: "Wi-Fi on" });
+  const castCard = ui.card("Cast", h("p", { class: "muted", text: "Show a PC or phone on the board over Wi-Fi (VNC). Touch is the mouse." }),
+    h("p", { class: "note", text: jbw.words.castMac }), castNet, castLine, castAsk, h("div", { class: "btns" }, cScan, cResume, cStop, cWifi), castTbl, cForm, castListen);
+  castCard.hidden = true;
+  function renderCast(c) {   // status.cast: state, why, reason, host, port, name, w, h, saved; accept, allowed, incoming
+    const at = (c.host || "") + (c.port && c.port !== 5900 ? ":" + c.port : "");
+    castLine.textContent = c.state === "asking" && c.needs_password ? (c.host || "A device") + " asks to cast here with its VNC password: type it here or on the Cardputer"
+      : c.state === "asking" ? (c.name || "A device") + " (" + (c.host || "—") + ") asks to cast here: answer here or on the board"
+      : c.state === "on" ? "Casting " + (c.name ? c.name + " (" + (c.incoming ? "from " : "") + at + ")" : at) + (c.w ? " · " + c.w + " × " + c.h : "")
+      : c.state === "connecting" ? (c.incoming ? "Cast coming in from " : "Connecting to ") + at + "…"
+      : c.state === "failed" ? "Failed: " + (c.reason || c.why || "no reason given") + (at ? " (" + at + ")" : "")
+      : c.why === "denied" ? "Denied a cast from " + (c.name ? c.name + " (" + at + ")" : at) : "Not casting";
+    castLine.className = c.state === "failed" ? "err" : "";
+    castAsk.hidden = c.state !== "asking";
+    if (askPw.hidden !== !(c.state === "asking" && c.needs_password)) { askPw.hidden = !askPw.hidden; aPass.value = ""; aSave.checked = false; }
+    // a row's cast (no password sent) that wants one: the form gets its address (its saved password may be under a name)
+    if (castTried && c.state === "failed" && c.why === "password" && castTried === c.host + ":" + c.port) {
+      cHost.value = castTried; castTried = null; cPass.focus();
+    } else if (c.state === "on" || c.state === "failed") castTried = null;
+    castListen.hidden = c.accept == null;
+    if (c.accept != null && document.activeElement !== cAccept) cAccept.checked = !!c.accept;
+    listenNote.hidden = !(c.accept && c.listening === false);
+    const al = c.allowed || [], akey = JSON.stringify(al);
+    if (akey !== allowRows) {
+      allowRows = akey;
+      allowNone.hidden = al.length > 0; allowTbl.hidden = !al.length; aForgetAll.hidden = !al.length;
+      allowTbl.rows(al.map((d) => {   // forgotten by who it is (address and name), not by its place in this list
+        const f = ui.btn("Forget");
+        ui.action(f, () => A("cast-forget", { addr: d.addr || "", name: d.name || "" }).then(castThen), { busy: "Forgetting…", done: "Forgotten" });
+        return [d.name || "(no desktop name)", d.addr || "—", f];
+      }));
+    }
+    cResume.hidden = !c.host || !!c.incoming;   // resume dials the last source: an incoming cast is none
+    cStop.hidden = c.state !== "connecting" && c.state !== "on";
+    cWifi.hidden = c.why !== "wifi_off";
+    const rows = castFound.map((x) => [x.name || x.host || x.ip || "—", x.ip || "", x.port]).concat((c.saved || []).map((x) => [x.name || x.host || "—", x.host || "", x.port]));
+    const key = JSON.stringify(rows);
+    if (key === castRows) return;   // the same rows: keep the buttons (one may be busy)
+    castRows = key;
+    castTbl.rows(rows.map(([name, host, port]) => {
+      const b = ui.btn("Cast"), use = ui.btn("Use");   // no password: the board's saved one, or it fails asking for one
+      ui.action(b, () => { castTried = host + ":" + port; return castTo(host, port, "", false); }, { busy: "Connecting…", done: "Connecting…" });
+      use.addEventListener("click", () => { cHost.value = host + ":" + port; cPass.focus(); });
+      return [name, host + ":" + port, h("div", { class: "btns" }, b, use)];
+    }));
+  }
 
   // ---- Monitor (listen only) ----
   const mChan = sel([["hop", "Hop channels 1-13"], ...Array.from({ length: 13 }, (_, i) => [String(i + 1), "Channel " + (i + 1)])], "hop");
@@ -240,6 +386,27 @@ jbw.page("cyd", (root) => {
     return r;
   }, { form: bForm, busy: "Running…", done: "Benchmark done" });
   const benchCard = ui.card("Benchmark", bForm, bOut);
+
+  // ---- Diagnostics: the CYD's own counters (firmware 0.12.1+), read on Refresh only ----
+  const dOut = h("dl", { class: "kv" }), dBtn = ui.btn("Refresh");
+  const kb = (b) => Math.round(b / 1024) + " KB";
+  ui.action(dBtn, async () => {
+    const r = await A("diag");
+    if (!r.ok) { dOut.replaceChildren(h("p", { class: "muted", text: ui.errText(r) })); return { ok: true }; }   // old firmware: its words are the card's text
+    const d = r.j.diag || {}, up = Math.floor(d.uptime_s || 0), c = d.crash, has = (x) => x != null;
+    const paren = (x) => has(x) ? " (" + x + ")" : "";
+    const rows = [[has(d.reset) && "Last reset", d.reset + paren(has(d.reset_code) ? "code " + d.reset_code : null)],
+      [has(d.boots) && "Boots", String(d.boots)],
+      [has(d.uptime_s) && "Uptime", Math.floor(up / 3600) + " h " + Math.floor(up % 3600 / 60) + " m"],
+      [has(d.max_loop_ms) && "Longest loop", d.max_loop_ms + " ms" + paren(d.max_loop_tag)],
+      [has(d.wifi_drops) && "Wi-Fi drops", d.wifi_drops + paren(d.wifi_reason || null)],
+      [has(d.heap_free) && "Heap", kb(d.heap_free) + " free" + (has(d.heap_min) ? " · " + kb(d.heap_min) + " min" : "")],
+      [c && (c.unreadable || c.cause) && "Last crash", c && (c.unreadable ? "a crash dump that couldn't be read"
+        : c.cause + (c.task ? " in " + c.task : "") + (c.pc ? " at " + c.pc : ""))]].filter(([k]) => k);   // a partial reply: missing rows left out
+    dOut.replaceChildren(...rows.flatMap(([k, v]) => [h("dt", { text: k }), h("dd", { text: v })]));
+    return r;
+  }, { busy: "Reading…" });
+  const diagCard = ui.card("Diagnostics", h("div", { class: "btns" }, dBtn), dOut);
 
   // ---- Video test: plays as the CYD's picture; fps and drops from the service ----
   const vSrc = sel([["pattern", "Test pattern"], ["file", "File in Videos"], ["url", "Link"]], "pattern");
@@ -349,10 +516,10 @@ jbw.page("cyd", (root) => {
     if (!(r.apps || []).length) sList.append(h("p", { class: "muted", text: "No apps to open." }));
   }
 
-  body.append(statusCard, screensCard, screenCard, scanCard, monCard, benchCard, videoCard);
+  body.append(statusCard, screensCard, screenCard, scanCard, bleCard, castCard, monCard, benchCard, diagCard, videoCard);
   root.append(head, downCard, body);
 
-  let wasUp = null, lastFw = null;
+  let wasUp = null, lastFw = null, lastRadio = false;
   async function tick() {
     clearTimeout(timer);
     if (dead) return;
@@ -369,8 +536,15 @@ jbw.page("cyd", (root) => {
         head.sub.textContent = "CYD Screen " + (st.version || "") + (st.board ? " · " + st.board : "");
         const fs = (st.firmware || {}).state;
         if (!wasUp) { loadFw(); loadSettings(); loadCaps(); loadSinks(); loadVideos(); }
-        else if (fs !== lastFw) loadFw();   // an update just started or ended: the button and versions follow
-        lastFw = fs;
+        else {
+          if (fs !== lastFw) loadFw();   // an update just started or ended: the button and versions follow
+          if (!!st.radio !== lastRadio) loadSettings();   // a board with radio switches linked or left
+        }
+        lastFw = fs; lastRadio = !!st.radio;
+        bleCard.hidden = !st.ble_scan;
+        castCard.hidden = !st.vnc;
+        if (!st.vnc) { castFound = []; castNet.hidden = true; }   // another board: its scan is gone
+        if (st.vnc && st.cast) try { renderCast(st.cast); } catch (e) { console.error(e); }
         const m = await A("monitor-state");
         const before = mon && mon.running;
         try { renderMon(m.ok ? m.j : null); } catch (e) { console.error(e); }

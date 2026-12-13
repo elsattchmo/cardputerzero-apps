@@ -5,7 +5,8 @@ polkit.addRule(function(action, subject) {
          action.id == "org.freedesktop.NetworkManager.settings.modify.system" ||
          action.id == "org.freedesktop.NetworkManager.wifi.share.protected" ||
          action.id == "org.freedesktop.NetworkManager.wifi.share.open" ||
-         action.id == "org.freedesktop.NetworkManager.wifi.scan") &&
+         action.id == "org.freedesktop.NetworkManager.wifi.scan" ||
+         action.id == "org.freedesktop.NetworkManager.enable-disable-wifi") &&
         subject.user == "jumpbox") {
         return polkit.Result.YES;
     }

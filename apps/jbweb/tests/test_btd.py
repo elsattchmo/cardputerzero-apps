@@ -133,7 +133,8 @@ class BtdBase(unittest.TestCase):
         def popen(argv, **kw):
             self.popens.append(argv)
             return type("P", (), {"terminate": lambda s: None, "wait": lambda s, t=None: 0, "kill": lambda s: None})()
-        return Btd(self.bus, self.loop, settings_path=self.settings, run=run, sys_net=os.path.join(self.d.name, "net"), popen=popen)
+        return Btd(self.bus, self.loop, settings_path=self.settings, run=run, sys_net=os.path.join(self.d.name, "net"), popen=popen,
+                    rfkill=os.path.join(self.d.name, "rfkill"))
 
     def tearDown(self):
         self.d.cleanup()
@@ -145,6 +146,33 @@ class BtdBase(unittest.TestCase):
 
     def logs(self):
         return [e["text"] for e in self.evs if e.get("ev") == "log"]
+
+
+class BlockedTest(BtdBase):
+    def block(self, soft):
+        for n, (t, v) in {"rfkill0": ("wlan", "1"), "rfkill1": ("bluetooth", soft)}.items():
+            os.makedirs(os.path.join(self.d.name, "rfkill", n), exist_ok=True)
+            for f, x in (("type", t), ("soft", v)):
+                with open(os.path.join(self.d.name, "rfkill", n, f), "w") as fh:
+                    fh.write(x + "\n")
+
+    def test_blocked_refuses_and_never_powers(self):
+        self.b.start()
+        self.block("1")
+        n = len(self.bus.sets)
+        self.assertTrue(self.b.state()["blocked"])
+        for req in ({"op": "discoverable"}, {"op": "ble_scan", "secs": 2}, {"op": "ble_connect", "mac": "AA:BB:CC:DD:EE:01"},
+                    {"op": "set", "pan": True}):
+            self.assertEqual(self.ask(req), {"ok": False, "err": "Bluetooth is off"}, req)
+        self.assertEqual(len(self.bus.sets), n)   # Powered never set
+        self.assertEqual(self.ask({"op": "set", "pan": False})["ok"], True)
+
+    def test_unblocked_and_no_rfkill_behave_as_before(self):
+        self.b.start()
+        self.assertFalse(self.b.state()["blocked"])   # no rfkill dir
+        self.block("0")
+        self.assertFalse(self.b.state()["blocked"])
+        self.assertEqual(self.ask({"op": "discoverable"}), {"ok": True, "left": 120})
 
 
 class PairingTest(BtdBase):
@@ -494,3 +522,97 @@ class ServerTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+NAP = "00001116-0000-1000-8000-00805f9b34fb"
+
+
+class DiagTest(BtdBase):
+    def why(self):
+        return [r["why"] for r in self.ask({"op": "diag"})["last_refusals"]]
+
+    def test_each_refusal_path_is_recorded_and_logged(self):
+        self.b.start()
+        self.bus.objs[PHONE] = {btd.DEV: {"Alias": "Pixel 7"}}
+        no = lambda: None
+        self.b.agent_confirm(PHONE, 1, no, no)                       # window closed
+        self.ask({"op": "discoverable"})
+        self.b.agent_confirm(PHONE, 123456, no, no)
+        self.b.agent_confirm(SENSOR, 2, no, no)                      # another pairing pending
+        self.b.answer(False, "rejected by the user")                 # rejected
+        self.b.agent_confirm(PHONE, 3, no, no)
+        self.loop.advance(60)                                        # timed out
+        for kind in ("RequestPinCode", "RequestPasskey", "DisplayPinCode"):
+            self.b.agent_no_code(PHONE, kind)
+        self.assertEqual(self.why(), ["window closed", "another pairing pending", "rejected", "timed out",
+                                      "no code method", "no code method", "no code method"])
+        r = self.ask({"op": "diag"})["last_refusals"][0]
+        self.assertEqual(set(r), {"t", "mac", "why"})
+        self.assertEqual(r["mac"], "AA:BB:CC:DD:EE:01")
+        self.assertNotIn("123456", json.dumps(self.ask({"op": "diag"})))
+        self.assertTrue(any("cp0 is not discoverable" in t for t in self.logs()))
+        self.assertTrue(any("RequestPinCode" in t for t in self.logs()))
+
+    def test_bluez_failures_and_last_ten(self):
+        self.b.start()
+        self.ask({"op": "discoverable"})
+        self.b.agent_confirm(PHONE, 1, lambda: None, lambda: None)
+        self.b.agent_cancel()                                        # the device gave up mid-pairing
+        self.b.agent_cancel()                                        # bluez cancelled with nothing waiting
+        self.b.agent_confirm(PHONE, 1, lambda: None, lambda: None)
+        self.b.answer(True)
+        self.b.props_changed(PHONE, btd.DEV, {"Connected": False})   # confirmed, never paired
+        self.assertEqual(self.why(), ["failed: cancelled by the device", "failed: cancelled by bluez",
+                                      "failed: disconnected before pairing finished"])
+        for _ in range(12):
+            self.b.agent_no_code(PHONE, "RequestPasskey")
+        self.assertEqual(len(self.why()), 10)
+
+    def test_diag_shape_and_tether(self):
+        self.assertFalse(self.ask({"op": "diag"})["adapter"]["powered"])   # not ready: still answers
+        self.b.start()
+        self.bus.objs[AD][btd.ADAPTER].update({"Pairable": True, "Discoverable": True, "Class": 0x6c0000})
+        self.bus.objs[PHONE] = {btd.DEV: {"Alias": "Pixel 7", "Paired": True, "Trusted": True, "Connected": False,
+                                          "UUIDs": [NAP.upper(), btd.UUID_PANU]}}
+        self.bus.objs[SENSOR] = {btd.DEV: {"Alias": "Tag", "Paired": False}}
+        d = self.ask({"op": "diag"})
+        self.assertEqual(d["adapter"], {"powered": True, "pairable": True, "discoverable": True, "class": 0x6c0000})
+        self.assertEqual(d["agent"], {"registered_at_start": True})
+        self.assertEqual((d["window_left"], d["pending"], d["last_refusals"]), (0, None, []))
+        self.assertEqual(d["paired"], [{"mac": "AA:BB:CC:DD:EE:01", "name": "Pixel 7", "trusted": True, "connected": False,
+                                        "uuids": [NAP, btd.UUID_PANU], "can_tether": True, "panu": True}])
+        self.ask({"op": "discoverable"})
+        self.b.agent_confirm(PHONE, 424242, lambda: None, lambda: None)
+        d = self.ask({"op": "diag"})
+        self.assertEqual(d["pending"], {"mac": "AA:BB:CC:DD:EE:01", "name": "Pixel 7"})
+        self.assertEqual(d["window_left"], 120)
+
+    def test_disconnect_then_reconnect_still_ends_trusted(self):
+        self.b.start()
+        self.ask({"op": "discoverable"})
+        self.b.agent_confirm(PHONE, 1, lambda: None, lambda: None)
+        self.b.answer(True)
+        self.b.props_changed(PHONE, btd.DEV, {"Connected": False})
+        self.b.props_changed(PHONE, btd.DEV, {"Connected": True})
+        self.b.props_changed(PHONE, btd.DEV, {"Paired": True})
+        self.assertIn((PHONE, "Trusted", True), self.bus.sets)
+        self.assertEqual(self.why(), ["failed: disconnected before pairing finished"])
+
+    def test_names_lose_control_characters(self):
+        self.b.start()
+        bad = "Evil" + chr(10) + "Paired and trusted: x" + chr(127) + chr(27)
+        self.bus.objs[PHONE] = {btd.DEV: {"Alias": bad}}
+        self.ask({"op": "discoverable"})
+        self.b.agent_confirm(PHONE, 1, lambda: None, lambda: None)
+        self.assertEqual(self.b.state()["pairing"]["name"], "EvilPaired and trusted: x")
+        self.assertFalse([t for t in self.logs() if chr(10) in t or chr(27) in t])
+
+    def test_service_refusals_do_not_push_out_pairing_refusals(self):
+        self.b.start()
+        self.b.agent_no_code(PHONE, "RequestPinCode")
+        self.bus.objs[SENSOR] = {btd.DEV: {"Paired": False}}
+        for _ in range(8):
+            self.b.agent_authorize(SENSOR, btd.UUID_SPP, lambda: None, lambda: None)
+        d = self.ask({"op": "diag"})
+        self.assertEqual([r["why"] for r in d["last_refusals"]], ["no code method"])
+        self.assertEqual(len(d["last_authorize_refusals"]), 5)

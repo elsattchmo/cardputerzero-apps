@@ -13,6 +13,7 @@ import stat
 import struct
 
 from . import __version__, tls
+from .auth import via_serve
 from .config import PORT
 from .ctl import CtlDown, parse_status
 from .http import (MAX_BODY, MAX_HEAD, SECURITY, HTTPError, Response, parse_head,
@@ -48,13 +49,13 @@ class Route:
         self.handler, self.auth, self.csrf, self.max_body, self.host, self.stream = handler, auth, csrf, max_body, host, stream
 
 
-def host_ok(host, gateway=None):
-    """DNS-rebinding defence: only the names this hub is really served under."""
+def host_ok(host, gateway=None, phone=()):
+    """DNS-rebinding defence: only the names this hub is really served under (phone: cp0's addresses on the phone's links)."""
     h = host.lower()
     name, _, port = h.rpartition(":")
     if not name or not port.isdigit():
         name = h
-    return name in ("127.0.0.1", "localhost", gateway or "10.77.0.1", PAN_GW) or name.endswith(".ts.net")
+    return name in ("127.0.0.1", "localhost", gateway or "10.77.0.1", PAN_GW) or name in phone or name.endswith(".ts.net")
 
 
 def iface_v4(name):
@@ -64,6 +65,27 @@ def iface_v4(name):
             return socket.inet_ntoa(fcntl.ioctl(s.fileno(), 0x8915, struct.pack("256s", name.encode()[:15]))[20:24])
     except OSError:
         return None
+
+
+def phone_v4(ctl):
+    """cp0's IPv4 addresses on the phone's links: the guard's phone zone (an unbridged bnep*, wlan0 on the phone's
+    hotspot). None when jumpboxd can't say (down, busy): the caller keeps what it has. Blocking."""
+    try:
+        ok, text = ctl.cmd("fw status")
+    except CtlDown:
+        return None
+    if not ok:
+        return None
+    zones = dict(w.split("/", 1) for w in (re.search(r"(?:^|\s)zones=(\S+)", text or "") or [None, ""])[1].split(",")
+                 if "/" in w)
+    names = set()
+    for pat in zones.get("phone", "-").split("+"):
+        if pat.endswith("*"):   # a bnep port of pan0 is cp0's own Bluetooth network, not the phone
+            names |= {n for n in os.listdir("/sys/class/net") if n.startswith(pat[:-1])
+                      and not os.path.exists("/sys/class/net/%s/master" % n)}
+        elif pat != "-":
+            names.add(pat)
+    return {a for a in map(iface_v4, names) if a}
 
 
 class App:
@@ -84,12 +106,15 @@ class App:
         self.interval_mult = 1  # battery saver: module intervals are multiplied by this (see Hub.every)
         self.gateway = None    # last hotspot gateway seen from jumpboxd
         self.pan_addr = lambda: iface_v4(PAN_IF)   # the Bluetooth network's gateway while it is up (tests replace it)
+        self.phone_addrs = lambda: phone_v4(self.ctl)   # cp0 on the phone's tether or hotspot (tests replace it)
+        self.phone_hosts = set()   # the ones bound now: allowed as Host
         self.battery_path = PATHS["battery"]
         self.eth_path = "/sys/class/net/eth0"  # the Home page's Ethernet tile
         self.net = Net(lambda: iface_v4("wlan0"))   # cp0's own Wi-Fi, Tailscale and internet (netstate.py)
         self.header_timeout, self.idle_timeout, self.body_timeout = 10.0, 30.0, 60.0
         self.heartbeat = 25.0
         self.dav = None        # async handler(req) for /dav/ while the Files module has WebDAV on (jbweb/dav.py)
+        self.transfers = 0     # file downloads and uploads in progress (the setup module's busy signal)
         # auth.Auth plugs in real sessions; until then auth=True routes get 401 and unsafe csrf routes 403
         self.authenticate = lambda req: None          # -> session or None
         self.check_csrf = lambda req: False           # -> bool
@@ -98,6 +123,8 @@ class App:
         self.route("GET", "/api/tls/cert", self._tls_cert, auth=False)
         self.route("GET", "/api/status", self._status)
         self.route("GET", "/api/events", self._events)
+        self.route("GET", "/api/ui/tabs", self._tabs_get)
+        self.route("POST", "/api/ui/tabs", self._tabs_set)
 
     def route(self, method, path, handler, auth=True, csrf=True, max_body=MAX_BODY, host=None, stream=False):
         """host: check the Host header (default: on for auth routes). stream: the handler reads req.reader
@@ -190,19 +217,23 @@ class App:
 
     async def check_binds(self):
         want = await asyncio.get_running_loop().run_in_executor(None, self._hotspot_addr)
+        phone = await asyncio.get_running_loop().run_in_executor(None, self.phone_addrs)
+        if phone is None:   # jumpboxd didn't answer this time: no flapping
+            phone = set(self.phone_hosts)
         if want:
             self.gateway = want
         await self._check_tls(want)
         # http also on the Bluetooth network's gateway; https stays hotspot-only (the certificate names that address)
         pan = PAN_GW if self.pan_addr() == PAN_GW else None
         for servers, secure in ((self.servers, False), (self.tls_servers, True)):
-            hosts = {h for h in (want, None if secure else pan) if h}
+            hosts = {h for h in (want, None if secure else pan) if h} | (set() if secure else phone - {want})
             for host in [h for h in servers if h != LOOPBACK and h not in hosts]:
                 servers.pop(host).close()  # existing connections stay open
                 log.info("unbound %s:%d", host, self.tls_port if secure else self.port)
             for host in sorted(hosts):
                 if host not in servers and (self.tls or not secure):
                     await self._bind(servers, host, secure)
+        self.phone_hosts = set(phone) & set(self.servers)
 
     # ---- connection ----
     async def _conn(self, reader, writer):
@@ -256,10 +287,12 @@ class App:
                 keep = req.keep_alive and not body_left
                 writer.write(resp.encode(keep, head_only=req.method == "HEAD"))
                 if resp.file:
+                    self.transfers += 1
                     try:
                         if req.method != "HEAD":
                             await self._send_file(writer, *resp.file)
                     finally:
+                        self.transfers -= 1
                         os.close(resp.file[0])
                 await writer.drain()
                 if not keep:
@@ -286,12 +319,12 @@ class App:
         if req.path == "/dav" or req.path.startswith("/dav/"):
             if not self.dav:
                 return Response.error(404)
-            if not host_ok(req.headers.get("host", ""), self.gateway):
+            if not host_ok(req.headers.get("host", ""), self.gateway, self.phone_hosts):
                 return Response.error(421)
             return await self.dav(req)
         if req.path == "/" and req.method == "OPTIONS" and self.dav:   # Windows' WebDAV redirector asks the server root first
             return Response(200, b"", None, [("DAV", "1, 2"), ("MS-Author-Via", "DAV"), ("Allow", "OPTIONS, GET, HEAD")])
-        if not req.path.startswith("/api/"):
+        if not req.path.startswith("/api/") and req.path not in self.routes:   # a page route: the setup module's /setup
             if req.method not in ("GET", "HEAD"):
                 return Response.error(405)
             return self._static(req)
@@ -301,7 +334,7 @@ class App:
         r = methods.get(req.method)
         if not r:
             return Response.error(405)
-        if r.host and not host_ok(req.headers.get("host", ""), self.gateway):
+        if r.host and not host_ok(req.headers.get("host", ""), self.gateway, self.phone_hosts):
             return Response.error(421)
         if r.auth:
             req.session = self.authenticate(req)
@@ -347,11 +380,26 @@ class App:
     # ---- API ----
     def _ping(self, req):
         out = {"ok": True, "version": __version__}
-        # tailscale serve proxies from loopback, adds X-Forwarded-For and keeps the MagicDNS Host
+        # tailscale serve keeps the MagicDNS Host: the login page names it only then
         host = req.headers.get("host", "").lower().partition(":")[0]
-        if req.peer and req.peer[0] == LOOPBACK and req.headers.get("x-forwarded-for") and host.endswith(".ts.net"):
+        if via_serve(req) and host.endswith(".ts.net"):
             out["via"] = "tailscale"
         return Response.json(out)
+
+    def _tabs_get(self, req):
+        return Response.json({"tabs": self.store.get("ui.tabs")})
+
+    def _tabs_set(self, req):
+        """The bottom bar's middle tabs (Home first and More last are fixed): null clears, else up to 3 unique ids."""
+        body = req.json()
+        tabs = body.get("tabs", False) if isinstance(body, dict) else False
+        if tabs is not None and not (isinstance(tabs, list) and len(tabs) <= 3 and len(set(map(str, tabs))) == len(tabs)
+                                     and all(isinstance(t, str) and re.fullmatch(r"[a-z0-9_-]{1,24}", t)
+                                             and t not in ("home", "more") for t in tabs)):
+            return Response.json({"err": "tabs: null or up to 3 unique tab ids (not home or more)"}, 400)
+        self.store.set("ui.tabs", tabs)
+        self.store.log("action", "web", req.peer[0] if req.peer else "web", "UI: tabs " + (",".join(tabs) if tabs else "reset"))
+        return Response.json({"ok": True, "tabs": tabs})
 
     def _tls_cert(self, req):
         """The public certificate, for "Trust this JumpBox" on a phone."""

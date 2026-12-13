@@ -16,6 +16,7 @@ need write access to /dev/uinput (see the README).
 import argparse
 import base64
 import binascii
+import collections
 import glob
 import hashlib
 import json
@@ -35,6 +36,8 @@ import time
 import zlib
 
 import cydbar
+import cydbig
+import cydcast
 import cydhome
 import cydtop
 import cydvideo
@@ -54,6 +57,7 @@ log = logging.getLogger("cydscreen")
 SOF = 0xC5
 HELLO, PING, RECT, FILL, BACKLIGHT, STATUS, ZRECT, JPEG = 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08
 HELLO_NO_BAR = 1   # HELLO flag (firmware 0.7): no touch-key bar; older firmware ignores it and keeps the bar
+HELLO_NO_CRC = 2   # HELLO flag (P4 1.0.9, CAPS "no_crc"), on USB bulk only: that session's packets carry crc 0, unchecked
 PANEL_WIFI_PROFILE = 2   # HELLO_ACK panel bit (firmware 0.13): the CYD's Wi-Fi memory profile (small cable buffers)
 RESTART_S = 10.0   # a CYD restarting into its other memory profile is back on its cable within this long
 HELLO_ACK, PONG, ACK, NAK, KEY = 0x81, 0x82, 0x83, 0x84, 0x85
@@ -71,6 +75,25 @@ MON_DWELL_MS = 250  # hopping: time on each channel
 MON_STORE = 2       # MONITOR flag (firmware 0.12): kept in the CYD's RAM, off the network, for u16 seconds
 MON_FETCH, MON_INFO, MON_DATA, MON_INFO_R = 0x15, 0x16, 0x8D, 0x8E   # the stored capture, read back
 BAR = 0x18   # firmware 0.15.10: u8 on/off, the key bar without a HELLO (cydproto.h)
+RADIO, RADIO_GET, RADIO_INFO = 0x1B, 0x1C, 0x91   # P4 firmware 1.1.0 (CAPS "radio"): u8 wifi_on, u8 bt_on
+C6_FAILED = 3   # RADIO_INFO's c6_state: the radio co-processor failed to start (CYD_C6_FAILED)
+BLE_SCAN, BLE_RESULT, BLE_DONE = 0x1D, 0x92, 0x93   # P4 firmware 1.1.2 (CAPS "ble_scan"): u16 seconds; results, done
+SD_GET, SD_MODE, SD_INFO = 0x24, 0x25, 0x98   # P4 firmware 1.1.11 (CAPS "sd"): its microSD card; SD_INFO also unasked
+SD_MODES = ("board", "cp0", "off")   # SD_MODE's u8 (CYD_SD_MODE_*), the setting sd_mode's values
+SD_STATES = ("none", "mounted", "shared", "error", "off")   # CYD_SD_*
+SD_BY_ID = "/dev/disk/by-id/usb-cydscrn_P4_microSD*"   # the board's MSC drive (INQUIRY "cydscrn" "P4 microSD") on cp0
+SD_FS = ("", "FAT12", "FAT16", "FAT32", "exFAT")     # CYD_FS_*
+# P4 firmware 1.2.0 (CAPS "vnc"): Cast, the board's VNC viewer (cydcast.py)
+from cydcast import VNC_DONE, VNC_GET, VNC_KEY, VNC_RESULT, VNC_SCAN, VNC_START, VNC_STATE, VNC_STOP  # noqa: E402
+from cydcast import NO_BOARD, NO_CAST, VNC_ALLOWED, VNC_ALLOWED_R, VNC_APPROVE, VNC_LISTEN  # noqa: E402
+RAWRECT = 0x1A   # P4 firmware 1.0.4 (CAPS "raw"): x, y, w, h, the RGB565 LE pixels as they are (high-speed USB)
+CAPS, CAPS_R = 0x19, 0x90   # boards whose HELLO_ACK has PANEL_HAS_CAPS (the ESP32-P4 board): limits and feature bits
+PANEL_HAS_CAPS = 4
+BOARD_IDS = {0: "cyd", 1: "cyd2usb", 2: "cyd2usb-ili", 16: "p4"}
+CAPS_FEATURES = ("zlib", "sleep", "ota", "no_bar", "stretch", "zoom", "wifi_link", "scan", "touch_mode", "monitor",
+                 "keep_off", "store", "diag", "profiles", "bar", "jpeg_hw", "multitouch", "ble_scan", "audio_out",
+                 "audio_in", "camera", "io", "modbus", "view_fit", "raw", "bulk", "no_crc", "radio", "vnc", "log",
+                 "sd", "vnc_listen")   # CYD_F_* bits
 DIAG, DIAG_R = 0x17, 0x8F  # firmware 0.12.1: reset reason, boots, longest loop pass, Wi-Fi drops (cydproto.h)
 DIAG_TAGS = ("other", "uart", "mdns", "accept", "tcp check", "tcp read", "tcp write", "wifi", "draw", "jpeg", "zlib",
              "touch", "scan", "monitor", "flash", "jpeg wait")   # CYD_DT_*
@@ -117,7 +140,8 @@ GROVE_PORT = "/dev/serial0"
 EXT_BAUDS = (4166667, 2083333, 1041667, 115200)
 LEDS = "/sys/class/leds/%s/brightness"
 NAK_REASONS = {1: "bad CRC", 2: "out of range", 3: "bad length", 4: "unknown type", 5: "bad RLE"}
-CYD_VIDS = ("1a86",)   # WCH: CH340 and CH9102, the CYD's USB serial chips
+CYD_VIDS = ("1a86", "303a:82aa")   # WCH CH340/CH9102 (any product: the CYD's USB serial chips); the P4 board's own
+# USB (Espressif's vendor id, our product id; plain 303a would also catch any ESP32's USB-Serial/JTAG)
 
 
 class LinkError(Exception):
@@ -128,17 +152,22 @@ class Nak(LinkError):
     pass
 
 
+class LinkGone(LinkError):
+    """The transport itself failed (the USB device went away), not a lost or late packet: no use asking again."""
+
+
 # ---- packets ----
-def pack(type_, seq, payload=b""):
+def pack(type_, seq, payload=b"", crc=True):
     head = struct.pack("<BBH", type_, seq, len(payload))
-    return bytes([SOF]) + head + payload + struct.pack("<H", binascii.crc_hqx(head + payload, 0))
+    return bytes([SOF]) + head + payload + struct.pack("<H", binascii.crc_hqx(head + payload, 0) if crc else 0)
 
 
 class Parser:
-    """Bytes in, (type, seq, payload) out; skips to the next 0xC5 after anything damaged."""
+    """Bytes in, (type, seq, payload) out; skips to the next 0xC5 after anything damaged. crc False: the crc field is
+    not checked (a HELLO_NO_CRC bulk session)."""
 
-    def __init__(self, cap=MAX_PAYLOAD):
-        self.buf, self.cap = bytearray(), cap
+    def __init__(self, cap=MAX_PAYLOAD, crc=True):
+        self.buf, self.cap, self.crc = bytearray(), cap, crc
 
     def feed(self, data):
         self.buf += data
@@ -158,7 +187,7 @@ class Parser:
             if len(self.buf) < 7 + n:
                 return out
             body = bytes(self.buf[1:5 + n])
-            if binascii.crc_hqx(body, 0) == self.buf[5 + n] | self.buf[6 + n] << 8:
+            if not self.crc or binascii.crc_hqx(body, 0) == self.buf[5 + n] | self.buf[6 + n] << 8:
                 out.append((body[0], body[1], body[4:]))
                 del self.buf[:7 + n]
             else:
@@ -225,18 +254,37 @@ def dirty_rects(prev, cur, w, h, band=10, tile=16, max_rows=40):
     neighbouring changed bands merge (union of columns) up to max_rows."""
     row = 2 * w
     rects = []
+    flags = {}   # band index -> changed-tile flags, vectorised per run of changed bands (memcmp skips the rest)
+    if prev is not None and np is not None:
+        ch = [prev[y * row:min(y + band, h) * row] != cur[y * row:min(y + band, h) * row] for y in range(0, h, band)]
+        i = 0
+        while i < len(ch):
+            if not ch[i]:
+                i += 1
+                continue
+            j = i
+            while j < len(ch) and ch[j]:
+                j += 1
+            y0, y1 = i * band, min(j * band, h)
+            a, b = (np.frombuffer(f, "<u2", w * (y1 - y0), y0 * row).reshape(-1, w) for f in (prev, cur))
+            fl = np.logical_or.reduceat(np.logical_or.reduceat(a != b, np.arange(0, y1 - y0, band), 0),
+                                        np.arange(0, w, tile), 1)
+            for k in range(i, j):
+                flags[k] = fl[k - i]
+            i = j
     for y in range(0, h, band):
         bh = min(band, h - y)
-        lo, hi = y * row, (y + bh) * row
-        if prev is not None and prev[lo:hi] == cur[lo:hi]:
-            continue
         if prev is None:
             x0, x1 = 0, w
-        elif np is not None:   # 0.18.3: ~10x faster on cp0 than the loop below, the same columns
-            a, b = (np.frombuffer(f, "<u2", w * bh, lo).reshape(bh, w) for f in (prev, cur))
-            cols = np.flatnonzero(np.add.reduceat((a != b).any(0), np.arange(0, w, tile))) * tile
-            x0, x1 = int(cols[0]), min(int(cols[-1]) + tile, w)
+        elif np is not None:
+            if y // band not in flags:
+                continue
+            cols = np.flatnonzero(flags[y // band])
+            x0, x1 = int(cols[0]) * tile, min((int(cols[-1]) + 1) * tile, w)
         else:
+            lo, hi = y * row, (y + bh) * row
+            if prev[lo:hi] == cur[lo:hi]:
+                continue
             cols = [tx for tx in range(0, w, tile)
                     if any(prev[r * row + 2 * tx:r * row + 2 * min(tx + tile, w)] !=
                            cur[r * row + 2 * tx:r * row + 2 * min(tx + tile, w)] for r in range(y, y + bh))]
@@ -252,6 +300,9 @@ def dirty_rects(prev, cur, w, h, band=10, tile=16, max_rows=40):
 
 def crop(frame, w, x, y, rw, rh):
     row = 2 * w
+    if x == 0 and rw == w:
+        return bytes(frame[y * row:(y + rh) * row])
+    # numpy's strided copy lost to the plain row loop at every size measured except ~32 px wide (x86), so no numpy here
     return b"".join(frame[r * row + 2 * x:r * row + 2 * (x + rw)] for r in range(y, y + rh))
 
 
@@ -534,6 +585,117 @@ class Serial:
         os.close(self.fd)
 
 
+# the P4 board's vendor interface (firmware 1.0.5). BULK_PACKET: the full-speed max packet size; high speed's 512 is a
+# multiple of it, so a ZLP after every multiple of 64 covers both (an extra ZLP ends an empty transfer: ignored)
+BULK_ITF, BULK_OUT, BULK_IN, BULK_PACKET = 2, 0x03, 0x83, 64
+LIBUSB_ERROR_TIMEOUT = -7
+
+
+def load_libusb():
+    """libusb-1.0 through ctypes (the .deb depends on libusb-1.0-0), with the argument types UsbBulk uses."""
+    import ctypes as C
+    try:
+        lib = C.CDLL("libusb-1.0.so.0")
+    except OSError:
+        raise OSError("libusb-1.0 is not installed (apt install libusb-1.0-0)")
+    lib.libusb_init.argtypes = lib.libusb_exit.argtypes = lib.libusb_close.argtypes = [C.c_void_p]
+    lib.libusb_open_device_with_vid_pid.restype = C.c_void_p
+    lib.libusb_open_device_with_vid_pid.argtypes = [C.c_void_p, C.c_uint16, C.c_uint16]
+    lib.libusb_claim_interface.argtypes = lib.libusb_release_interface.argtypes = [C.c_void_p, C.c_int]
+    lib.libusb_bulk_transfer.argtypes = [C.c_void_p, C.c_ubyte, C.c_void_p, C.c_int, C.POINTER(C.c_int), C.c_uint]
+    lib.libusb_error_name.restype = C.c_char_p
+    lib.libusb_error_name.argtypes = [C.c_int]
+    return lib
+
+
+class UsbBulk:
+    """The P4 board's USB vendor bulk interface (CAPS "bulk"): the same packets as on its CDC tty, without the tty.
+    A thread reads IN into a pipe, so read() waits in select() as Serial's does. Nothing more may go to the CDC tty
+    meanwhile: the board answers on the transport it last heard from."""
+
+    @classmethod
+    def open(cls, vid=0x303A, pid=0x82AA, lib=None):
+        """OSError (with the reason) when libusb is missing, the board isn't there or we may not open it."""
+        lib = lib or load_libusb()
+        r = lib.libusb_init(None)
+        if r < 0:
+            raise OSError("libusb_init: %s" % lib.libusb_error_name(r).decode())
+        h = lib.libusb_open_device_with_vid_pid(None, vid, pid)
+        if not h:
+            lib.libusb_exit(None)
+            raise OSError("cannot open %04x:%04x: unplugged, or no permission (udev rule 60-cydscreen-p4.rules, "
+                          "group plugdev)" % (vid, pid))
+        r = lib.libusb_claim_interface(h, BULK_ITF)
+        if r < 0:
+            lib.libusb_close(h)
+            lib.libusb_exit(None)
+            raise OSError("claiming the bulk interface: %s" % lib.libusb_error_name(r).decode())
+        return cls(lib, h)
+
+    def __init__(self, lib, h):
+        import ctypes
+        self.C, self.lib, self.h, self.error, self.closing = ctypes, lib, h, None, False
+        self.rfd, self.wfd = os.pipe()
+        self.thread = threading.Thread(target=self._reader, name="usb-bulk-in", daemon=True)
+        self.thread.start()
+
+    def _reader(self):
+        C = self.C
+        buf, n = (C.c_ubyte * 16384)(), C.c_int()
+        try:
+            while not self.closing:
+                r = self.lib.libusb_bulk_transfer(self.h, BULK_IN, buf, len(buf), C.pointer(n), 100)
+                if r < 0 and r != LIBUSB_ERROR_TIMEOUT:
+                    self.error = "USB bulk read: %s" % self.lib.libusb_error_name(r).decode()
+                    break
+                if n.value:   # 0 bytes (a ZLP, or the timeout): no data yet
+                    os.write(self.wfd, C.string_at(buf, n.value))
+        except OSError:
+            pass   # close() shut the pipe
+        finally:
+            os.close(self.wfd)   # read() sees EOF, then self.error
+
+    def set_baud(self, baud):
+        pass
+
+    def drain(self):
+        pass
+
+    def pulse_reset(self):
+        """Service.sleep's wake: no modem lines here, but any packet wakes the P4 board from SLEEP (firmware 1.1.8)."""
+        self.write(pack(PING, 0))
+
+    def _out(self, data):
+        n = self.C.c_int()
+        r = self.lib.libusb_bulk_transfer(self.h, BULK_OUT, data, len(data), self.C.pointer(n), 2000)
+        if r < 0 or n.value != len(data):
+            raise (LinkGone if r < 0 and r != LIBUSB_ERROR_TIMEOUT else LinkError)(
+                "USB bulk write: %s" % (self.lib.libusb_error_name(r).decode() if r < 0 else "short"))
+
+    def write(self, data):
+        data = bytes(data)
+        self._out(data)
+        if data and len(data) % BULK_PACKET == 0:   # the board's OUT transfer ends at a short packet: a ZLP is one
+            self._out(b"")
+
+    def read(self, timeout):
+        if not select.select([self.rfd], [], [], max(0.0, timeout))[0]:
+            return b""
+        data = os.read(self.rfd, 65536)
+        if not data:
+            raise LinkGone(self.error or "the USB bulk link closed")
+        return data
+
+    def close(self):
+        if self.closing:
+            return
+        self.closing = True
+        os.close(self.rfd)   # a reader blocked on a full pipe gets EPIPE
+        self.thread.join()   # within its 100 ms IN timeout
+        self.lib.libusb_release_interface(self.h, BULK_ITF)
+        self.lib.libusb_close(self.h)
+        self.lib.libusb_exit(None)
+
 class SpiUartPort:
     """The EXT header with two wires: Pi -> CYD as UART frames drawn bit by bit into the SPI MOSI stream
     (/dev/spidev0.1, DMA; only MOSI is wired, to the CYD's UART RX), CYD -> Pi on the mini UART's RX (G15).
@@ -674,6 +836,60 @@ def parse_scan_result(p):
     return p[0], p[1], p[2], nets
 
 
+def parse_sd_info(p):
+    """SD_INFO -> {state, fs, size, free (bytes), error}."""
+    st, fs, size, free = struct.unpack_from("<BBQQ", p)
+    return {"state": SD_STATES[st] if st < len(SD_STATES) else "error", "fs": SD_FS[fs] if fs < len(SD_FS) else "",
+            "size": size, "free": free, "error": p[18:].decode("utf-8", "replace")}
+
+
+def sd_text(sd):
+    """The card in a few words: "microSD 29.7 GB FAT32, 12.1 GB free", "... shared with cp0", "no microSD card"."""
+    if sd and sd["state"] == "off":
+        return "microSD slot off"
+    if not sd or sd["state"] == "none":
+        return "no microSD card"
+    t = "microSD %.1f GB" % (sd["size"] / 1e9) + (" " + sd["fs"] if sd["fs"] else "")
+    return t + {"mounted": ", %.1f GB free" % (sd["free"] / 1e9), "shared": ", shared with cp0"}.get(
+        sd["state"], ": " + (sd["error"] or "error"))
+
+
+def sd_drive_mounted(by_id=SD_BY_ID, mounts="/proc/mounts"):
+    """Where cp0 has the board's microSD drive (or one of its partitions) mounted, or None."""
+    devs = {os.path.realpath(p) for p in glob.glob(by_id)}   # the disk and its -partN links: /dev/sdX, /dev/sdXN
+    disks = {re.sub(r"\d+$", "", d) for d in devs}
+    if not devs:
+        return None
+    try:
+        with open(mounts) as f:
+            for line in f:
+                src, at = (line.split() + ["", ""])[:2]
+                if src.startswith("/") and re.sub(r"\d+$", "", os.path.realpath(src)) in disks:
+                    return at.replace("\\040", " ")
+    except OSError:
+        return None
+    return None
+
+
+def sd_ota_why(info):
+    """Why a firmware update must wait: it restarts the board, so a drive cp0 has mounted would vanish. None: it may go."""
+    at = supports(info, "sd") and sd_drive_mounted()
+    return "the board's microSD card is mounted on cp0 (%s): unmount it first" % at if at else None
+
+
+def parse_ble_result(p):
+    """BLE_RESULT: MAC[6] (most significant byte first, as written), u8 addr_type, i8 rssi, u16 company id (0xFFFF
+    none), u8 name_len, name -> {mac, addr_type ("public" / "random"), rssi, company (None or int), name}."""
+    mac, kind, rssi, company, n = struct.unpack_from("<6sBbHB", p)
+    return {"mac": _mac(mac), "addr_type": "random" if kind else "public", "rssi": rssi,
+            "company": None if company == 0xFFFF else company, "name": p[11:11 + n].decode("utf-8", "replace")}
+
+
+def ble_line(d):
+    """--scan-ble's line for a device: BLE mac rssi company name (company: 4 hex digits, "-" for none)."""
+    return "BLE %s %d %s %s" % (d["mac"], d["rssi"], "-" if d["company"] is None else "%04x" % d["company"], d["name"])
+
+
 def parse_frames(p):
     """FRAME -> [{us, channel, rssi, len, data}]: the CYD's microsecond clock, dBm, the frame's length on air (no
     FCS), and the bytes captured."""
@@ -734,19 +950,26 @@ def fetch_stored(link, start, first_us, pcap):
 
 
 class Link:
-    """One CYD link: requests and their replies; KEY, TOUCH, SCAN_RESULT, FRAME and MON_STATS packets come unasked
-    and go to on_key(k, down), on_touch(x, y, down), on_scan(what, networks) (once a scan's packets are all there),
-    on_frames(frames) and on_mon_stats(stats)."""
+    """One CYD link: requests and their replies; KEY, TOUCH, SCAN_RESULT, FRAME, MON_STATS and BLE_RESULT/DONE packets
+    come unasked and go to on_key(k, down), on_touch(x, y, down), on_scan(what, networks) (once a scan's packets are
+    all there), on_frames(frames), on_mon_stats(stats) and on_ble(devices) (at BLE_DONE). Every SD_INFO (SD_GET's
+    reply too: it may come unasked with any seq) goes to on_sd(card). Every VNC_STATE goes to on_vnc(state) and, as
+    VNC_GET's reply, into the inbox; VNC_RESULTs go to on_vnc_scan(sources) at VNC_DONE."""
 
-    def __init__(self, port, on_key=None, on_touch=None, on_scan=None, on_frames=None, on_mon_stats=None):
+    def __init__(self, port, on_key=None, on_touch=None, on_scan=None, on_frames=None, on_mon_stats=None, on_ble=None,
+                 on_sd=None, on_vnc=None, on_vnc_scan=None):
         self.port, self.on_key, self.on_touch, self.on_scan = port, on_key, on_touch, on_scan
-        self.on_frames, self.on_mon_stats = on_frames, on_mon_stats
+        self.on_frames, self.on_mon_stats, self.on_ble, self.on_sd = on_frames, on_mon_stats, on_ble, on_sd
+        self.on_vnc, self.on_vnc_scan = on_vnc, on_vnc_scan
+        self.vnc_parts = []    # the Cast scan's sources so far
         self.parser, self.seq, self.inbox, self.last_send = Parser(MAX_SEND), 0, {}, 0.0
         self.scan_parts = {}   # index -> networks, of the scan coming in
+        self.ble_parts = []    # the Bluetooth scan's devices so far
+        self.crc = True   # False: packets go out with crc 0 (a HELLO_NO_CRC bulk session; self.parser.crc too)
 
     def send(self, type_, payload=b""):
         self.seq = (self.seq + 1) & 0xFF
-        self.port.write(pack(type_, self.seq, payload))
+        self.port.write(pack(type_, self.seq, payload, self.crc))
         self.last_send = time.monotonic()
         return self.seq
 
@@ -782,6 +1005,33 @@ class Link:
             elif t == MON_STATS:
                 if len(p) == 13 and self.on_mon_stats:
                     self.on_mon_stats(parse_mon_stats(p))
+            elif t == BLE_RESULT:
+                if len(p) >= 11:
+                    self.ble_parts.append(parse_ble_result(p))
+            elif t == BLE_DONE:
+                devs, self.ble_parts = self.ble_parts, []
+                if self.on_ble:
+                    self.on_ble(devs)
+            elif t == SD_INFO:
+                if len(p) >= 18 and self.on_sd:
+                    self.on_sd(parse_sd_info(p))
+            elif t == VNC_STATE:
+                try:
+                    st = cydcast.parse_state(p)
+                except ValueError:
+                    st = None
+                if st and self.on_vnc:
+                    self.on_vnc(st)
+                self.inbox.setdefault(s, (t, p))   # unasked ones use the board's own seqs: never over a real reply
+            elif t == VNC_RESULT:
+                try:
+                    self.vnc_parts.append(cydcast.parse_result(p))
+                except ValueError:
+                    pass
+            elif t == VNC_DONE:
+                found, self.vnc_parts = self.vnc_parts, []
+                if self.on_vnc_scan:
+                    self.on_vnc_scan(found)
             else:
                 if len(self.inbox) > 64:   # replies nobody waits for any more
                     self.inbox.clear()
@@ -818,6 +1068,8 @@ def handshake(link, top=BAUDS[0], first_wait=5.0, bauds=BAUDS, flags=0, try_wait
         while info is None:
             try:
                 info = link.request(HELLO, struct.pack("<IB", baud, flags), HELLO_ACK, try_wait)
+            except LinkGone:   # the USB device went away: not a CYD still waking up
+                raise
             except Nak:
                 break
             except LinkError:
@@ -831,13 +1083,38 @@ def handshake(link, top=BAUDS[0], first_wait=5.0, bauds=BAUDS, flags=0, try_wait
             try:
                 link.request(PING, b"", PONG, 0.6 * try_wait)   # 0.3 s on a cable, longer through a hotspot
                 proto, w, h, bar_y, panel = struct.unpack_from("<BHHHB", info)
-                return {"proto": proto, "w": w, "h": h, "bar_y": bar_y, "panel": ("ILI9341", "ST7789")[panel & 1],
-                        "fw": info[8:].decode("ascii", "replace"), "wifi_profile": bool(panel & PANEL_WIFI_PROFILE)}, baud
+                out = {"proto": proto, "w": w, "h": h, "bar_y": bar_y, "panel": ("ILI9341", "ST7789")[panel & 1],
+                       "fw": info[8:].decode("ascii", "replace"), "wifi_profile": bool(panel & PANEL_WIFI_PROFILE)}
+                if panel & PANEL_HAS_CAPS:
+                    out["caps"] = parse_caps(link.request(CAPS, b"", CAPS_R, max(1.0, try_wait)))
+                    out["panel"] = out["caps"]["name"] or out["panel"]
+                return out, baud
+            except LinkGone:
+                raise
             except LinkError:
                 pass
         log.info("%d baud did not work, trying slower", baud)
         first_wait = 4.0
     raise LinkError("no baud rate worked")
+
+
+def parse_caps(p):
+    """CAPS_R -> {board, max_payload, max_rect_pix, queue_bytes, touch_points, bar_h, features (set), name}."""
+    if len(p) < 36 or p[0] < 1:   # 20 bytes of fields, then the name
+        raise LinkError("bad CAPS reply")
+    _, board, max_payload, max_rect_pix, queue, touch, bar_h, bits = struct.unpack_from("<BBIIIBBI", p)
+    return {"board": BOARD_IDS.get(board, "board %d" % board),
+            "max_payload": min(max_payload, 0xFFFF),   # the packet length is a u16, whatever a board claims
+            "max_rect_pix": max_rect_pix,
+            "queue_bytes": queue, "touch_points": touch, "bar_h": bar_h,
+            "features": {f for i, f in enumerate(CAPS_FEATURES) if bits >> i & 1},
+            "name": p[20:36].split(b"\0")[0].decode("ascii", "replace")}
+
+
+def caps_value(info, key, default):
+    """A CAPS limit when the board sent them, else the CYD's fixed one."""
+    caps = info.get("caps")
+    return caps[key] if caps is not None else default
 
 
 def parse_diag(p):
@@ -920,7 +1197,7 @@ def crash_text(d):
 
 def read_diag(link, info, timeout=1.0):
     """The CYD's DIAG, or None: firmware before 0.12.1, or no answer (the link itself is left to the caller)."""
-    if not fw_at_least(info, 0, 12, 1):
+    if not supports(info, "diag"):
         return None
     try:
         return parse_diag(link.request(DIAG, b"", DIAG_R, timeout))
@@ -931,8 +1208,9 @@ def read_diag(link, info, timeout=1.0):
 def picture_window(info, kind):
     """Packets in flight for the picture: 1 (stop and wait) on a cable to a CYD in its Wi-Fi memory profile, whose
     cable receive buffers are small (firmware 0.13); 4 over Wi-Fi (0.15: two frames of two bands, so the next frame
-    is already there when the CYD finishes one; TCP keeps the bytes in check); else 2."""
-    if kind == "wifi":
+    is already there when the CYD finishes one; TCP keeps the bytes in check), and over USB to a big board (view_fit:
+    the P4, whose high-speed USB and receive buffer keep several bands coming while it draws); else 2."""
+    if kind == "wifi" or (kind == "usb" and supports(info, "view_fit")):
         return 4
     return 1 if info.get("wifi_profile") else 2
 
@@ -943,7 +1221,7 @@ CABLE_PACKET_WIFI_PROFILE = 6000   # a picture packet on a cable to a CYD in its
 def picture_limit(info, kind):
     """The largest picture packet payload: small on a cable to a CYD in its Wi-Fi memory profile (one packet in
     flight must still fit its 8 KB Grove ring while its loop is busy with Wi-Fi), else MAX_PAYLOAD."""
-    return CABLE_PACKET_WIFI_PROFILE if picture_window(info, kind) == 1 else MAX_PAYLOAD
+    return CABLE_PACKET_WIFI_PROFILE if picture_window(info, kind) == 1 else caps_value(info, "max_payload", MAX_PAYLOAD)
 
 
 def wifi_profile_after(ssid, keep_off):
@@ -958,12 +1236,56 @@ def fw_at_least(info, *version):
         return False
 
 
+# What a CYD can do. Firmware without CAPS (every CYD so far): by its version, the release that brought it. A board
+# that answers CAPS (the ESP32-P4 "CYD XL"): by its feature bits only, whatever its version string says.
+FEATURE_SINCE = {"zlib": (0, 3, 0), "sleep": (0, 5, 0), "ota": (0, 6, 0), "no_bar": (0, 7, 0), "stretch": (0, 7, 1),
+                 "zoom": (0, 7, 2), "wifi_link": (0, 8, 0), "scan": (0, 9, 0), "touch_mode": (0, 9, 0),
+                 "monitor": (0, 10, 0), "keep_off": (0, 12, 0), "store": (0, 12, 0), "diag": (0, 12, 1),
+                 "profiles": (0, 13, 0), "bar": (0, 15, 10)}
+
+
+def use_raw(info, kind):
+    """RAWRECT only for a board with CAPS "raw" on USB; Wi-Fi keeps zlib/JPEG."""
+    return supports(info, "raw") and kind == "usb"
+
+
+def use_bulk(info):
+    """The board's USB vendor bulk interface (P4 firmware 1.0.5) instead of its CDC tty."""
+    return supports(info, "bulk")
+
+
+def bulk_link(link, flags=0, lib=None, info=None):
+    """The board behind link (a USB CDC tty) over its vendor bulk interface: (a new Link with link's callbacks,
+    info), handshaken there. link's port stays open and silent, for the caller to close or keep. OSError, LinkError.
+    info: the CDC handshake's; with CAPS "no_crc" the bulk session goes without cydproto's CRC (USB has its own)."""
+    port = UsbBulk.open(lib=lib)
+    no_crc = info is not None and supports(info, "no_crc")
+    try:
+        bl = Link(port, link.on_key, link.on_touch, link.on_scan, link.on_frames, link.on_mon_stats, link.on_ble,
+                  link.on_sd, link.on_vnc, link.on_vnc_scan)
+        bl.parser.crc = not no_crc   # the board's replies may already come without it; the HELLO itself still has one
+        info, _ = handshake(bl, BASE_BAUD, first_wait=2.0, bauds=(BASE_BAUD,), flags=flags | (HELLO_NO_CRC if no_crc else 0))
+        bl.crc = not no_crc
+    except BaseException:
+        port.close()
+        raise
+    return bl, info
+
+
+def supports(info, feature):
+    caps = info.get("caps")
+    if caps is not None:
+        return feature in caps["features"]
+    since = FEATURE_SINCE.get(feature)
+    return since is not None and fw_at_least(info, *since)
+
+
 def set_bar(link, info, on):
     """The key bar on or off without a HELLO; False (nothing sent) before firmware 0.15.10: HELLO again instead."""
-    if not fw_at_least(info, 0, 15, 10):
+    if not supports(info, "bar"):
         return False
     link.request(BAR, bytes([bool(on)]), ACK)
-    info["bar_y"] = 192 if on else info["h"]
+    info["bar_y"] = info["h"] - caps_value(info, "bar_h", info["h"] - 192) if on else info["h"]
     return True
 
 
@@ -1023,7 +1345,7 @@ class Mirror:
         self.video_q, self.half, self.vid = None, False, None   # set_source(): a video's JPEG quality, half size, stats
         self.bar, self.bar_state, self.bar_pix, self.bar_due = None, None, None, False   # show_bar(): the tap bar
         self.frames = self.sent = self.acked = 0
-        zlib_ok = fw_at_least(info, 0, 3, 0)
+        zlib_ok = supports(info, "zlib")
         self.jpeg = jpeg_encoder() if zlib_ok and codec in ("auto", "jpeg") else None
         if codec == "rle" or not zlib_ok:
             self.codec = "rle"
@@ -1031,12 +1353,17 @@ class Mirror:
             self.codec = codec if codec == "zlib" or self.jpeg else "zlib"
         self.quality, self.refine_after = quality, refine_after
         self.window = window if zlib_ok else 1   # older firmware has an 8 KB receive buffer
-        self.limit = getattr(link.port, "max_payload", MAX_PAYLOAD)
+        self.limit = min(getattr(link.port, "max_payload", MAX_PAYLOAD) if not info.get("caps") else
+                         getattr(link.port, "max_payload", info["caps"]["max_payload"]), caps_value(info, "max_payload", MAX_PAYLOAD))
+        self.queued = caps_value(info, "queue_bytes", self.QUEUED_BYTES)   # what may wait in the CYD's receive buffer
+        self.rect_rows = max(1, caps_value(info, "max_rect_pix", MAX_RECT_PIX) // max(1, info["w"]))   # 40 on a CYD
         self.pending = []   # (seq, type, bytes) sent, not acknowledged yet
         self.out = None     # a list: _put collects a frame's packets here (encoded while the last one decodes)
         self.resend = False  # settle() lost a packet: the whole screen goes again
         self.lossy = None   # (x0, y0, x1, y1) shown as JPEG: to send again losslessly
         self.by_codec = {}
+        self.raw = False    # RAWRECT, no zlib: the service sets it for a board with CAPS "raw" on USB
+        self.held = False   # a cast owns the board's screen (the service sets it): nothing drawn, keys and PINGs only
 
     def _crop_source(self, frame):
         if (self.src.w, self.src.h) != (self.w, self.h):   # its size changed (Apps mode's virtual screen): it all again
@@ -1048,7 +1375,7 @@ class Mirror:
     def _put(self, type_, payload, kind):
         if self.out is not None:
             return self.out.append((type_, payload, kind))
-        queued = float("inf") if isinstance(self.link.port, TcpPort) else self.QUEUED_BYTES   # a UART ring's room
+        queued = float("inf") if isinstance(self.link.port, TcpPort) else self.queued   # a UART ring's room
         while self.pending and (len(self.pending) >= self.window or
                                 sum(n for _, _, n in self.pending[1:]) + len(payload) + OVERHEAD > queued):
             self._ack_oldest()
@@ -1092,8 +1419,15 @@ class Mirror:
         head = struct.pack("<4H", x + self.ox, y + self.oy, w, h)
         if pix == pix[:2] * (w * h):
             return self._put(FILL, head + pix[:2], "fill")
+        if self.raw:   # its size is known: bands of as many whole rows as fit a packet, in one go
+            rows = max(1, (self.limit - 8) // (2 * w))
+            for r in range(0, h, rows):
+                n = min(rows, h - r)
+                band = struct.pack("<4H", x + self.ox, y + self.oy + r, w, n)
+                self._put(RAWRECT, band + pix[2 * w * r:2 * w * (r + n)], "raw")
+            return
         type_, body = (RECT, rle_encode(pix)) if self.codec == "rle" else (ZRECT, zlib.compress(pix, 1))
-        if 8 + len(body) > self.limit and h > 1:   # a link with short packets: top half, then bottom half
+        if 8 + len(body) > self.limit and h > 1:   # compressed, so its size isn't known before: top half, then bottom half
             self.lossless(frame, x, y, w, h // 2)
             return self.lossless(frame, x, y + h // 2, w, h - h // 2)
         self._put(type_, head + body, "rle" if type_ == RECT else "zlib")
@@ -1108,7 +1442,7 @@ class Mirror:
         moving = sum(self.recent) >= 3 or getattr(self.src, "motion", False)
         q = self.video_q or (self.motion_quality if moving else self.quality)
         body = self.jpeg(crop(frame, self.vw, x, y, w, h), w, h, q)
-        if 4 + len(body) <= min(self.limit, self.QUEUED_BYTES - OVERHEAD) or h <= 16:
+        if 4 + len(body) <= min(self.limit, self.queued - OVERHEAD) or h <= 16:
             return [(y, body)]
         half = max(16, h // 2 // 16 * 16)
         return self._jpeg_parts(frame, x, y, w, half, False) + self._jpeg_parts(frame, x, y + half, w, h - half,
@@ -1125,7 +1459,7 @@ class Mirror:
                     if prev[y * rb:(y + 1) * rb] != cur[y * rb:(y + 1) * rb]]
             rects = [(0, rows[0], self.vw, rows[-1] - rows[0] + 1)] if rows else []
         else:
-            rects = dirty_rects(prev, cur, self.vw, self.bar["top"] if self.bar else self.vh)
+            rects = dirty_rects(prev, cur, self.vw, self.bar["top"] if self.bar else self.vh, max_rows=self.rect_rows)
             self.bar_due = self.bar_due or self.bar is not None   # all of it again: the bar too, after the picture
         if not rects:
             return 0
@@ -1166,24 +1500,49 @@ class Mirror:
         self.bar_due = False
         top, h = self.bar["top"], self.bar["height"]
         pix = bytes(2 * self.vw * top) + self.bar_pix   # lossless() crops from a whole picture
-        for y in range(top, top + h, 40):   # MAX_RECT_PIX: 40 rows of 320
-            self.lossless(pix, 0, y, self.vw, min(40, top + h - y))
+        for y in range(top, top + h, self.rect_rows):   # max_rect_pix: 40 rows of 320 on a CYD
+            self.lossless(pix, 0, y, self.vw, min(self.rect_rows, top + h - y))
 
     def screen_to_source(self, x, y):
         """A tap on the CYD's screen -> our picture's pixel: the inverse of the CYD's VIEW (firmware mapY, zoomCols)."""
         bar_y, sw = self.info["bar_y"], self.info["w"]
+        if self.view_h and supports(self.info, "view_fit"):
+            sx, sy, x0, y0 = self.fitted()
+            return int((x - x0) / sx), int((y - y0) / sy)
         if self.view_h:
             if self.zoom:
                 x = (x + (sw * bar_y // self.view_h - sw) // 2) * self.view_h // bar_y
             y = y * self.view_h // bar_y
         return x - self.ox, y - self.oy
 
+    def fitted(self):
+        """VIEW_FIT (the P4 board): the scale both ways and the top-left of our picture on its screen, as its firmware
+        works them out (display_view: steps of 1/16; zoom the smaller of the two)."""
+        sw, area = self.info["w"], self.info["bar_y"]
+        sx, sy = int(sw / self.vw * 16) / 16, int(area / self.view_h * 16) / 16
+        if self.zoom:
+            sx = sy = min(sx, sy)
+        return sx, sy, (sw - int(self.vw * sx)) // 2, (area - int(self.view_h * sy)) // 2
+
+    def source_to_screen(self, x, y):
+        """Our picture's pixel -> the CYD's screen: screen_to_source's inverse (jbweb's mirror taps the picture)."""
+        bar_y, sw = self.info["bar_y"], self.info["w"]
+        if self.view_h and supports(self.info, "view_fit"):
+            sx, sy, x0, y0 = self.fitted()
+            return int((x + 0.5) * sx) + x0, int((y + 0.5) * sy) + y0   # the middle of its scaled pixel
+        x, y = x + self.ox, y + self.oy
+        if self.view_h:
+            if self.zoom:
+                x = x * bar_y // self.view_h - (sw * bar_y // self.view_h - sw) // 2
+            y = y * bar_y // self.view_h
+        return x, y
+
     def refine(self, cur):
         """Sends the JPEG-shown area again, losslessly."""
         x0, y0, x1, y1 = self.lossy
         self.lossy = None
-        for y in range(y0, y1, 40):
-            self.lossless(cur, x0, y, x1 - x0, min(40, y1 - y))
+        for y in range(y0, y1, self.rect_rows):
+            self.lossless(cur, x0, y, x1 - x0, min(self.rect_rows, y1 - y))
 
     # ---- the loop ----
     def set_source(self, source, quality=None, half=False):
@@ -1207,8 +1566,11 @@ class Mirror:
         """Fill the CYD's whole picture area with ours, scaled on the CYD: "stretch" (both ways to fit), "zoom" (the
         same both ways, the sides cropped), or anything else for 1:1. Older firmware stays 1:1."""
         how = "zoom" if self.half else "stretch" if how is True else how   # half: 2x2, whatever the Fill setting
-        ok = how == "stretch" and fw_at_least(self.info, 0, 7, 1) or how == "zoom" and fw_at_least(self.info, 0, 7, 2)
-        v = self.vh if ok and self.vh < self.info["bar_y"] else 0
+        fit = supports(self.info, "view_fit")   # a big board (P4): VIEW scales the width too
+        if fit and how not in ("stretch", "zoom") and 2 * self.vw <= self.info["w"]:
+            how = "zoom"   # 1:1 on a screen twice the picture's size is a stamp: fitted instead
+        ok = how == "stretch" and supports(self.info, "stretch") or how == "zoom" and supports(self.info, "zoom")
+        v = self.vh if ok and (self.vh < self.info["bar_y"] or fit and self.vw < self.info["w"]) else 0
         z = bool(v) and how == "zoom"
         if (v, z) != (self.view_h, self.zoom):
             self.view_h, self.zoom, self.reset = v, z, True
@@ -1234,6 +1596,12 @@ class Mirror:
             # 0.15: this frame is read and encoded while the CYD still decodes the last ones (their packets in flight,
             # up to `window`); a job in the hook settles them first (Ctl.tick)
             t0 = time.monotonic()
+            if self.held:   # a cast: no read, no picture, bar or status line; the reset when it ends redraws it all
+                if hook:
+                    hook(self)
+                if self._idle(t0 + 0.02):
+                    prev = None
+                continue
             cur, out = prev, None
             if not self.reset:
                 try:
@@ -1249,11 +1617,16 @@ class Mirror:
                     out, self.out = self.out, None
             if hook:
                 hook(self)
+            if self.held:   # the hook learned of a cast: out stays unsent
+                continue
             if self.resend:   # out was made against a screen the CYD didn't get
                 prev, changed, self.resend = None, False, False
             if self.reset:   # a new source: clear and send it all (next pass; out was made against the old one)
-                if fw_at_least(self.info, 0, 7, 1):
-                    link.request(VIEW, struct.pack("<HB", self.view_h, 1) if self.zoom else struct.pack("<H", self.view_h))
+                if supports(self.info, "stretch"):
+                    if supports(self.info, "view_fit"):   # the picture's width too: scaled both ways
+                        link.request(VIEW, struct.pack("<HBH", self.view_h, self.zoom, self.vw))
+                    else:
+                        link.request(VIEW, struct.pack("<HB", self.view_h, 1) if self.zoom else struct.pack("<H", self.view_h))
                 link.request(FILL, struct.pack("<5H", 0, 0, self.info["w"], self.info["bar_y"], 0))
                 prev, text, self.reset, changed = None, None, False, False
             self.recent = (self.recent + [changed])[-5:]
@@ -1263,6 +1636,7 @@ class Mirror:
                     for type_, payload, kind in out:
                         self._put(type_, payload, kind)
                     prev, still_since, self.last_change = cur, t0, t0
+                    self.shown = cur   # what the CYD shows now (Control's frame: jbweb's mirror)
                     self.frames += 1
                     done = time.monotonic()
                     self.frame_ms.append(1000 * (done - t0))
@@ -1299,22 +1673,28 @@ class Mirror:
                 t_report = t0
             # fast after a change (motion), unless the source says its changes aren't motion (Home's HUD each second)
             period = self.fast_period if t0 - still_since < 1.0 and getattr(self.src, "fast", True) else self.period
-            while True:   # until the next frame: handle keys, keep the link alive
-                left = t0 + period - time.monotonic()
-                if left <= 0:
-                    break
-                if time.monotonic() - link.last_send > 1.0:
-                    try:
-                        link.request(PING, b"", PONG, 0.5)
-                    except LinkError as e:
-                        self.recover(e)
-                        prev = None
-                link.pump(left)
+            if self._idle(t0 + period):
+                prev = None
+
+    def _idle(self, until):
+        """Until then: keys, PINGs to keep the link alive, the ACKs coming in. True: the whole screen goes again."""
+        link, again = self.link, False
+        while True:
+            left = until - time.monotonic()
+            if left <= 0:
+                return again
+            if time.monotonic() - link.last_send > 1.0:
                 try:
-                    self._ack_ready()
-                except Nak as e:
-                    log.warning("%s; sending the whole screen again", e)
-                    prev = None
+                    link.request(PING, b"", PONG, 0.5)
+                except LinkError as e:
+                    self.recover(e)
+                    again = True
+            link.pump(left)
+            try:
+                self._ack_ready()
+            except Nak as e:
+                log.warning("%s; sending the whole screen again", e)
+                again = True
 
     def _video_tick(self, nbytes, secs, now):
         """A video frame went out: counted, and every 2 s the CYD's busy time (PONG) for its decode time per frame."""
@@ -1462,21 +1842,137 @@ def led(name, value=None):
 
 
 # ---- finding the CYD ----
-def usb_ports(vids=CYD_VIDS):
-    """(tty path, USB identity) for each USB serial port of the given vendors; the identity changes on replug."""
-    for tty in sorted(glob.glob("/sys/class/tty/ttyUSB*") + glob.glob("/sys/class/tty/ttyACM*")):
+def usb_ports(vids=CYD_VIDS, sys_root="/sys"):
+    """(tty path, USB identity) for each USB serial port of the given vendors ("vid", or "vid:pid" for one product);
+    the identity changes on replug."""
+    for tty in sorted(glob.glob(sys_root + "/class/tty/ttyUSB*") + glob.glob(sys_root + "/class/tty/ttyACM*")):
         d = os.path.realpath(os.path.join(tty, "device"))
         while d != "/" and not os.path.exists(os.path.join(d, "idVendor")):
             d = os.path.dirname(d)
-        if _read(os.path.join(d, "idVendor")) in vids:
+        vid, pid = _read(os.path.join(d, "idVendor")), _read(os.path.join(d, "idProduct"))
+        if vid in vids or "%s:%s" % (vid, pid) in vids:
             yield "/dev/" + os.path.basename(tty), (d, _read(os.path.join(d, "busnum")), _read(os.path.join(d, "devnum")))
 
 
-def avahi_resolve(name, run=subprocess.run):
-    """The IPv4 address of <name>.local by mDNS (avahi-resolve-host-name), or None (no name, no avahi, no answer)."""
-    tool = shutil.which("avahi-resolve-host-name")
-    if not name or not tool:
+MDNS = ("224.0.0.251", 5353)
+
+
+def mdns_query(host, qid=0):
+    """A one-question mDNS query for host's A record (sent from our own port: a "legacy unicast" query, so the answer
+    comes back to that port)."""
+    q = b"".join(bytes([len(label)]) + label for label in host.encode("ascii").split(b".")) + b"\0"
+    return struct.pack(">6H", qid, 0, 1, 0, 0, 0) + q + struct.pack(">HH", 1, 1)   # type A, class IN
+
+
+def _dns_name(p, o):
+    """The (lower-case) name at offset o, compression pointers followed, and the offset after it there."""
+    labels, end = [], None
+    for _ in range(64):   # a pointer loop is malformed, not endless
+        n = p[o]
+        if n & 0xC0 == 0xC0:
+            end = o + 2 if end is None else end
+            o = (n & 0x3F) << 8 | p[o + 1]
+            continue
+        o += 1
+        if not n:
+            return ".".join(labels), o if end is None else end
+        labels.append(p[o:o + n].decode("ascii", "replace").lower())
+        o += n
+    raise ValueError("DNS name pointer loop")
+
+
+def mdns_answer(p, host):
+    """host's IPv4 address from an mDNS response's records, or None (another name, no A record, malformed)."""
+    try:
+        _, flags, qd, an, ns, ar = struct.unpack_from(">6H", p)
+        if not flags & 0x8000:   # a query, not a response
+            return None
+        o = 12
+        for _ in range(qd):
+            o = _dns_name(p, o)[1] + 4
+        for _ in range(an + ns + ar):
+            name, o = _dns_name(p, o)
+            t, _, _, n = struct.unpack_from(">HHIH", p, o)
+            o += 10
+            if t == 1 and n == 4 and name == host.lower() and o + 4 <= len(p):
+                return socket.inet_ntoa(p[o:o + 4])
+            o += n
+    except (IndexError, struct.error, ValueError):
+        pass
+    return None
+
+
+def _ipv4_addrs():
+    """This machine's IPv4 addresses (Linux SIOCGIFADDR per interface), loopback left out; [] where that fails."""
+    import fcntl
+    out = []
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        for _, name in socket.if_nameindex():
+            try:
+                a = socket.inet_ntoa(fcntl.ioctl(s.fileno(), 0x8915, struct.pack("256s", name.encode()[:15]))[20:24])
+            except OSError:
+                continue
+            if not a.startswith("127."):
+                out.append(a)
+    return out
+
+
+def mdns_resolve(name, timeout=1.0, sock=None, addrs=None):
+    """The IPv4 address of <name>.local by our own mDNS query, asked on every IPv4 interface (cp0's hotspot is
+    rarely the default route), or None within timeout. For when avahi's tools aren't installed."""
+    host = name + ".local"
+    s = sock or socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 255)
+        try:
+            addrs = _ipv4_addrs() if addrs is None else addrs
+        except (OSError, ImportError):
+            addrs = []
+        if sock is None:
+            # The P4's responder answers to the group on port 5353 only, never back to the asker's port: share
+            # 5353 with avahi-daemon (both reuse it) and join the group on each interface to hear that answer.
+            try:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                s.setsockopt(socket.SOL_SOCKET, getattr(socket, "SO_REUSEPORT", socket.SO_REUSEADDR), 1)
+                s.bind(("", MDNS[1]))
+            except OSError:
+                pass   # 5353 not shareable: unicast-replying responders still answer
+        for a in addrs or [None]:
+            try:
+                if a:
+                    if sock is None:
+                        try:
+                            s.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP,
+                                         socket.inet_aton(MDNS[0]) + socket.inet_aton(a))
+                        except OSError:
+                            pass
+                    s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(a))
+                s.sendto(mdns_query(host), MDNS)
+            except OSError:
+                pass
+        deadline = time.monotonic() + timeout
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return None
+            s.settimeout(left)
+            ip = mdns_answer(s.recvfrom(9000)[0], host)
+            if ip:
+                return ip
+    except OSError:   # socket.timeout too
         return None
+    finally:
+        s.close()
+
+
+def avahi_resolve(name, run=subprocess.run):
+    """The IPv4 address of <name>.local by mDNS (avahi-resolve-host-name, else our own query), or None (no name, no
+    answer)."""
+    tool = shutil.which("avahi-resolve-host-name")
+    if not name:
+        return None
+    if not tool:
+        return mdns_resolve(name)
     try:
         out = run([tool, "-4", name + ".local"], capture_output=True, text=True, timeout=3).stdout.split()
     except (OSError, subprocess.SubprocessError):
@@ -1504,7 +2000,7 @@ DEFAULTS = {
     "codec": "auto",           # auto | zlib | jpeg
     "quality": "80",
     "keys": "on",              # the CYD's touch keys press the CardputerZero's keys
-    "board": "auto",           # which firmware to flash: auto (by the panel the CYD reports) | cyd2usb | cyd2usb-ili | cyd
+    "board": "auto",           # which firmware to flash: auto (CAPS board, else by panel) | cyd2usb | cyd2usb-ili | cyd | p4
     "key_bar": "on",           # off: no touch-key bar drawn (firmware 0.7; the keys still work where they were)
     "fill": "off",             # on: stretched to the CYD's whole area (fw 0.7.1), zoom: aspect kept, sides cropped (0.7.2), off: 1:1, full: on, an AnySize app at the CYD's size
     "status_line": "on",       # off: no name/time/battery line under the picture (it is then centred)
@@ -1513,16 +2009,23 @@ DEFAULTS = {
     "battery_brightness": "40",  # the cap while the CardputerZero runs on battery (its 5 V budget is small)
     "battery_low": "15",       # on battery below this %, the CYD sleeps (0: never)
     "sleep_after": "60",       # s of dark CardputerZero screen (swap: of nothing happening) before the CYD sleeps; 0 never
+    "battery_sleep_after": "30",  # the same while the CardputerZero runs on battery
     "screensaver": "off",      # maze: mode Apps' Home left alone for half of sleep_after shows the maze
     "wake_touch": "on",        # a touch wakes the sleeping CYD, and the CardputerZero with it
     "wifi": "off",             # on: the CYD joins wifi_ssid (sent over the wire) and the link falls back to Wi-Fi
     "wifi_ssid": "",
     "wifi_pass": "",           # this file is mode 0600 for it
+    "wifi_radio": "on",        # boards with radio switches (CAPS radio, the P4): its Wi-Fi (USB setup: a fallback link)
+    "bt_radio": "on",          # ... and its Bluetooth
+    "sd_mode": "board",        # boards with a microSD slot (CAPS sd, the P4): board | cp0 (a USB drive here) | off
+    "cast_accept": "off",      # boards with Accept casts (CAPS vnc_listen, the P4): on: a PC or phone may start a cast
+    "radio_board": "",         # board:name (CAPS) of the last board linked if it has radio switches and a Wi-Fi link
     "wifi_handed": "",         # sha256 hex of the network (ssid, pass, token) last handed to the CYD; never the password
     "wifi_token": "",          # 32 hex: the CYD only takes a TCP client that sends it (made once, by the service)
     "cyd_ip": "",              # learned from the CYD while linked
     "cyd_name": "",            # its mDNS host name (cyd-xxxxxx), to find it again when the address changes
     "touch": "off",            # on: touches on the picture go to cp0 as x,y (firmware 0.9; status touch_x/_y/_down)
+    "layout": "auto",          # mode Apps' own screens: auto (big from 800x480) | big | classic (the CYD's 320x240)
     # mode Apps' Home (Customise Home on the CYD); comma lists, unknown or uninstalled entries dropped when read
     "home_stats": cydhome.HOME_DEFAULTS["home_stats"],      # 3 of cpu temp mem load uptime none
     "home_actions": cydhome.HOME_DEFAULTS["home_actions"],  # 4 of hotspot tailscale app:<id> none
@@ -1537,7 +2040,7 @@ GROVE_SETUPS = ("grove", "grove_wifi")   # the Grove 5V powers the CYD
 
 
 def usb_present():
-    return bool(usb_ports())
+    return any(True for _ in usb_ports())   # usb_ports is a generator: bool() of it is always True
 
 
 def migrate(values, usb_present):
@@ -1941,7 +2444,9 @@ class Blank:
 
 class Dashboard:
     """The 'extend' mode: the CYD's own pages (clock and battery, network, system, then each PNG an app has put in
-    ~/.cache/cydscreen/pages, 320x192), drawn with Pillow once a second; the CYD's left/right keys turn them."""
+    ~/.cache/cydscreen/pages, 320x192), drawn with Pillow once a second; the CYD's left/right keys turn them.
+    Laid out for 320x192 and drawn at the screen's own size: every position and font size times k (1 on a CYD, 2.5 on
+    the P4 board's 800x480), so text stays sharp."""
     FONTS = cydhome.FONTS
 
     def __init__(self, w=320, h=192):
@@ -1950,9 +2455,22 @@ class Dashboard:
             from PIL import Image, ImageDraw, ImageFont
             import numpy  # noqa: F401  (cydhome.rgb565 needs it)
             self.Image, self.ImageDraw = Image, ImageDraw
-            self.font = {s: ImageFont.truetype(self.FONTS[b], s) for s, b in ((14, 0), (18, 0), (22, 1), (56, 1))}
+            self.ImageFont, self.fonts_k, self.font = ImageFont, None, {}
+            self._fonts()
         except (ImportError, OSError):
             self.Image = None
+
+    @property
+    def k(self):
+        return max(1.0, min(self.w / 320, self.h / 192))
+
+    def S(self, v):
+        return int(round(v * self.k))
+
+    def _fonts(self):
+        if self.fonts_k != self.k:   # the screen size changed: fonts at the new scale
+            self.fonts_k = self.k
+            self.font = {s: self.ImageFont.truetype(self.FONTS[b], self.S(s)) for s, b in ((14, 0), (18, 0), (22, 1), (56, 1))}
 
     def turn(self, step):
         self.page += step
@@ -1975,37 +2493,39 @@ class Dashboard:
         pngs = self._png_pages()
         pages = [self._clock, self._network, self._system] + [lambda d, p=p: self._png(p) for p in pngs]
         self.page %= len(pages)
+        self._fonts()
         img = self.Image.new("RGB", (self.w, self.h), (10, 12, 16))
         d = self.ImageDraw.Draw(img)
         out = pages[self.page](d)
         img = out or img
         d = self.ImageDraw.Draw(img)
+        S = self.S
         for i in range(len(pages)):   # page dots, bottom right
-            x = self.w - 10 - 12 * (len(pages) - 1 - i)
-            d.ellipse((x - 3, self.h - 10, x + 3, self.h - 4), fill=(0, 174, 239) if i == self.page else (70, 76, 88))
+            x = self.w - S(10) - S(12) * (len(pages) - 1 - i)
+            d.ellipse((x - S(3), self.h - S(10), x + S(3), self.h - S(4)), fill=(0, 174, 239) if i == self.page else (70, 76, 88))
         self.cache = cydhome.rgb565(img)
         return self.cache
 
     def _title(self, d, text):
-        d.text((10, 6), text, font=self.font[14], fill=(138, 146, 158))
+        d.text((self.S(10), self.S(6)), text, font=self.font[14], fill=(138, 146, 158))
 
     def _clock(self, d):
         self._title(d, socket.gethostname())
-        d.text((10, 28), time.strftime("%H:%M"), font=self.font[56], fill=(232, 234, 238))
-        d.text((12, 96), time.strftime("%A %d %B"), font=self.font[18], fill=(138, 146, 158))
+        d.text((self.S(10), self.S(28)), time.strftime("%H:%M"), font=self.font[56], fill=(232, 234, 238))
+        d.text((self.S(12), self.S(96)), time.strftime("%A %d %B"), font=self.font[18], fill=(138, 146, 158))
         for p in glob.glob("/sys/class/power_supply/*"):
             if _read(p + "/type") == "Battery" and (_read(p + "/capacity") or "").isdigit():
                 cap, st = int(_read(p + "/capacity")), _read(p + "/status") or ""
                 col = (46, 204, 113) if cap > 40 else (243, 166, 40) if cap > 15 else (231, 76, 60)
-                d.rectangle((12, 134, 12 + 2 * 100, 152), outline=(90, 96, 108))
-                d.rectangle((14, 136, 14 + 2 * cap - 4, 150), fill=col)
-                d.text((224, 133), "%d%%%s" % (cap, " +" if st == "Charging" else ""), font=self.font[18], fill=col)
+                d.rectangle((self.S(12), self.S(134), self.S(12 + 2 * 100), self.S(152)), outline=(90, 96, 108))
+                d.rectangle((self.S(14), self.S(136), self.S(14 + 2 * cap - 4), self.S(150)), fill=col)
+                d.text((self.S(224), self.S(133)), "%d%%%s" % (cap, " +" if st == "Charging" else ""), font=self.font[18], fill=col)
                 break
-        d.text((12, self.h - 26), "cydscreen " + VERSION, font=self.font[14], fill=(90, 96, 108))
+        d.text((self.S(12), self.h - self.S(26)), "cydscreen " + VERSION, font=self.font[14], fill=(90, 96, 108))
 
     def _network(self, d):
         self._title(d, "Network")
-        y = 28
+        y = self.S(28)
         try:
             import subprocess
             out = subprocess.run(["ip", "-4", "-br", "addr"], capture_output=True, text=True, timeout=2).stdout
@@ -2015,11 +2535,11 @@ class Dashboard:
         for line in out.splitlines():
             parts = line.split()
             if len(parts) >= 3 and parts[0] != "lo":
-                d.text((10, y), parts[0], font=self.font[18], fill=(0, 174, 239))
-                d.text((110, y), parts[2], font=self.font[18], fill=(232, 234, 238))
-                y += 26
+                d.text((self.S(10), y), parts[0], font=self.font[18], fill=(0, 174, 239))
+                d.text((self.S(110), y), parts[2], font=self.font[18], fill=(232, 234, 238))
+                y += self.S(26)
         if ssid:
-            d.text((10, y + 6), "Wi-Fi: " + ssid, font=self.font[14], fill=(138, 146, 158))
+            d.text((self.S(10), y + self.S(6)), "Wi-Fi: " + ssid, font=self.font[14], fill=(138, 146, 158))
 
     def _system(self, d):
         self._title(d, "System")
@@ -2035,8 +2555,8 @@ class Dashboard:
                 ("Memory", "%d MB free of %d" % (mem.get("MemAvailable", 0) // 1024, mem.get("MemTotal", 0) // 1024)),
                 ("Up", "%dh %02dm" % (up // 3600, up % 3600 // 60))]
         for i, (k, v) in enumerate(rows):
-            d.text((10, 30 + 30 * i), k, font=self.font[18], fill=(138, 146, 158))
-            d.text((120, 30 + 30 * i), v, font=self.font[18], fill=(232, 234, 238))
+            d.text((self.S(10), self.S(30 + 30 * i)), k, font=self.font[18], fill=(138, 146, 158))
+            d.text((self.S(120), self.S(30 + 30 * i)), v, font=self.font[18], fill=(232, 234, 238))
 
     def _png(self, path):
         try:
@@ -2066,6 +2586,15 @@ class Service:
     join_failed_why = ""    # and why (join_reason)
     wifi_unreachable = None   # grove_wifi: (when, ip) a Wi-Fi link to the joined CYD failed; Grove for WIFI_RETRY_S
     last_setup = None
+    radio_sent = None       # (wifi_on, bt_on) the board has, read (RADIO_GET) or set (RADIO) this session
+    c6_state = None         # RADIO_INFO's radio co-processor state at link (3: failed to start)
+    sd = None               # the board's microSD card (parse_sd_info) as its last SD_INFO said, this link
+    sd_seen = 0             # SD_INFOs received (cmd_sd waits for the next)
+    sd_mode_sent = None     # SD_MODE's value sent this link (None: not yet)
+    sd_blocked = None       # why the sd_mode setting isn't applied (cp0 still has the drive mounted), or None
+    sd_check_at = 0.0       # ... checked then
+    fallback_sent = False   # the fallback's WIFI_SET went out this link (or since the settings changed)
+    usb_at = 0.0            # the USB setup on its Wi-Fi fallback: USB last looked for then
     BAR_HIDE_S = 4.0        # the tap bar over a video hides this long after the last tap
     taps = ()               # (x, y, down) on the picture during a video, for bar_tick
     bar_hide_at = 0.0       # the tap bar is up until then (0: hidden)
@@ -2073,8 +2602,14 @@ class Service:
     touching = False        # a touch is down (the CYD sends its moves as more downs)
     bar_last = (None, 0.0)  # the button that last acted, and when
     bar_label = (None, 0.0)  # the video bar's text for a moment (the scaling's name), until then
+    diag_at, diag_up = float("-inf"), None   # cyd_stats: when DIAG was last asked, (uptime_s, then)
     top = None              # mode Apps: cydtop.Top (the slot, our launcher, touch); kept while the link comes and goes
     top_keys = None         # ... and the CYD's six keys into its slot
+    cast = None             # CAPS vnc: the board's cast as its last VNC_STATE said (cydcast.parse_state), or None
+    cast_asked = False      # VNC_GET sent this link
+    cast_holder = None      # who had cp0's keyboard before a cast took it (mode Apps), while it has it
+    listen_sent = None      # CAPS vnc_listen: VNC_LISTEN's value sent this link (None: not yet)
+    allowed = None          # ... the board's devices allowed always ([{addr, name}]), None: to be read (VNC_ALLOWED)
 
     def __init__(self, args):
         self.a, self.cfg, self.keys = args, Settings(), None
@@ -2095,6 +2630,9 @@ class Service:
         self.scan_check_at = 0.0
         self.mon_check_at = 0.0
         self.touch_sent = None      # touch mode the CYD has from this session
+        self.bulk_why = None        # why the USB bulk link last failed (logged once)
+        self.cast_keys = collections.deque()   # (keysym, down) for the cast, from cp0's keyboard; cast_tick sends them
+        self.cast_syms = {}         # key code -> the keysym it went down as (it goes up as the same one)
         self.ctl = Control(self)
         try:
             self.fb = Framebuffer(args.fb)
@@ -2174,9 +2712,28 @@ class Service:
         to = self.top.tick(taps, now, m)
         if to:
             self.top.label(self.scale(to), now)
+        self.cyd_stats(m, now)
         self.picture(m)
         if (self.top.error or "") != self.status.get("top_error"):
             self.set_status(top_error=self.top.error or "")
+
+    def cyd_stats(self, m, now):
+        """The CYD's own Home stats: link, fps (from the status) and DIAG's uptime, asked at most once a minute (not
+        through the control socket, so it is never 'use'); the last values are kept, a refusal leaves uptime unknown."""
+        if now - self.diag_at >= 60:
+            self.diag_at = now
+            d = read_diag(m.link, self.info)
+            self.diag_up = d and (d["uptime_s"], now)
+        baud = str(self.status.get("baud") or "")   # "bulk" on the P4's bulk link
+        c = {"cyd_link": {"grove": "Grove %gM" % (int(baud) / 1e6) if baud.isdigit() else "Grove", "usb": "USB",
+                          "wifi": "Wi-Fi"}.get(self.kind)}
+        try:
+            c["cyd_fps"] = float(self.status.get("fps"))
+        except (TypeError, ValueError):
+            pass
+        if self.diag_up:
+            c["cyd_up"] = int(self.diag_up[0] + now - self.diag_up[1])
+        self.top.cyd = c
 
     def video_top_why(self):
         """Mode Apps: why a video can't start (an app open on top, the memory floor), or None."""
@@ -2190,7 +2747,22 @@ class Service:
             return "Not enough memory: close %s first" % (c[1] if c else "an app")
         return None
 
+    def request_scan(self):
+        """A Wi-Fi scan as jbweb asks for one (scan_tick picks it up; the result: scan.json and a label on Apps)."""
+        try:
+            os.makedirs(os.path.dirname(SCAN_REQUEST), exist_ok=True)
+            with open(SCAN_REQUEST, "a"):
+                pass
+            os.utime(SCAN_REQUEST)
+        except OSError as e:
+            log.warning("cannot ask for a scan: %s", e)
+
     def on_scan(self, what, nets):   # nets None: the scan failed
+        if self.top and self.mode == "apps" and isinstance(self.top.home, cydbig.BigSource):   # the CYD's screen as today
+            best = nets and (max(nets, key=lambda n: n["rssi"]).get("ssid") or "(hidden)")
+            self.top.src.label = "Wi-Fi scan failed" if nets is None else "Wi-Fi: %d networks%s" % (
+                len(nets), ", strongest " + best if best else "")
+            self.top.label_until = cydtop._now() + self.top.OPEN_LABEL_S
         if nets is None:
             log.warning("CYD scan failed")
         else:
@@ -2203,6 +2775,301 @@ class Service:
             self.want_grove_for = None
         if self.ctl:
             self.ctl.scanned(nets)
+
+    def wifi_fallback(self):
+        """The USB setup with a board that has radio switches (the P4): with its Wi-Fi radio on and a network set, the
+        board joins it, and the link falls back to Wi-Fi while USB is gone."""
+        return (self.cfg.get("setup") == "usb" and bool(self.cfg.get("radio_board")) and self.cfg.on("wifi_radio")
+                and bool(self.cfg.get("wifi_ssid")))
+
+    def check_radio_board(self, info, kind):
+        """Which board linked: one with radio switches and a Wi-Fi link is remembered in the settings (radio_board,
+        across restarts: the fallback then goes to its cyd_ip); a different board forgets it. On the USB setup's Wi-Fi
+        fallback only that board may answer (LinkError)."""
+        caps = info.get("caps") or {}
+        ident = "%s:%s" % (caps.get("board"), caps.get("name")) if supports(info, "radio") and supports(
+            info, "wifi_link") else ""
+        if kind == "wifi" and self.cfg.get("setup") == "usb" and (not ident or ident != self.cfg.get("radio_board")):
+            self.remember(radio_board="")
+            raise LinkError("a different board answered on the Wi-Fi fallback")
+        if ident != self.cfg.get("radio_board"):
+            self.remember(radio_board=ident)
+
+    def radio_tick(self, m):
+        """A board with CAPS radio gets the Wi-Fi and Bluetooth radio settings (RADIO) when its own switches (RADIO_GET,
+        read once a link) differ from them: on link and when they change. Each RADIO costs the board a radio restart."""
+        if not supports(self.info, "radio"):
+            return
+        if self.radio_sent is None:
+            try:
+                p = m.link.request(RADIO_GET, b"", RADIO_INFO)
+                self.radio_sent, self.c6_state = (bool(p[0]), bool(p[1])), p[2]
+                if self.c6_state == C6_FAILED:
+                    log.warning("the board's radio co-processor failed to start")
+            except (Nak, IndexError) as e:
+                log.warning("radio switches not read: %s", e)
+                self.radio_sent = ()   # unknown: sent below
+        want = (self.cfg.on("wifi_radio"), self.cfg.on("bt_radio"))
+        if want == self.radio_sent:
+            return
+        # wifi_sync again: the fallback's join follows the Wi-Fi switch
+        self.radio_sent, self.wifi_net, self.fallback_sent = want, None, False
+        try:
+            m.link.request(RADIO, bytes(want))
+            log.info("radios: Wi-Fi %s, Bluetooth %s", *("on" if w else "off" for w in want))
+        except Nak as e:
+            log.warning("radio switches not taken: %s", e)
+
+    def ble_start(self, m, seconds):
+        """BLE_SCAN on this link (CAPS ble_scan); the devices come later through on_ble. None, or why not."""
+        if not supports(self.info, "ble_scan"):
+            return "this board has no Bluetooth scan"
+        try:
+            m.link.request(BLE_SCAN, struct.pack("<H", seconds))
+        except Nak:
+            return "Bluetooth is off or a scan is already running"
+        log.info("Bluetooth scan for %d s", seconds)
+        return None
+
+    def request_ble(self):
+        """The big screen's Tools "Bluetooth scan" (on the screen loop): asked as a job, the devices go to Top."""
+        def go(m):
+            why = self.ble_start(m, cydbig.BLE_TOOL_S)
+            if why and self.top:
+                self.top.ble_done(why)
+            return {"ok": not why}
+        r = self.ctl.run(go, 0)
+        if not r["ok"] and self.top:
+            self.top.ble_done(r["err"])
+
+    def on_ble(self, devs):
+        log.info("Bluetooth scan: %d devices", len(devs))
+        devs = sorted(devs, key=lambda d: -d["rssi"])
+        if self.top:
+            self.top.ble_done(devs)
+        self.ctl.ble_scanned(devs)
+
+    # ---- Cast (CAPS vnc): the board shows a PC or phone over VNC on its own Wi-Fi ----
+    def cast_busy(self):
+        return bool(self.cast and self.cast["busy"])
+
+    def on_vnc(self, state):
+        """Every VNC_STATE (on the loop, inside the link's waits). While a cast is busy the mirror holds, and in mode
+        Apps cp0's keyboard goes to it; when it ends the whole picture is sent again and the keyboard goes back. A
+        source is saved when its cast reaches "on"."""
+        was = self.cast or {}
+        self.cast = state
+        if (was.get("state"), was.get("why")) != (state["state"], state["why"]):
+            log.info("cast %s%s", state["state"], " (%s)" % state["why"] if state["why"] else "")
+        m = self.live
+        if m is not None:
+            if m.held and not state["busy"]:
+                m.reset = True   # clear, the view, and the whole picture again
+            m.held = state["busy"]
+        top = self.top
+        if state["busy"] and self.cast_holder is None and top and self.mode == "apps":
+            self.cast_holder = top.keys.holder
+            with top.keys.lock:   # keys the slot holds go up there now: their releases would come to the cast
+                for c in sorted(top.keys.sent):
+                    top.route_key(c, 0)
+                top.keys.sent.clear()
+                top.cast_key = self.cast_key
+            top.keys.give("cyd")
+        elif not state["busy"] and self.cast_holder is not None:
+            holder, self.cast_holder = self.cast_holder, None
+            if top:
+                top.cast_key = None   # first: give()'s releases of the cast's keys go to the slot, not the cast
+                top.keys.give(holder)
+            self.cast_syms.clear()
+        if state["state"] == "asking" and (was.get("state"), was.get("needs_password")) != ("asking", state["needs_password"]):
+            log.info("cast from %s asks to be allowed%s (answer on the board, the Cast page or jbweb)", state["host"],
+                     ", with its VNC password" if state["needs_password"] else "")
+        if state["state"] == "on" and was.get("state") != "on" and state["incoming"]:
+            self.allowed = None   # "always" may have added it: read again
+        elif state["state"] == "on" and was.get("state") != "on":   # an incoming one can't be dialled: not a source
+            try:
+                cydcast.remember(cydcast.CAST_PATH, state["host"], state["port"], state["name"])
+            except OSError as e:
+                log.warning("cast source not saved: %s", e)
+        tell = getattr(top, "cast_state", None)
+        if tell:
+            tell(state)
+
+    def on_vnc_scan(self, sources):
+        log.info("cast scan: %d sources", len(sources))
+        self.ctl.vnc_scanned(sources)
+        tell = getattr(self.top, "cast_scanned", None)   # the big screen's Cast page
+        if tell:
+            tell(sources)
+
+    def cast_key(self, code, value):
+        """cp0's keyboard while a cast has it (KeyRouter's thread, its lock held): keysyms for cast_tick. A key goes
+        up as the keysym it went down as (Shift let go first)."""
+        # cast_syms: written here and cleared on the loop (on_vnc); single dict ops, atomic under the GIL
+        if value == 0:   # up as it went down; a key that went down before the cast: the server never saw it
+            sym = self.cast_syms.pop(code, None)
+            if sym is not None:
+                self.cast_keys.append((sym, False))
+            return
+        evs = cydcast.key_events(code, value, bool(self.top and self.top.keys.down & {42, 54}))
+        if value == 1 and len(evs) == 1:
+            self.cast_syms[code] = evs[0][0]
+        self.cast_keys.extend(evs)
+
+    def cast_tick(self, m):
+        """CAPS vnc: VNC_GET once a link (a cast may be on already: the mirror holds at once), then the keys queued
+        (VNC_KEY; refused while no cast is on: dropped)."""
+        if not supports(self.info, "vnc"):
+            return
+        if not self.cast_asked:
+            self.cast_asked = True
+            try:
+                m.link.request(VNC_GET, b"", VNC_STATE)
+            except Nak as e:
+                log.warning("cast state not read: %s", e)
+            tell = getattr(self.top, "cast_allowed", None)
+            if tell and not supports(self.info, "vnc_listen"):   # the Cast page: no switch for this board
+                tell(None)
+        if supports(self.info, "vnc_listen"):   # Accept casts: the setting at link and when it changes
+            want = self.cfg.on("cast_accept")
+            if want != self.listen_sent:
+                try:
+                    m.link.request(VNC_LISTEN, bytes([want]))
+                    log.info("accept casts: %s", "on" if want else "off")
+                except Nak as e:
+                    log.warning("accept casts not set: %s", e)
+                self.listen_sent = want   # also after a NAK: not again this link
+            if self.allowed is None:
+                self.allowed = []   # a refusal: not asked again every pass
+                self.cast_op(m, "allowed")
+        while self.cast_keys:
+            sym, down = self.cast_keys.popleft()
+            try:
+                m.link.request(VNC_KEY, struct.pack("<IB", sym, down))
+            except Nak:
+                pass
+
+    def cast_op(self, m, op, host="", port=5900, password="", save=False, seconds=3, answer="deny", device=None):
+        """On the loop: op scan, start, stop or resume on the board; with Accept casts approve (answer: deny, once,
+        always; password and save for a cast asking for its password), allowed (read the list) and forget (device:
+        {addr, name} as listed, found in the board's list as it is now; None: all), the list kept in self.allowed. None,
+        or why not."""
+        if self.info is None:
+            return NO_BOARD
+        if not supports(self.info, "vnc"):
+            return NO_CAST
+        if op in ("approve", "allowed", "forget") and not supports(self.info, "vnc_listen"):
+            return "this board's firmware can't accept casts: update it"
+        try:
+            if op == "approve":
+                m.link.request(VNC_APPROVE, cydcast.approve_payload(answer, password, save))
+                self.allowed = None
+            elif op in ("allowed", "forget"):
+                p = bytes([0]) if op == "allowed" or device is not None else bytes([2])
+                self.allowed = cydcast.parse_allowed(m.link.request(VNC_ALLOWED, p, VNC_ALLOWED_R))
+                if op == "forget" and device is not None:   # by who it is, not a place a list shown earlier had
+                    want = {"addr": device.get("addr"), "name": device.get("name")}
+                    if want not in self.allowed:
+                        return "no such device"
+                    p = bytes([1, self.allowed.index(want)])
+                    self.allowed = cydcast.parse_allowed(m.link.request(VNC_ALLOWED, p, VNC_ALLOWED_R))
+                tell = getattr(self.top, "cast_allowed", None)
+                if tell:
+                    tell(self.allowed)
+            elif op == "scan":
+                m.link.request(VNC_SCAN, struct.pack("<H", 1000 * seconds))
+            elif op == "stop":
+                m.link.request(VNC_STOP)
+            else:
+                m.link.request(VNC_START, cydcast.start_payload(host, port, password, save) if op == "start" else
+                               cydcast.start_payload("", 0, "", False))
+        except ValueError:
+            return "the board's list of allowed devices didn't read"
+        except Nak as e:
+            if not str(e).endswith(NAK_REASONS[2]):
+                return str(e)
+            if op == "approve":
+                return "no cast is asking"
+            if op == "forget":
+                return "no such device"
+            if op == "scan":
+                return "the board isn't on a Wi-Fi network, or a scan is running"
+            if op == "resume" and not self.cast_busy():
+                return "no last source to resume"
+            return "a cast is on: stop it first"
+        return None
+
+    def cast_request(self, op, **kw):
+        """A cast op from the big screen (as request_ble: on the loop, not waited for); the state comes through
+        on_vnc, a scan's sources through on_vnc_scan, a scan's network and a refusal to Top. None, or why not at
+        once."""
+        if self.live is None:
+            return "no CYD link"
+        if not supports(self.info, "vnc"):
+            return NO_CAST
+        top = self.top
+
+        def go(m):
+            if op == "scan" and top:   # the board's network for the page's head; no scan while it isn't joined
+                w = parse_wifi_info(m.link.request(WIFI_GET, b"", WIFI_INFO))
+                top.cast_network({"state": w["state"], "ssid": w["ssid"], "ip": w["ip"],
+                                  "radio": self.cfg.on("wifi_radio")})
+                if w["state"] != "connected":
+                    top.cast_scanned([])
+                    return {"ok": True}
+            why = self.cast_op(m, op, **kw)
+            if why:
+                log.info("cast %s: %s", op, why)
+                if top:
+                    top.cast_refused(why)
+            return {"ok": not why}
+        r = self.ctl.run(go, 0)
+        return None if r["ok"] else r["err"]
+
+    def sd_tick(self, m, now=None):
+        """A board with CAPS sd: SD_GET once a link (the card comes through on_sd), and SD_MODE as the setting says, on
+        link and when it changes. Never cp0 over Wi-Fi (the drive is on USB). Leaving cp0 while cp0 still has the drive
+        mounted is refused (the mode stays; it applies once the drive is unmounted): it is never unmounted for the user."""
+        if not supports(self.info, "sd"):
+            return
+        now = time.monotonic() if now is None else now
+        if self.sd_mode_sent is None and self.sd is None:
+            m.link.send(SD_GET)
+        v = self.cfg.get("sd_mode")
+        want = SD_MODES.index(v) if v in SD_MODES else 0
+        if want == self.sd_mode_sent or want == 1 and self.kind == "wifi":
+            self.sd_blocked = None
+            return
+        if want != 1:
+            if now - self.sd_check_at < 1.0 and self.sd_blocked:
+                return
+            self.sd_check_at = now
+            at = sd_drive_mounted()
+            if at:
+                why = "the microSD card is still mounted on cp0 (%s): unmount it first" % at
+                if why != self.sd_blocked:
+                    log.warning("microSD card mode %s not applied: %s", v, why)
+                    self.sd_blocked = why
+                    self.set_status(sd_note=why)
+                    if self.top and isinstance(self.top.home, cydbig.BigSource):
+                        self.top.home.sd = "microSD: unmount it on cp0 first"
+                return
+        if self.sd_blocked:
+            self.sd_blocked = None
+            self.set_status(sd_note="")
+        try:
+            m.link.request(SD_MODE, bytes([want]))
+            log.info("microSD card mode: %s", SD_MODES[want])
+        except Nak as e:
+            log.warning("microSD card mode not taken: %s", e)
+        self.sd_mode_sent = want   # also after a NAK: not again this link
+
+    def on_sd(self, sd):
+        if sd != self.sd:
+            log.info("board: %s", sd_text(sd))
+        self.sd, self.sd_seen = sd, self.sd_seen + 1
+        if self.top and isinstance(self.top.home, cydbig.BigSource):
+            self.top.home.sd = sd_text(sd)
 
     def borrow_file(self, op, now):
         """grove_wifi, on Wi-Fi: a request file's op runs over Grove (as Control.borrow): True while it waits for the
@@ -2246,7 +3113,7 @@ class Service:
         if self.want_grove_for == "scan":
             self.borrow_at = now   # on Grove now: until the result (on_scan), or 10 s on
         try:
-            if not fw_at_least(self.info, 0, 9, 0):
+            if not supports(self.info, "scan"):
                 raise Nak("the CYD's firmware %s is older than 0.9" % self.info["fw"])
             m.link.request(SCAN, struct.pack("<BH", SCAN_WIFI, SCAN_MS_PER_CHANNEL))
             log.info("CYD scan asked for")
@@ -2283,9 +3150,9 @@ class Service:
         store = self.kind == "wifi" and self.cfg.get("setup") == "wifi"   # Wi-Fi is its only link: kept on the CYD
         err = ("stopped before it started" if borrow and stop
                else "the CYD did not link over Grove for the monitor" if borrow
-               else "the CYD's firmware %s is older than 0.10" % self.info["fw"] if not fw_at_least(self.info, 0, 10, 0)
+               else "the CYD's firmware %s is older than 0.10" % self.info["fw"] if not supports(self.info, "monitor")
                else "the CYD's firmware %s is older than 0.12: monitor over Wi-Fi needs it" % self.info["fw"]
-               if store and not fw_at_least(self.info, 0, 12, 0)
+               if store and not supports(self.info, "store")
                else "the CYD is linked over Wi-Fi: monitor mode needs a cable" if self.kind == "wifi" and not store
                else None)
         if err:
@@ -2414,7 +3281,7 @@ class Service:
 
     def touch_tick(self, m):   # a video: taps show its bar; mode Apps: touches go to the top screen
         want = self.cfg.on("touch") or bool(self.ctl and self.ctl.vsrc is not None) or self.mode == "apps"
-        if want != self.touch_sent and fw_at_least(self.info, 0, 9, 0):
+        if want != self.touch_sent and supports(self.info, "touch_mode"):
             self.touch_sent = want
             m.link.request(TOUCH_MODE, bytes([want]))
 
@@ -2469,7 +3336,8 @@ class Service:
         if getattr(self, "ctl", None):
             s = self.summary()
             c = s["caps"]
-            f.update(setup=s["setup"], connected=s["connected"]["text"], powered=s["powered"]["text"],
+            f.update(radio=int(bool(self.cfg.get("radio_board"))),
+                     sd=int(self.live is not None and bool(self.info) and supports(self.info, "sd")), setup=s["setup"], connected=s["connected"]["text"], powered=s["powered"]["text"],
                      busy=self.ctl.busy(),
                      can=",".join(n + (" (%s)" % c[n]["note"] if c[n].get("note") else "") for n in c if c[n]["ok"]),
                      cant=" | ".join("%s: %s" % (n, c[n]["why"]) for n in c if not c[n]["ok"]))
@@ -2497,11 +3365,13 @@ class Service:
                 self.wifi_ready = False   # a new network: Grove hands it over, then Wi-Fi again
                 raise Relink()
             c = self.cfg.get("codec")
-            if fw_at_least(self.info, 0, 3, 0) and c in ("auto", "zlib", "jpeg"):
+            if supports(self.info, "zlib") and c in ("auto", "zlib", "jpeg"):
                 if c != "zlib" and not m.jpeg:
                     m.jpeg = jpeg_encoder()
                 m.codec = c if c == "zlib" or m.jpeg else "zlib"
             m.quality = self.cfg.num("quality", 30, 95)
+            if self.top:
+                self.top.set_screen(m.info["w"], m.info["h"], self.cfg.get("layout"))
             self.picture(m)
         mode = self.cfg.get("mode")
         if mode != "apps" and self.top and self.top.wanted:   # the slot runs on while unlinked or asleep (mode None)
@@ -2529,12 +3399,15 @@ class Service:
         # not over Wi-Fi: nothing could wake it but a touch (no reset line, no Grove start bit); its backlight goes dark.
         # grove_wifi: a Grove session's start bit wakes it
         setup = self.cfg.get("setup")
-        can_sleep = fw_at_least(self.info, 0, 5, 0) and (self.kind != "wifi" or setup == "grove_wifi")
+        can_sleep = supports(self.info, "sleep") and (self.kind != "wifi" or setup == "grove_wifi")
         if on_battery and low and bat[0] < low and can_sleep:
             log.info("battery %d%%: putting the CYD to sleep", bat[0])
-            raise CydSleep()
+            raise CydSleep()   # everything paused, Accept casts too
         lcd = backlight_level()
-        if mode == "off":
+        casting = self.cast_busy()
+        if casting:   # the board's own picture: lit whatever cp0's LCD or the mode (off too) says
+            want = 255 * cap // 100
+        elif mode == "off":
             want = 0
         elif mode in ("swap", "apps") or playing or not self.cfg.on("follow_backlight") or lcd is None:   # a video: never a dark CYD
             want = 255 * cap // 100
@@ -2544,8 +3417,10 @@ class Service:
             m.link.request(BACKLIGHT, bytes([want]))
             self.bl_sent = want
         # sleep: a dark CardputerZero screen (swap, apps: nothing changing, no key or touch) for sleep_after s
-        after = self.cfg.num("sleep_after", 0, 86400)
+        after = self.cfg.num("battery_sleep_after" if on_battery else "sleep_after", 0, 86400)
         typed = self.top.keys.at if self.top else 0.0   # cp0's keyboard typing into the CYD
+        if casting:   # a cast is activity: no idle sleep, no screensaver (a low battery still sleeps: above)
+            self.key_at = now
         # mode Apps without an app shown (Home, the grid, the maze): only a touch or a key counts, the HUD keeps changing
         ours = mode == "apps" and bool(self.top) and self.top.home.view != "app"
         # an app at 1:1: the status line keeps changing the picture, so only the app's own bytes count
@@ -2555,17 +3430,21 @@ class Service:
         idle = quiet > after if mode in ("swap", "apps") else (lcd == 0 or mode == "off")
         if ours and after and self.cfg.get("screensaver") == "maze" and quiet >= after / 2:
             self.top.screensaver()
-        idle = idle and not playing   # a playing video is something to watch; the clock restarts when it ends or pauses
+        idle = idle and not playing and not casting   # a playing video is something to watch; the clock restarts when it ends or pauses
         self.dark_since = (self.dark_since or now) if idle else None
         if after and self.dark_since and now - self.dark_since >= after and can_sleep and not self.ctl.in_use(now):
             asked = self.ctl.used_at
             log.info("dark %d s, %s: the CYD sleeps", now - self.dark_since,
                      "no control command yet" if asked < 0 else "no control command for %.0f s" % (now - asked))
-            raise CydSleep()
+            raise CydSleep(keep_wifi=True)
+        self.radio_tick(m)
+        self.cast_tick(m)
+        self.sd_tick(m)
         self.wifi_tick(m, now)
         self.scan_tick(m, now)
         if self.mode == "apps" and self.ctl.vsrc is None:
             self.top_tick(m, now)
+        self.frame_cap(m)
         m.note = "Keyboard: here" if self.mode == "apps" and self.top and self.top.keys.holder == "cyd" else ""
         self.bar_tick(m, now)
         self.ctl.tick(m)   # the control socket's link work, here on the screen loop
@@ -2589,14 +3468,25 @@ class Service:
             if m.frames < f:
                 self.stats = (now, 0, 0)
 
+    def frame_cap(self, m):
+        """On battery (cp0's HUD: a battery, not charging) mode Apps' big screens (BigSource) and apps at most 5 fps; a
+        video, the maze and a CYD keep their own rate."""
+        if not hasattr(m, "periods"):
+            m.periods = (m.period, m.fast_period)   # uncapped
+        hud = self.top.home.hud or {} if self.top else {}
+        cap = (self.mode == "apps" and self.ctl.vsrc is None and isinstance(self.top.home, cydbig.BigSource)
+               and self.top.home.view != "maze"
+               and hud.get("battery") is not None and hud.get("charging") is False)
+        m.period, m.fast_period = (max(p, 0.2) if cap else p for p in m.periods)
+
     def hello_flags(self):
         """HELLO's: no key bar when the setting hides it, and in mode Apps (its own buttons are there)."""
         return 0 if self.cfg.on("key_bar") and self.cfg.get("mode") != "apps" else HELLO_NO_BAR
 
     def fit_bar(self, info):
         """extend's pages and off's black fill the whole area (no key bar: 240)."""
-        if self.dash.h != info["bar_y"]:
-            self.dash.h, self.dash.cache = info["bar_y"], None
+        if (self.dash.w, self.dash.h) != (info["w"], info["bar_y"]):   # the CYD's or the P4 board's size
+            self.dash.w, self.dash.h, self.dash.cache = info["w"], info["bar_y"], None
             self.blank = Blank(info["w"], info["bar_y"])
 
     def picture(self, m):
@@ -2622,7 +3512,7 @@ class Service:
         if wrong or (mode == "apps") != (self.mode == "apps"):
             if set_bar(m.link, m.info, bar):   # firmware 0.15.10: at once; set_source below sends it all again
                 self.fit_bar(m.info)
-            elif wrong and fw_at_least(m.info, 0, 7, 0):   # older: a new HELLO (hello_flags); 0.7 has the flag
+            elif wrong and supports(m.info, "no_bar"):   # older: a new HELLO (hello_flags); 0.7 has the flag
                 log.info("mode %s: the key bar %s with a new HELLO", mode, "back" if bar else "off")
                 raise Relink()
         ctl = self.ctl
@@ -2633,6 +3523,9 @@ class Service:
             self.lcd(None)   # give the CardputerZero its screen back
         if mode == "apps":   # the slot runs on through a video and a lost link (start() is once per mode change)
             self.top = self.top or cydtop.Top(dash=Dashboard(320, cydhome.BAR_Y), cfg=self.cfg)
+            self.top.scan, self.top.ble_scan = self.request_scan, self.request_ble
+            self.top.cast = self.cast_request
+            self.top.set_screen(m.info["w"], m.info["h"], self.cfg.get("layout"))
             self.top_keys = self.top_keys or SlotKeys(self.top.slot)
             self.top.keys.watch()   # cp0's keyboard: watched for the chords, grabbed while the CYD has it
             self.top.start()   # off the loop; top_tick puts its error into the status
@@ -2671,7 +3564,9 @@ class Service:
         Grove until the CYD reports it joined (wifi_ready), then over Wi-Fi."""
         setup = self.cfg.get("setup")
         if setup == "usb":
-            return [(p, "usb") for p, _ in usb_ports()][:1]
+            ports = [(p, "usb") for p, _ in usb_ports()][:1]
+            ip = self.cfg.get("cyd_ip")   # the radio board's own, from its WIFI_GET (check_radio_board guards it)
+            return ports or ([("wifi:" + ip, "wifi")] if ip and self.wifi_fallback() else [])
         if setup == "wifi" or setup == "grove_wifi" and self.wifi_ready:
             ip = self.cfg.get("cyd_ip")
             return [("wifi:" + ip, "wifi")] if ip else []
@@ -2689,13 +3584,16 @@ class Service:
             return None
         ssid, password = cfg.get("wifi_ssid"), cfg.get("wifi_pass")
         setup = setup or cfg.get("setup")
-        keep = setup in ("grove", "usb") and fw_at_least(self.info, 0, 12, 0) and bool(ssid)
+        fallback = setup == "usb" and self.wifi_fallback()   # the P4 on USB joins with its radio on
+        if fallback and self.c6_state == C6_FAILED:
+            return w   # its radio didn't start: nothing to join with
+        keep = setup in ("grove", "usb") and supports(self.info, "keep_off") and bool(ssid) and not fallback
         token = cfg.get("wifi_token")
         if not re.fullmatch(r"[0-9a-f]{32}", token):
             token = os.urandom(TOKEN_LEN).hex()
             self.remember(wifi_token=token)
         want = (ssid, password, token)
-        if setup in ("grove", "usb") and not fw_at_least(self.info, 0, 12, 0):
+        if setup in ("grove", "usb") and not supports(self.info, "keep_off"):
             # firmware before 0.12 joins whatever it is given, and its radio costs Grove data: hand nothing over, make
             # it forget any network (no wifi_handed kept: the network goes over with KEEP_OFF once it is on 0.12)
             if w["ssid"] or w["state"] != "off":
@@ -2709,15 +3607,17 @@ class Service:
         # the CYD only reports the SSID: a changed password is caught by the hash of what was last handed over
         handed = hashlib.sha256("\0".join(want).encode()).hexdigest() if ssid else ""
         if ssid != w["ssid"] or handed != cfg.get("wifi_handed") or (keep and w["state"] != "off") or (
-                ssid and setup in ("grove_wifi", "wifi") and w["state"] == "off"):   # kept off by grove/usb before
+                ssid and w["state"] == "off" and (setup in ("grove_wifi", "wifi") or
+                                                  fallback and not self.fallback_sent)):   # kept off before
             try:
                 m.link.request(WIFI_SET, wifi_set_payload(ssid, password, bytes.fromhex(token), keep), timeout=2.0)
                 self.remember(wifi_handed=handed)
+                self.fallback_sent = fallback   # once a link: a board that stays "off" isn't asked every poll
                 w["state"] = "off" if keep or not ssid else "connecting"
                 log.info("Wi-Fi: %s", ("network %s given to the CYD%s" % (ssid, ", radio off" if keep else ""))
                          if ssid else "the CYD forgets its network")
                 prof = wifi_profile_after(ssid, keep)
-                if fw_at_least(self.info, 0, 13, 0) and self.info.get("wifi_profile") != prof:
+                if supports(self.info, "profiles") and self.info.get("wifi_profile") != prof:
                     # it saved the network and restarts into the other memory layout: this link drops, as expected
                     self.restart_at, w["restarting"] = time.monotonic(), True
                     log.info("Wi-Fi: the CYD restarts into its %s memory layout", "Wi-Fi" if prof else "cable")
@@ -2727,7 +3627,7 @@ class Service:
 
     def join_why(self, m):
         """Why the CYD hasn't joined: its last Wi-Fi drop reason, read with DIAG (firmware 0.12.1+), in words."""
-        if not fw_at_least(self.info, 0, 12, 1):
+        if not supports(self.info, "diag"):
             return join_reason(None)
         try:
             return join_reason(parse_diag(m.link.request(DIAG, b"", DIAG_R))["wifi_reason_code"])
@@ -2739,14 +3639,22 @@ class Service:
         every 10 s on the Wi-Fi setups ask how its Wi-Fi is and keep its address."""
         if self.restart_at is not None:   # the CYD restarts into its other memory profile: link again
             raise Relink()
-        if not fw_at_least(self.info, 0, 8, 0) or self.joining and self.kind != "wifi":
+        if not supports(self.info, "wifi_link") or self.joining and self.kind != "wifi":
             return   # joining: check_join drives the CYD's Wi-Fi meanwhile (also across a restart)
         cfg = self.cfg
         wifi_setup = cfg.get("setup") in ("grove_wifi", "wifi")
+        fallback = self.wifi_fallback()
+        if self.kind == "wifi" and cfg.get("setup") == "usb" and now - self.usb_at >= 2:   # on the fallback: USB back?
+            self.usb_at = now
+            if usb_present():
+                log.info("USB is back: the link goes back to it")
+                raise Relink()
         net = (cfg.get("wifi_ssid"), cfg.get("wifi_pass"))
         handing = self.kind != "wifi" and not self.wifi_ready   # grove_wifi's Grove session: joined yet?
         if self.kind != "wifi" and net != self.wifi_net:   # a new session or new network: a new join window, from now
             self.hand_since, self.join_failed = now, None
+            if self.wifi_net is not None:
+                self.fallback_sent = False   # a new network: handed over again
         # joined but unreachable over Wi-Fi is not a failed join: that reason stays on show
         if wifi_setup and handing and not (self.join_failed or self.wifi_unreachable) and self.hand_since is not None and (
                 now - self.hand_since >= JOIN_S):
@@ -2755,7 +3663,8 @@ class Service:
                      self.join_failed_why)
         # not joined in time: asked again every 60 s (it may join later), and anew when the network settings change
         waiting = self.join_failed or self.wifi_unreachable
-        poll = wifi_setup and now - self.wifi_at >= (WIFI_RETRY_S if waiting else 1 if handing else 10)
+        poll = (wifi_setup or fallback) and now - self.wifi_at >= (
+            WIFI_RETRY_S if waiting else 1 if handing and wifi_setup else 10)
         if self.kind == "wifi":   # a new network takes effect over a wire: WIFI_SET here would drop this link
             w = parse_wifi_info(m.link.request(WIFI_GET, b"", WIFI_INFO)) if poll else None
         elif net != self.wifi_net or poll:
@@ -2869,9 +3778,11 @@ class Service:
             return
         linked = False
         try:
-            link = Link(s, self.on_key, self.on_touch, self.on_scan)
+            link = Link(s, self.on_key, self.on_touch, self.on_scan, on_ble=self.on_ble, on_sd=self.on_sd,
+                        on_vnc=self.on_vnc, on_vnc_scan=self.on_vnc_scan)
             self.linked_with = {k: self.cfg.get(k) for k in RELINK + WIFI_NET}
             self.kind, self.wifi_net, self.wifi_at, self.restart_at = kind, None, 0.0, None
+            self.diag_at, self.diag_up = float("-inf"), None   # a new link: the CYD may have restarted, ask DIAG anew
             self.touch_sent = False   # HELLO turns the CYD's touch mode off
             flags = self.hello_flags()
             if kind == "wifi":   # no baud rate: HELLO's is ignored; a phone hotspot: ~1 s to connect, RTTs to 0.3 s
@@ -2882,10 +3793,26 @@ class Service:
                 top = int(b) if b.isdigit() else USB_TOP_BAUD if kind == "usb" else (
                     PL011_TOP_BAUD if "ttyAMA" in os.path.realpath(port) else GROVE_TOP_BAUD)
                 info, baud = handshake(link, top, first_wait=3.0, flags=flags)
-            self.info = info
+            self.info, self.radio_sent, self.c6_state, self.fallback_sent = info, None, None, False
+            self.sd = self.sd_mode_sent = self.sd_blocked = None
+            self.cast_asked = False   # a cast may be on already (the board's own, across cp0's relinks): asked again
+            self.listen_sent = self.allowed = None   # Accept casts: the switch sent again, the list read again
+            self.check_radio_board(info, kind)
             self.fit_bar(info)
             log.info("CYD on %s at %s: %s panel, firmware %s", port, "Wi-Fi" if kind == "wifi" else "%d baud" % baud,
                      info["panel"], info["fw"])
+            if kind == "usb" and use_bulk(info):
+                try:
+                    link, info = bulk_link(link, flags, info=info)
+                except (OSError, LinkError) as e:
+                    if str(e) != self.bulk_why:   # once, not at every relink
+                        log.info("USB bulk: %s; picture over CDC", e)
+                    self.bulk_why = str(e)
+                else:
+                    cdc, s = s, link.port
+                    cdc.close()   # the board now answers on bulk; a CDC byte would turn it back
+                    self.info, self.bulk_why, baud = info, None, "bulk"   # the status: no CDC baud on bulk
+                    log.info("picture over USB bulk")
             d = read_diag(link, info, WIFI_HELLO_TRY_S if kind == "wifi" else 0.3)
             if d:
                 log.info("%s", diag_line(d))
@@ -2895,15 +3822,18 @@ class Service:
             m = Mirror(link, self.fb or self.blank, info, follow_backlight=False, window=picture_window(info, kind),
                        codec=self.cfg.get("codec"), quality=self.cfg.num("quality", 30, 95))
             m.limit = min(m.limit, picture_limit(info, kind))
+            m.raw = use_raw(m.info, self.kind)
             self.mode, self.bl_sent, self.dark_since = None, None, None
             self.live, linked = m, True
             m.run(hook=self.hook)
-        except CydSleep:
+        except CydSleep as e:
             self.live = None
+            if self.cast_busy():   # the board ends it before it sleeps (SLEEP): the keyboard comes back now
+                self.on_vnc(dict(self.cast, state="idle", why="stopped", busy=False))
             self.ctl.drain("no CYD link (asleep)")
             if self.top:
                 self.top.asleep = True   # asleep isn't lost: the top screen runs on
-            self.sleep(s, link, kind)
+            self.sleep(s, link, kind, e.keep_wifi)
             self.woken(time.monotonic())
         except Relink as e:
             self.relink_to = e.to
@@ -2916,6 +3846,8 @@ class Service:
         finally:
             self.live = None
             self.ctl.drain("no CYD link")
+            if self.top:
+                self.top.ble_failed()   # a Bluetooth scan on the big screen won't answer now
             if self.keys:
                 self.keys.release_all()
             if self.top_keys:
@@ -2941,10 +3873,13 @@ class Service:
         if self.top:
             self.top.woke(now)
 
-    def sleep(self, s, link, kind):
+    def sleep(self, s, link, kind, keep_wifi=False):
         """Deep-sleeps the CYD, then waits (sending nothing: on Grove that would wake it) for the CardputerZero's
-        screen to light again or for the CYD to report a touch."""
+        screen to light again or for the CYD to report a touch (or a cast coming in). keep_wifi (an idle sleep) with
+        Accept casts on: the P4 board keeps its Wi-Fi and listener up."""
         flags = (CYD_WAKE_TOUCH if self.cfg.on("wake_touch") else 0) | CYD_WAKE_LINK
+        if keep_wifi and supports(self.info, "vnc_listen") and self.cfg.on("cast_accept"):
+            flags |= CYD_WAKE_KEEP_WIFI
         try:
             link.request(SLEEP, bytes([flags]), timeout=0.5)
         except LinkError:
@@ -2955,10 +3890,15 @@ class Service:
         log.info("CYD asleep")
         self.set_status(state="asleep", fps="0", kbs="0")
         s.set_baud(BASE_BAUD)
-        p = Parser(MAX_REPLY)
+        p = Parser(MAX_REPLY, crc=link.parser.crc)   # a no-CRC P4 bulk session: its wake KEY comes with crc 0
         while True:
             try:
                 data = s.read(0.5)
+            except LinkGone:
+                if kind == "usb":
+                    return   # unplugged while asleep: the next session looks for it
+                data = b""
+                time.sleep(0.5)
             except LinkError:   # grove_wifi: its Wi-Fi went with it; the wake goes over Grove
                 data = b""
                 time.sleep(0.5)
@@ -2983,14 +3923,18 @@ class Service:
 
 
 class CydSleep(Exception):
-    pass
+    """Time for the CYD to sleep; keep_wifi: an idle sleep (not a low battery), so with Accept casts on the P4 board
+    keeps its Wi-Fi and listener up (screen off only) and a cast coming in wakes it."""
+    def __init__(self, keep_wifi=False):
+        super().__init__()
+        self.keep_wifi = keep_wifi
 
 
 PICTURE_MODES = ("mirror", "swap", "apps")   # the Picture (fill) and Status line settings apply
 
 
 # ---- the control socket: jbweb (another user, can't read our home) drives every CYD control through it ----
-VERSION = "0.20.1"   # this package's version (app-builder.json)
+VERSION = "0.27.0"   # this package's version (app-builder.json)
 APP_SOCK = "/run/cydscreen/app.sock"   # the directory: tmpfiles.d, 0750 pi:cydnet
 JOIN_S = 20.0   # a Wi-Fi join (check_join, grove_wifi's handover) gets this long
 WIFI_HELLO_S, WIFI_HELLO_TRY_S = 6.0, 1.5   # HELLO over Wi-Fi: how long in all, and each try (a phone hotspot)
@@ -3021,13 +3965,25 @@ SCHEMA = {
                     ("Auto", "1.5 Mbaud", "2 Mbaud", "2.5 Mbaud"), "Connection"),
     "wifi_ssid": {"type": "str", "min": 0, "max": 32, "label": "Wi-Fi network name (SSID)", "group": "Connection"},
     "wifi_pass": {"type": "str", "min": 0, "max": 64, "label": "Wi-Fi password", "group": "Connection"},
+    "wifi_radio": dict(_choice("Wi-Fi radio", ("on", "off"), ("On", "Off"), "Connection"), help=[
+        "Boards with radio switches only (the ESP32-P4 board): its Wi-Fi is on. On USB it joins the network, and the "
+        "picture goes over Wi-Fi while the cable is out.", "Its Wi-Fi is off. A CYD ignores this setting."]),
+    "bt_radio": dict(_choice("Bluetooth radio", ("on", "off"), ("On", "Off"), "Connection"), help=[
+        "Boards with radio switches only (the ESP32-P4 board): Bluetooth is on, for the Bluetooth scan.",
+        "Bluetooth is off. A CYD ignores this setting."]),
+    "sd_mode": dict(_choice("SD card", SD_MODES, ("Board", "cp0 drive", "Off"), "Connection"), help=[
+        "Boards with a microSD slot only (the ESP32-P4 board): the board keeps its card.",
+        "The board hands its microSD card to cp0 as a USB drive (USB link only) and leaves it alone meanwhile. "
+        "Unmount it on cp0 before changing this: until then the board keeps it as a drive.",
+        "The slot is off and the card unpowered: safe to take out or swap. A CYD ignores this setting."]),
     "mode": _choice("Mode", ("mirror", "extend", "swap", "apps", "off"), ("Mirror", "Extend", "Swap", "Apps", "Off"),
                     "Picture"),
     "fill": _choice("Picture", ("off", "on", "zoom", "full"), ("1:1", "Fill screen", "Zoom", "Full screen"), "Picture"),
+    "layout": _choice("Layout", ("auto", "big", "classic"), ("Auto", "Big screen", "Classic"), "Picture"),
     "codec": _choice("Encoding", ("auto", "zlib", "jpeg"), ("Auto", "Lossless", "JPEG"), "Picture"),
     "quality": _choice("JPEG quality", ("60", "70", "80", "90"), ("60", "70", "80", "90"), "Picture"),
-    "board": _choice("CYD board", ("auto", "cyd2usb", "cyd2usb-ili", "cyd"),
-                     ("Auto", "2-USB ST7789", "2-USB ILI9341", "Original"), "Picture"),
+    "board": _choice("CYD board", ("auto", "cyd2usb", "cyd2usb-ili", "cyd", "p4"),
+                     ("Auto", "2-USB ST7789", "2-USB ILI9341", "Original", "ESP32-P4 4.3in"), "Picture"),
     "brightness": _choice("Brightness", ("25", "40", "60", "80", "100"), ("25%", "40%", "60%", "80%", "100%"),
                           "Display"),
     "follow_backlight": _choice("Follow the screen", ("on", "off"), ("On", "Off"), "Display"),
@@ -3036,8 +3992,10 @@ SCHEMA = {
     "keys": _choice("Touch keys", ("on", "off"), ("On", "Off"), "Touch"),
     "touch": _choice("Touch to cp0", ("off", "on"), ("Off", "On"), "Touch"),
     "wake_touch": _choice("Wake on touch", ("on", "off"), ("On", "Off"), "Touch"),
-    "sleep_after": _choice("Sleep after dark", ("0", "30", "60", "300", "900"),
+    "sleep_after": _choice("Sleep after dark (plugged in)", ("0", "30", "60", "300", "900"),
                            ("Never", "30 s", "1 min", "5 min", "15 min"), "Power"),
+    "battery_sleep_after": _choice("Sleep on battery", ("0", "30", "60", "300", "900"),
+                                   ("Never", "30 s", "1 min", "5 min", "15 min"), "Power"),
     "screensaver": _choice("Screensaver", ("off", "maze"), ("Off", "Maze"), "Power"),
     "battery_brightness": _choice("On battery", ("20", "30", "40", "60"), ("20%", "30%", "40%", "60%"), "Power"),
     "battery_low": _choice("Battery low sleep", ("0", "10", "15", "25"), ("Off", "<10%", "<15%", "<25%"), "Power"),
@@ -3051,6 +4009,10 @@ class BadArg(Exception):
 
 def _err(text):
     return {"ok": False, "err": text}
+
+
+def _cast_reply(why):
+    return _err(why) if why else {"ok": True}
 
 
 def _arg(r, key, kind, default=None, lo=None, hi=None):
@@ -3085,6 +4047,8 @@ class Control:
         self.svc, self.jobs, self.lock, self.cond = svc, queue.Queue(), threading.Lock(), threading.Condition()
         self.op = None   # scan, bench, firmware: running for a client
         self.scans, self.last_scan = 0, (0, [])
+        self.ble_scans, self.last_ble = 0, (0, [])   # Bluetooth scans finished; the last one's (unix time, devices)
+        self.vnc_scans, self.last_vnc = 0, (0, [])   # Cast scans finished; the last one's (unix time, sources)
         self.fw = {"state": "idle", "pct": 0, "msg": ""}
         self.server = None
         self.vsrc, self.vstop = None, False   # the VideoSource playing; Stop asked
@@ -3163,7 +4127,8 @@ class Control:
         fn = self.COMMANDS.get(cmd) if isinstance(cmd, str) else None
         if not fn:
             return _err("unknown command")
-        self.used_at = time.monotonic()
+        if cmd not in self.READS or r.get("use") is True:   # Home's / JumpBox's status polls must let the CYD sleep
+            self.used_at = time.monotonic()
         try:
             return fn(self, r)
         except BadArg as e:
@@ -3233,6 +4198,18 @@ class Control:
             self.last_scan = (int(time.time()), nets)
             self.cond.notify_all()
 
+    def ble_scanned(self, devs):
+        with self.cond:
+            self.ble_scans += 1
+            self.last_ble = (int(time.time()), devs)
+            self.cond.notify_all()
+
+    def vnc_scanned(self, sources):
+        with self.cond:
+            self.vnc_scans += 1
+            self.last_vnc = (int(time.time()), sources)
+            self.cond.notify_all()
+
     def busy(self):
         svc = self.svc
         if svc.mon_running:
@@ -3282,7 +4259,7 @@ class Control:
             return "plug the CYD in by Grove or USB to give it the network first"
         if not ssid:
             return "set the Wi-Fi network first"
-        if not fw_at_least(svc.info, 0, 8, 0):
+        if not supports(svc.info, "wifi_link"):
             return "firmware older than 0.8"
         why = self.claim("join")   # scan, monitor, firmware, bench, video wait for it
         if why:
@@ -3325,6 +4302,10 @@ class Control:
                 "fw_bundled": bundled_version(FIRMWARE_DIR), "board": svc.cfg.get("board"),
                 "screen": {"w": info["w"], "h": info["h"]} if info else None, "fps": fps, "mode": svc.cfg.get("mode"),
                 "busy": self.busy(), "on_battery": bat[1] if bat else None, "touch": touch,
+                "radio": bool(info) and supports(info, "radio"), "ble_scan": bool(info) and supports(info, "ble_scan"),
+                "sd": svc.sd if info and supports(info, "sd") else None, "sd_blocked": svc.sd_blocked if info else None,
+                "vnc": bool(info) and supports(info, "vnc"),
+                "cast": self.cast_status() if info and supports(info, "vnc") else None,
                 "firmware": dict(self.fw), **svc.summary()}
 
     def values(self):
@@ -3386,7 +4367,7 @@ class Control:
             def ask(m):
                 if self.off_grove():
                     return _err(self.off_grove())
-                if not fw_at_least(svc.info, 0, 9, 0):
+                if not supports(svc.info, "scan"):
                     return _err("firmware older than 0.9")
                 m.link.request(SCAN, struct.pack("<BH", SCAN_WIFI, SCAN_MS_PER_CHANNEL))
                 return {"ok": True}
@@ -3406,6 +4387,153 @@ class Control:
         finally:
             self.op = svc.want_grove_for = None
 
+    def cmd_ble_scan(self, r):
+        """A Bluetooth LE scan by the board (CAPS ble_scan) for "seconds" (1-30, default 10): its devices, strongest
+        first."""
+        seconds = _arg(r, "seconds", int, 10, 1, 30)
+        why = self.claim("ble-scan")
+        if why:
+            return _err(why)
+        try:
+            def ask(m):
+                why = self.svc.ble_start(m, seconds)
+                return _err(why) if why else {"ok": True}
+            with self.cond:
+                seen = self.ble_scans
+            reply = self.run(ask, 5.0)
+            if not reply["ok"]:
+                return reply
+            with self.cond:
+                self.cond.wait_for(lambda: self.ble_scans > seen, seconds + 5.0)
+                if self.ble_scans == seen:
+                    return _err("no Bluetooth scan result within %d s" % (seconds + 5))
+                at, devs = self.last_ble
+            return {"ok": True, "at": at, "devices": devs}
+        finally:
+            self.op = None
+
+    # ---- Cast (CAPS vnc); the password is passed to the board and nowhere else (never logged, saved or returned) ----
+    def cast_status(self):
+        svc = self.svc
+        c = svc.cast or {"state": "idle", "why": "", "reason": "", "host": "", "port": 0, "name": "", "w": 0,
+                         "h": 0, "saved_pw": False, "incoming": False}
+        out = {k: c[k] for k in ("state", "why", "reason", "host", "port", "name", "w", "h", "saved_pw", "incoming")}
+        out["saved"] = cydcast.load_saved(cydcast.CAST_PATH)
+        listen = supports(svc.info, "vnc_listen")   # Accept casts: the switch (None: the board can't) and the list
+        out["accept"] = svc.cfg.on("cast_accept") if listen else None
+        out["listening"] = bool(c.get("listening")) if listen else False   # the board's own: Wi-Fi, asleep, memory
+        out["allowed"] = list(svc.allowed or []) if listen else []
+        out["needs_password"] = bool(c.get("needs_password"))   # asking for an incoming cast's VNC password (1.2.2)
+        return out
+
+    def _cast(self, op, **kw):
+        svc = self.svc
+        return self.run(lambda m: _cast_reply(svc.cast_op(m, op, **kw)), 5.0)
+
+    def cmd_cast_scan(self, r):
+        """The board looks for VNC servers (mDNS) for "seconds" (1-10, default 3): the sources it found, the saved
+        ones and its network (no scan while it isn't joined: no sources)."""
+        seconds = _arg(r, "seconds", int, 3, 1, 10)
+        svc = self.svc
+        with self.cond:
+            seen = self.vnc_scans
+
+        def ask(m):
+            if not supports(svc.info, "vnc"):
+                return _err(NO_CAST)
+            w = parse_wifi_info(m.link.request(WIFI_GET, b"", WIFI_INFO))
+            net = {"state": w["state"], "ssid": w["ssid"], "ip": w["ip"], "radio": svc.cfg.on("wifi_radio")}
+            joined = w["state"] == "connected"
+            why = svc.cast_op(m, "scan", seconds=seconds) if joined else None
+            return _err(why) if why else {"ok": True, "network": net, "scan": joined}
+        reply = self.run(ask, 5.0)
+        if not reply["ok"]:
+            return reply
+        at, sources = int(time.time()), []
+        if reply["scan"]:
+            with self.cond:
+                self.cond.wait_for(lambda: self.vnc_scans > seen, seconds + 5.0)
+                if self.vnc_scans == seen:
+                    return _err("no Cast scan result within %d s" % (seconds + 5))
+                at, sources = self.last_vnc
+        return {"ok": True, "at": at, "sources": sources, "saved": cydcast.load_saved(cydcast.CAST_PATH),
+                "network": reply["network"]}
+
+    def cmd_cast_start(self, r):
+        """A cast of "host" ("port", default 5900; "password", optional; "save": the board keeps that password)."""
+        host, password = r.get("host"), r.get("password", "")
+        port, save = _arg(r, "port", int, 5900, 1, 65535), _arg(r, "save", bool, False)
+        if not isinstance(host, str) or not cydcast.HOST.fullmatch(host):
+            return _err("host: a host name or address (letters, digits, dots and dashes)")
+        if not isinstance(password, str):
+            return _err("password: text")
+        try:
+            cydcast.check_password(password)
+        except ValueError as e:
+            return _err(str(e))
+        return self._cast("start", host=host, port=port, password=password, save=save)
+
+    def cmd_cast_stop(self, r):
+        return self._cast("stop")
+
+    def cmd_cast_accept(self, r):
+        """Accept casts on or off ("on"): the setting cast_accept; the screen loop sends it to the board."""
+        on = _arg(r, "on", bool)
+        if self.svc.info is None:
+            return _err(NO_BOARD)
+        if not supports(self.svc.info, "vnc_listen"):
+            return _err("this board can't accept casts" if supports(self.svc.info, "vnc") else NO_CAST)
+        try:
+            self.svc.cfg.save(cast_accept="on" if on else "off")
+        except OSError as e:
+            return _err("cannot save the settings: %s" % e)
+        self.svc.cfg.mtime = None
+        return {"ok": True, "accept": on}
+
+    def cmd_cast_approve(self, r):
+        """The answer to an incoming cast asking ("answer": deny, once or always), as on the board's prompt; for one
+        asking for its VNC password: "password" (optional: else what was typed on the board's prompt) and "save" (the
+        board keeps it, with always). The password is passed on, never logged or kept here."""
+        answer, password = r.get("answer"), r.get("password", "")
+        save = _arg(r, "save", bool, False)
+        if answer not in cydcast.APPROVE:
+            return _err("answer: deny, once or always")
+        if not isinstance(password, str):
+            return _err("password: text")
+        try:
+            cydcast.check_password(password)
+        except ValueError as e:
+            return _err(str(e))
+        return self._cast("approve", answer=answer, password=password, save=save)
+
+    def cmd_cast_forget(self, r):
+        """Forgets a device allowed always ("addr" and "name" as status.cast.allowed has them), or all ("all": true)."""
+        if _arg(r, "all", bool, False):
+            device = None
+        else:
+            device = {"addr": r.get("addr"), "name": r.get("name")}
+            if not all(isinstance(v, str) and len(v) <= 63 for v in device.values()):
+                return _err("addr and name: the device as status.cast.allowed lists it, or all: true")
+        reply = self._cast("forget", device=device)
+        return dict(reply, allowed=list(self.svc.allowed or [])) if reply["ok"] else reply
+
+    def cmd_cast_resume(self, r):
+        return self._cast("resume")
+
+    def cmd_sd(self, r):
+        """The board's microSD card (CAPS sd), probed again: {state, fs, size, free, error}."""
+        svc = self.svc
+
+        def ask(m):
+            if not supports(svc.info, "sd"):
+                return _err("this board has no microSD card slot")
+            seen, deadline = svc.sd_seen, time.monotonic() + 2.0
+            m.link.send(SD_GET)
+            while svc.sd_seen == seen and time.monotonic() < deadline:
+                m.link.pump(0.05)
+            return {"ok": True, "sd": svc.sd} if svc.sd_seen != seen else _err("the board did not answer SD_GET")
+        return self.run(ask, 5.0)
+
     def cmd_monitor(self, r):
         hop = _arg(r, "hop", bool, "channel" not in r)
         channel = 0 if hop else _arg(r, "channel", int, None, 1, 13)
@@ -3421,9 +4549,9 @@ class Control:
             store = svc.kind == "wifi" and svc.cfg.get("setup") == "wifi"   # monitor_tick stores it on the CYD
             if svc.kind == "wifi" and not store:
                 return _err("the CYD is linked over Wi-Fi: monitor mode needs a cable link")
-            if not fw_at_least(svc.info, 0, 10, 0):
+            if not supports(svc.info, "monitor"):
                 return _err("firmware older than 0.10")
-            if store and not fw_at_least(svc.info, 0, 12, 0):
+            if store and not supports(svc.info, "store"):
                 return _err("firmware older than 0.12: monitor over Wi-Fi needs it")
             if svc.mon_running or self.op:
                 return _err("busy: " + self.busy())
@@ -3513,8 +4641,8 @@ class Control:
         """(why the bundled firmware can't go on the CYD now or None, bundled version, board)."""
         svc = self.svc
         info = svc.info if svc.live is not None else None
-        version = bundled_version(FIRMWARE_DIR)
-        board = board_for(svc.cfg.get("board"), info["panel"] if info else None)
+        board = board_for(svc.cfg.get("board"), info["panel"] if info else None, info)
+        version = bundled_version(FIRMWARE_DIR, board)
         bat = battery()
         if not version:
             why = "no firmware in this package"
@@ -3522,8 +4650,10 @@ class Control:
             why = "no CYD link"
         elif svc.kind == "wifi" and svc.cfg.get("setup") != "grove_wifi":   # grove_wifi borrows Grove for it
             why = "the CYD is linked over Wi-Fi: updates need a cable"
-        elif not fw_at_least(info, 0, 6, 0):
+        elif not supports(info, "ota"):
             why = "the CYD runs firmware %s, too old to update over its link: use the CYD Screen app" % info["fw"]
+        elif sd_ota_why(info):
+            why = sd_ota_why(info)
         elif bat and bat[1]:
             why = "the CardputerZero is on battery: plug its charger in first"
         elif self.busy() != "none":
@@ -3657,7 +4787,7 @@ class Control:
             if self.op != "video":   # the request timed out and gave the CYD up: a late job plays nothing
                 return _err("cancelled")
             # half: half the width and height, each pixel drawn 2x2 by the CYD (VIEW zoom, firmware 0.7.2); older: full
-            half = picture == "half" and fw_at_least(svc.info, 0, 7, 2)
+            half = picture == "half" and supports(svc.info, "zoom")
             w, h = svc.info["w"], svc.info["bar_y"]
             try:
                 v = start_video(source, w // 2 if half else w, h // 2 if half else h, sink, seconds=seconds)
@@ -3767,7 +4897,10 @@ class Control:
         which = r.get("which")
         if which not in ("cp0", "cyd", "both"):
             return _err("which: cp0, cyd or both")
-        return self._top_do(lambda top: top.close(which))
+        def go(top):
+            why = top.close(which)
+            return None if why == cydtop.CAST_STOPPED else why   # the chord's label; here it is success
+        return self._top_do(go)
 
     def cmd_screens_open(self, r):
         id_ = r.get("id")
@@ -3777,6 +4910,31 @@ class Control:
 
     def cmd_screens_move_up(self, r):
         return self._top_do(lambda top: top.move_up())
+
+    def cmd_frame(self, r):
+        """jbweb's mirror: the picture last sent to the CYD, whatever the mode: w, h, seq and z (base64 of zlib'd
+        RGB565 LE, rows of w pixels); {"same": true} when it is still the one numbered since."""
+        m = self.svc.live
+        cur = getattr(m, "shown", None) if m else None
+        if cur is None:
+            return _err("no CYD picture yet" if m else "no CYD link")
+        if r.get("since") == m.frames:
+            return {"ok": True, "same": True}
+        return {"ok": True, "w": m.vw, "h": m.vh, "seq": m.frames,
+                "z": base64.b64encode(zlib.compress(cur, 1)).decode()}
+
+    def cmd_touch(self, r):
+        """jbweb's mirror: a touch on the picture (its pixels), handled as the CYD's own touchscreen would be."""
+        m = self.svc.live
+        if m is None or m.info is None:
+            return _err("no CYD link")
+        try:
+            x, y = _arg(r, "x", int, lo=0, hi=m.vw - 1), _arg(r, "y", int, lo=0, hi=m.vh - 1)
+            down = _arg(r, "down", bool)
+        except BadArg as e:
+            return _err(str(e))
+        self.svc.on_touch(*m.source_to_screen(x, y), down)
+        return {"ok": True}
 
     def cmd_top_key(self, r):   # jbweb's screen mirror: a key to the CYD's top screen
         try:
@@ -3790,7 +4948,7 @@ class Control:
 
     def cmd_diag(self, r):
         def ask(m):
-            if not fw_at_least(self.svc.info, 0, 12, 1):
+            if not supports(self.svc.info, "diag"):
                 return _err("firmware older than 0.12.1")
             try:
                 return {"ok": True, "diag": parse_diag(m.link.request(DIAG, b"", DIAG_R))}
@@ -3799,6 +4957,10 @@ class Control:
         return self.run(ask, 5.0)
 
     COMMANDS = {"status": cmd_status, "settings": cmd_settings, "set": cmd_set, "scan": cmd_scan,
+                "ble-scan": cmd_ble_scan, "sd": cmd_sd,
+                "cast-scan": cmd_cast_scan, "cast-start": cmd_cast_start, "cast-stop": cmd_cast_stop,
+                "cast-resume": cmd_cast_resume, "cast-accept": cmd_cast_accept, "cast-approve": cmd_cast_approve,
+                "cast-forget": cmd_cast_forget,
                 "monitor": cmd_monitor, "monitor-stop": cmd_monitor_stop, "monitor-state": cmd_monitor_state,
                 "captures": cmd_captures, "capture-read": cmd_capture_read, "capture-delete": cmd_capture_delete,
                 "firmware": cmd_firmware, "firmware-update": cmd_firmware_update, "bench": cmd_bench,
@@ -3807,7 +4969,11 @@ class Control:
                 "videos": cmd_videos,
                 "screens": cmd_screens, "screens-keyboard": cmd_screens_keyboard, "screens-close": cmd_screens_close,
                 "screens-open": cmd_screens_open, "screens-move-up": cmd_screens_move_up, "top-key": cmd_top_key,
+                "frame": cmd_frame, "touch": cmd_touch,
                 "diag": cmd_diag}
+    # reads: they keep the CYD awake only with "use": true (the CYD page, the mirror); every other command does
+    READS = frozenset(("status", "settings", "screens", "frame", "diag", "sd", "video-state", "sinks", "videos", "captures",
+                       "monitor-state", "firmware"))
 
 
 OTA_BEGIN, OTA_DATA, OTA_END = 0x0A, 0x0B, 0x0C
@@ -3820,7 +4986,7 @@ def ota(link, image, chunk=4096, progress=None):
     progress(percent), if given, after each chunk."""
     import hashlib
     t0 = time.monotonic()
-    link.request(OTA_BEGIN, struct.pack("<I", len(image)) + hashlib.md5(image).hexdigest().encode(), timeout=5)
+    link.request(OTA_BEGIN, struct.pack("<I", len(image)) + hashlib.md5(image).hexdigest().encode(), timeout=30)   # P4 before 1.1.5 erases the whole image first
     for off in range(0, len(image), chunk):
         for attempt in range(3):
             try:
@@ -3841,23 +5007,35 @@ def ota(link, image, chunk=4096, progress=None):
 
 
 SLEEP = 0x09
-CYD_WAKE_TOUCH, CYD_WAKE_LINK = 1, 2
+CYD_WAKE_TOUCH, CYD_WAKE_LINK, CYD_WAKE_KEEP_WIFI = 1, 2, 4   # KEEP_WIFI: the P4 board 1.2.2 (Accept casts asleep)
 
 # ---- the firmware that ships in the package ----
 FIRMWARE_DIR = os.environ.get("CYDSCREEN_FIRMWARE", "/usr/share/cydscreen/firmware")   # <board>/{firmware,...}.bin
-BOARDS = ("cyd2usb", "cyd2usb-ili", "cyd")   # the PlatformIO environments: ST7789 2-USB, ILI9341 2-USB, original
+BOARDS = ("cyd2usb", "cyd2usb-ili", "cyd", "p4")   # PlatformIO envs: ST7789 2-USB, ILI9341 2-USB, original; the ESP32-P4 board
 FLASH_PARTS = ((0x1000, "bootloader.bin"), (0x8000, "partitions.bin"), (0xE000, "boot_app0.bin"), (0x10000, "firmware.bin"))
+# The ESP32-P4 board (ESP-IDF build, hardware/jc4880p443/firmware): its own chip, layout and version numbers
+P4_FLASH_PARTS = ((0x2000, "bootloader.bin"), (0x8000, "partition-table.bin"), (0xF000, "ota_data_initial.bin"),
+                  (0x20000, "firmware.bin"))
+BOARD_FLASH = {"p4": ("esp32p4", P4_FLASH_PARTS)}   # else ("esp32", FLASH_PARTS)
+P4_JTAG_IDS = ("303a:1001",)   # a blank P4 board: only its built-in USB-Serial/JTAG answers, for esptool
 
 
-def bundled_version(fw_dir=FIRMWARE_DIR):
-    """The firmware version shipped in the package (FW_VERSION of the build), or None."""
+def bundled_version(fw_dir=FIRMWARE_DIR, board=None):
+    """The firmware version shipped in the package (FW_VERSION of the build), or None. A board with its own firmware
+    line (BOARD_FLASH: the P4 board) has its own <board>/VERSION; the CYDs share the top one."""
+    if board in BOARD_FLASH:
+        return _read(os.path.join(fw_dir, board, "VERSION"))
     return _read(os.path.join(fw_dir, "VERSION"))
 
 
-def board_for(setting, panel):
-    """The firmware to use: the board setting, or by the panel the CYD reports (ILI9341: the original CYD)."""
+def board_for(setting, panel, info=None):
+    """The firmware to use: the board setting, else the board a CAPS device names (the P4 board), else by the panel
+    the CYD reports (ILI9341: the original CYD)."""
     if setting in BOARDS:
         return setting
+    caps = (info or {}).get("caps")
+    if caps and caps.get("board") in BOARDS:
+        return caps["board"]
     return "cyd2usb" if panel == "ST7789" else "cyd"
 
 
@@ -3900,6 +5078,15 @@ def bench_all(cfg, port=None, secs=3.0, source=None, out=print, save=os.path.joi
             s.close()
             continue
         lines = ["%s %s at %.1f Mbaud, firmware %s" % ("USB" if usb else "Grove", p, baud / 1e6, info["fw"])]
+        if usb and use_bulk(info):
+            try:
+                link, info = bulk_link(link, info=info)
+            except (OSError, LinkError) as e:
+                out("USB bulk not used: %s" % e)
+            else:
+                cdc, s = s, link.port
+                cdc.close()
+                lines = ["USB bulk (%s), firmware %s" % (p, info["fw"])]
         out(lines[0])
         try:
             for name, codec, q in BENCH_RUNS:
@@ -3945,7 +5132,7 @@ def scan_wifi(cfg, port=None, out=print, timeout=10.0):
             s.close()
             continue
         try:
-            if not fw_at_least(info, 0, 9, 0):
+            if not supports(info, "scan"):
                 out("FAIL the CYD runs firmware %s: scans need 0.9" % info["fw"])
                 return 1
             link.request(SCAN, struct.pack("<BH", SCAN_WIFI, SCAN_MS_PER_CHANNEL))
@@ -3964,6 +5151,52 @@ def scan_wifi(cfg, port=None, out=print, timeout=10.0):
         for n in nets:
             out("WIFI %(bssid)s %(rssi)d %(channel)d %(auth)s %(ssid)s" % n)
         out("OK %d networks" % len(nets))
+        return 0
+    out("FAIL no CYD answered")
+    return 1
+
+
+def scan_ble(cfg, port=None, seconds=10, out=print):
+    """One Bluetooth LE scan by the board (CAPS ble_scan, the P4) over the link it answers on: "BLE mac rssi company
+    name" per device (ble_line), strongest first, then "OK n devices". The service must be stopped."""
+    seconds = max(1, min(30, seconds))
+    for p in cyd_ports(cfg, port):
+        try:
+            s = Serial(p)
+        except OSError:
+            continue
+        got = []
+        try:
+            link = Link(s, on_ble=got.append)
+            usb = "ttyUSB" in os.path.realpath(p) or "ttyACM" in os.path.realpath(p)
+            info, _ = handshake(link, USB_TOP_BAUD if usb else GROVE_TOP_BAUD, first_wait=3.0)
+        except LinkError:
+            s.close()
+            continue
+        try:
+            if not supports(info, "ble_scan"):
+                out("FAIL this board (firmware %s) has no Bluetooth scan" % info["fw"])
+                return 1
+            try:
+                link.request(BLE_SCAN, struct.pack("<H", seconds))
+            except Nak:
+                out("FAIL Bluetooth is off or a scan is already running")
+                return 1
+            deadline = time.monotonic() + seconds + 5
+            while not got and time.monotonic() < deadline:
+                link.pump(0.1)
+            if not got:
+                out("FAIL no scan result within %d s" % (seconds + 5))
+                return 1
+        except LinkError as e:
+            out("FAIL %s" % e)
+            return 1
+        finally:
+            s.close()
+        devs = sorted(got[0], key=lambda d: -d["rssi"])
+        for d in devs:
+            out(ble_line(d))
+        out("OK %d devices" % len(devs))
         return 0
     out("FAIL no CYD answered")
     return 1
@@ -4002,7 +5235,7 @@ def diag_cli(cfg, port=None, out=print, sock=None):
                 s.close()
                 continue
             try:
-                if not fw_at_least(info, 0, 12, 1):
+                if not supports(info, "diag"):
                     out("FAIL the CYD runs firmware %s: diagnostics need 0.12.1" % info["fw"])
                     return 1
                 d = parse_diag(link.request(DIAG, b"", DIAG_R))
@@ -4024,6 +5257,26 @@ def diag_cli(cfg, port=None, out=print, sock=None):
     return 0
 
 
+def sd_cli(out=print, sock=None):
+    """--sd-info: the board's microSD card from the running service (its control socket), "SD ..." then "OK"."""
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as c:
+            c.settimeout(8.0)
+            c.connect(sock or APP_SOCK)
+            c.sendall(b'{"cmd": "sd"}\n')
+            r = json.loads(c.makefile("rb").readline())
+    except (OSError, ValueError, AttributeError) as e:
+        out("FAIL the cydscreen service did not answer: %s" % e)
+        return 1
+    if not r.get("ok"):
+        out("FAIL %s" % r.get("err"))
+        return 1
+    sd = r["sd"]
+    out("SD %s %s %d %d %s" % (sd["state"], sd["fs"] or "-", sd["size"], sd["free"], sd["error"]))
+    out("OK " + sd_text(sd))
+    return 0
+
+
 def monitor_cli(cfg, port=None, channel=0, seconds=60.0, pcap=None, full=False, out=print):
     """--monitor: the CYD's monitor mode over the link it answers on (a wire; firmware 0.10+), a summary line every
     2 s, new alerts as "ALERT ..." lines, then "OK n frames, d dropped, FILE". The service must be stopped."""
@@ -4040,7 +5293,7 @@ def monitor_cli(cfg, port=None, channel=0, seconds=60.0, pcap=None, full=False, 
             s.close()
             continue
         try:
-            if not fw_at_least(info, 0, 10, 0):
+            if not supports(info, "monitor"):
                 out("FAIL the CYD runs firmware %s: monitor mode needs 0.10" % info["fw"])
                 return 1
             pcap = pcap or capture_path()
@@ -4070,7 +5323,7 @@ def update_firmware(cfg, port=None, force=False, fw_dir=FIRMWARE_DIR, run=subpro
     """Puts the bundled firmware on the CYD: over the link it already has (firmware 0.6+, USB or Grove), else by
     flashing it over USB with esptool (a new CYD, or other firmware). Returns 0 when done. The service must be
     stopped (the CYD Screen app does that); progress goes to out, the last line says how it ended."""
-    version = bundled_version(fw_dir)
+    version = bundled_version(fw_dir, cfg.get("board"))
     if not version:
         out("FAIL no firmware in %s" % fw_dir)
         return 2
@@ -4091,10 +5344,11 @@ def update_firmware(cfg, port=None, force=False, fw_dir=FIRMWARE_DIR, run=subpro
         except LinkError:
             s.close()
             continue
-        board = board_for(cfg.get("board"), info["panel"])
+        board = board_for(cfg.get("board"), info["panel"], info)
+        version = bundled_version(fw_dir, board) or version
         out("CYD on %s: firmware %s, %s panel; bundled %s for %s" % (p, info["fw"], info["panel"], version, board))
         try:
-            if fw_at_least(info, 0, 6, 0):
+            if supports(info, "ota"):
                 with open(os.path.join(fw_dir, board, "firmware.bin"), "rb") as f:
                     ota(link, f.read())
                 out("OK firmware %s sent over %s: the CYD restarts into it" % (version, "USB" if usb else "Grove"))
@@ -4109,12 +5363,14 @@ def update_firmware(cfg, port=None, force=False, fw_dir=FIRMWARE_DIR, run=subpro
             return 1
         port = p
         break
-    usb_now = [p for p, _ in usb_ports()]
+    board = cfg.get("board") if cfg.get("board") in BOARDS else None
+    usb_now = [p for p, _ in usb_ports(P4_JTAG_IDS)] if board == "p4" else []   # a blank P4: its USB-Serial/JTAG
+    usb_now += [p for p, _ in usb_ports()]
     port = port or (usb_now[0] if usb_now else None)
     if not port:
-        out("FAIL no CYD found: plug it into a USB port")
+        out("FAIL no CYD found: plug it into a USB port" + (" (the P4 board's full-speed port, for a first flash)"
+                                                               if board == "p4" else ""))
         return 1
-    board = cfg.get("board") if cfg.get("board") in BOARDS else None
     if not board:
         out("FAIL a CYD on %s that doesn't answer (new, or other firmware): choose its board first" % port)
         return 1
@@ -4122,8 +5378,9 @@ def update_firmware(cfg, port=None, force=False, fw_dir=FIRMWARE_DIR, run=subpro
     if not tool:
         out("FAIL esptool is not installed (sudo apt install esptool)")
         return 1
-    args = [tool, "--chip", "esp32", "--port", port, "--baud", "460800", "write_flash", "-z"]
-    for addr, name in FLASH_PARTS:
+    chip, parts = BOARD_FLASH.get(board, ("esp32", FLASH_PARTS))
+    args = [tool, "--chip", chip, "--port", port, "--baud", "460800", "write_flash", "-z"]
+    for addr, name in parts:
         args += ["0x%x" % addr, os.path.join(fw_dir, board, name)]
     out("flashing firmware %s for %s over USB (%s)..." % (version, board, port))
     r = run(args, capture_output=True, text=True)
@@ -4147,6 +5404,10 @@ def main(argv=None):
                     help="the app's benchmark: a few seconds per encoding over the link the CYD answers on, then exit")
     ap.add_argument("--scan-wifi", action="store_true",
                     help="one Wi-Fi scan by the CYD (firmware 0.9), a line per network, then exit (service stopped)")
+    ap.add_argument("--scan-ble", nargs="?", type=int, const=10, metavar="SECONDS",
+                    help="one Bluetooth LE scan by the board (1-30 s, default 10), then exit (service stopped)")
+    ap.add_argument("--sd-info", action="store_true",
+                    help="the board's microSD card (P4 firmware 1.1.9): state, filesystem, size, free (service running)")
     ap.add_argument("--diag", action="store_true",
                     help="the CYD's diagnostics (firmware 0.12.1): reset reason, boots, longest loop stall, Wi-Fi drops")
     ap.add_argument("--monitor", action="store_true",
@@ -4205,6 +5466,12 @@ def main(argv=None):
         cfg = Settings()
         cfg.load()
         return scan_wifi(cfg, a.port, out=lambda t: print(t, flush=True))
+    if a.scan_ble is not None:
+        cfg = Settings()
+        cfg.load()
+        return scan_ble(cfg, a.port, a.scan_ble, out=lambda t: print(t, flush=True))
+    if a.sd_info:
+        return sd_cli(out=lambda t: print(t, flush=True))
     if a.diag:
         cfg = Settings()
         cfg.load()
@@ -4295,9 +5562,13 @@ def main(argv=None):
                 linked = True
                 log.info("CYD on %s at %d baud: %s panel, firmware %s", port, baud, info["panel"], info["fw"])
                 if a.ota:
-                    if not fw_at_least(info, 0, 6, 0):
+                    if not supports(info, "ota"):
                         log.error("the CYD runs firmware %s: updates over the link need 0.6 or later (flash that "
                                   "once over USB)", info["fw"])
+                        return 1
+                    why = sd_ota_why(info)
+                    if why:
+                        log.error("no firmware update: %s", why)
                         return 1
                     with open(a.ota, "rb") as f:
                         ota(link, f.read())

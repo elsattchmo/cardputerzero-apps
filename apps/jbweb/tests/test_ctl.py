@@ -133,6 +133,12 @@ class CtlTest(unittest.TestCase):
                          [{"name": "ok", "vlan": 5, "addr": "d", "up": False}])
         self.assertEqual(parse_status("ap=²")["ap"], "²")
         self.assertEqual(parse_status("ap=-1")["ap"], -1)
+
+    def test_parse_status_phone_usb(self):
+        # usb=- (no UDC) stays the word, not a number; addresses stay strings
+        s = parse_status("OK ap=0 phone_bt=10.112.125.217 phone_hs=- usb=- err=-")
+        self.assertEqual((s["phone_bt"], s["phone_hs"], s["usb"]), ("10.112.125.217", "-", "-"))
+        self.assertEqual((parse_status("usb=1")["usb"], parse_status("usb=0")["usb"]), (1, 0))
         self.assertEqual(parse_status("ssid=1234")["ssid"], "1234")
         self.assertEqual(parse_status("clients_list=nomac,@203.0.113.4,aa@x")["clients_list"],
                          [{"mac": "aa", "ip": "x"}])

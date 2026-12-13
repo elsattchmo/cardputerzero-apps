@@ -460,7 +460,7 @@ cam_on() {
 VERB=${1:-}
 SVC= WANT= BUSID= DEV= RW=0 TS=0 MAC= BTOP= PORT=
 case $VERB in
-    hdmi-on | tune-status | tune-apply | tune-revert | reboot | svc-status | backup-passwd | ftp-start | ftp-stop) ;;
+    hdmi-on | tune-status | tune-apply | tune-revert | reboot | poweroff | svc-status | backup-passwd | ftp-start | ftp-stop) ;;
     ftp-start-ts) TS=1 ;;
     svc-*-on | svc-*-off)
         WANT=${VERB##*-} SVC=${VERB#svc-} SVC=${SVC%-*}
@@ -535,6 +535,7 @@ run() {
         tune-apply) "$TUNE" apply ;;
         tune-revert) "$TUNE" revert ;;
         reboot) echo "rebooting"; "$SYSTEMCTL" reboot ;;
+        poweroff) echo "powering off"; "$SYSTEMCTL" poweroff ;;   # power.py: critical battery
         svc-status) svc_status ;;
         svc-*) svc_set ;;
         usb-share-*) usb_share ;;

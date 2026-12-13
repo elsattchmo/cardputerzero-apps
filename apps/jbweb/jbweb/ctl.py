@@ -15,14 +15,16 @@ class Ctl:
     def __init__(self, path, timeout=1.0):
         self.path, self.timeout = path, timeout
 
-    def cmd(self, line):
+    def cmd(self, line, timeout=None):
+        """timeout: this call's own, for verbs that answer slowly (ts ping, ts up); else the client's."""
+        timeout = timeout or self.timeout
         if "\n" in line or "\r" in line or len(line.encode()) > MAX_REQ:
             raise ValueError("bad ctl request")
-        deadline = time.monotonic() + self.timeout
+        deadline = time.monotonic() + timeout
         buf = b""
         try:
             with socket.socket(socket.AF_UNIX) as s:
-                s.settimeout(self.timeout)
+                s.settimeout(timeout)
                 s.connect(self.path)
                 s.sendall(line.encode() + b"\n")
                 while b"\n" not in buf and len(buf) <= MAX_REPLY:

@@ -17,7 +17,7 @@ set(LN ${CMAKE_CURRENT_SOURCE_DIR}/../lanprobe/src)
 
 set(JB_NET ${LP}/net/link.c ${LP}/net/ping.c ${LP}/net/ipinfo.c)   # wired link, gateway pings, DHCP gateway
 add_library(jbcore STATIC ${LN}/lan/config.c ${LN}/lan/netctl.c src/common/ctl.c src/common/settings.c src/common/state.c
-    src/daemon/plans.c src/daemon/guard.c src/daemon/fwswitch.c src/daemon/jbd.c src/daemon/links.c src/daemon/pin.c src/common/plugin.c ${JB_NET})
+    src/daemon/plans.c src/daemon/guard.c src/daemon/fwswitch.c src/daemon/jbd.c src/daemon/links.c src/daemon/uplink.c src/daemon/pin.c src/common/plugin.c ${JB_NET})
 # no ${LN} here: lanprobe's app.h would shadow ours; own headers use relative includes
 target_include_directories(jbcore PUBLIC ${LP})
 target_link_libraries(jbcore PUBLIC ${CMAKE_DL_LIBS})   # add-ons (plugin.c)
@@ -25,8 +25,9 @@ target_compile_definitions(jbcore PRIVATE JB_ALLOW_TAILSCALE)   # netctl may run
 
 set(APPS ${CMAKE_CURRENT_SOURCE_DIR}/..)
 include_directories(${APPS} ${LP})
-set(SCREEN_SRC src/screen/main.c src/screen/app.c src/screen/ui.c src/screen/align.c src/screen/sim.c src/screen/devctl.c src/common/power.c third_party/qrcodegen.c
-    ${LP}/ui/gfx.c)
+set(CYD_VIEWS ${APPS}/cydscreen/app/views.c ${APPS}/cydscreen/app/appsock.c)   # the CYD tab: the CYD Screen app's views
+set(SCREEN_SRC src/screen/main.c src/screen/conn.c src/screen/app.c src/screen/ui.c src/screen/align.c src/screen/sim.c src/screen/setup.c src/screen/devctl.c src/common/power.c third_party/qrcodegen.c
+    ${LP}/ui/gfx.c ${CYD_VIEWS})
 if(JB_BACKEND STREQUAL "sdl")
     find_package(PkgConfig REQUIRED)
     pkg_check_modules(SDL2 REQUIRED sdl2)
@@ -71,31 +72,33 @@ if(JB_TESTS AND NOT CMAKE_CROSSCOMPILING)
     add_test(NAME plans COMMAND test_plans)
     add_executable(test_guard tests/test_guard.c src/daemon/guard.c src/daemon/fwswitch.c src/daemon/plans.c ${LN}/lan/netctl.c ${LN}/lan/config.c)
     add_test(NAME guard COMMAND test_guard)
-    add_executable(test_daemon tests/test_daemon.c src/daemon/jbd.c src/daemon/links.c src/daemon/plans.c src/daemon/guard.c src/daemon/fwswitch.c src/daemon/pin.c src/common/ctl.c
+    add_executable(test_daemon tests/test_daemon.c src/daemon/jbd.c src/daemon/links.c src/daemon/uplink.c src/daemon/plans.c src/daemon/guard.c src/daemon/fwswitch.c src/daemon/pin.c src/common/ctl.c
         src/common/settings.c src/common/state.c ${LN}/lan/netctl.c ${LN}/lan/config.c ${JB_NET})
     target_include_directories(test_daemon PRIVATE ${LP})
     target_compile_definitions(test_daemon PRIVATE JB_TESTS LAN_TESTS JB_ALLOW_TAILSCALE)
     add_test(NAME daemon COMMAND test_daemon)
-    add_executable(test_links tests/test_links.c src/daemon/links.c src/common/ctl.c src/daemon/guard.c src/daemon/fwswitch.c ${LP}/net/ipinfo.c)
+    add_executable(test_links tests/test_links.c src/daemon/links.c src/daemon/uplink.c src/common/ctl.c src/daemon/guard.c src/daemon/fwswitch.c ${LP}/net/ipinfo.c)
     target_include_directories(test_links PRIVATE ${LP})
     target_compile_definitions(test_links PRIVATE FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
     add_test(NAME links COMMAND test_links)
-    add_executable(test_screen tests/test_screen.c src/screen/app.c src/screen/ui.c src/screen/align.c src/screen/sim.c src/screen/devctl.c src/common/power.c
-        third_party/qrcodegen.c ${LP}/ui/gfx.c)
+    add_executable(test_uplink tests/test_uplink.c src/daemon/uplink.c)
+    add_test(NAME uplink COMMAND test_uplink)
+    add_executable(test_screen tests/test_screen.c src/screen/conn.c src/screen/app.c src/screen/ui.c src/screen/align.c src/screen/sim.c src/screen/setup.c src/screen/devctl.c src/common/power.c
+        third_party/qrcodegen.c ${LP}/ui/gfx.c ${CYD_VIEWS})
     target_link_libraries(test_screen PRIVATE jbcore)
     add_test(NAME screen COMMAND test_screen)
-    add_executable(test_align tests/test_align.c src/screen/app.c src/screen/ui.c src/screen/align.c src/screen/sim.c src/screen/devctl.c src/common/power.c
-        third_party/qrcodegen.c ${LP}/ui/gfx.c)
+    add_executable(test_align tests/test_align.c src/screen/conn.c src/screen/app.c src/screen/ui.c src/screen/align.c src/screen/sim.c src/screen/setup.c src/screen/devctl.c src/common/power.c
+        third_party/qrcodegen.c ${LP}/ui/gfx.c ${CYD_VIEWS})
     target_link_libraries(test_align PRIVATE jbcore)
     add_test(NAME align COMMAND test_align)
-    add_executable(test_devctl tests/test_devctl.c src/screen/app.c src/screen/ui.c src/screen/align.c src/screen/sim.c src/screen/devctl.c src/common/power.c
-        third_party/qrcodegen.c ${LP}/ui/gfx.c)
+    add_executable(test_devctl tests/test_devctl.c src/screen/conn.c src/screen/app.c src/screen/ui.c src/screen/align.c src/screen/sim.c src/screen/setup.c src/screen/devctl.c src/common/power.c
+        third_party/qrcodegen.c ${LP}/ui/gfx.c ${CYD_VIEWS})
     target_link_libraries(test_devctl PRIVATE jbcore)
     add_test(NAME devctl COMMAND test_devctl)
     add_executable(test_keys ${LP}/platform/tests/test_keys.c)   # includes plat_fbdev.c: the evdev key mapping
     add_test(NAME keys COMMAND test_keys)
-    add_executable(test_plugin tests/test_plugin.c src/screen/app.c src/screen/ui.c src/screen/align.c src/screen/sim.c src/screen/devctl.c
-        src/common/power.c third_party/qrcodegen.c ${LP}/ui/gfx.c)
+    add_executable(test_plugin tests/test_plugin.c src/screen/conn.c src/screen/app.c src/screen/ui.c src/screen/align.c src/screen/sim.c src/screen/setup.c src/screen/devctl.c
+        src/common/power.c third_party/qrcodegen.c ${LP}/ui/gfx.c ${CYD_VIEWS})
     target_link_libraries(test_plugin PRIVATE jbcore)
     set_target_properties(test_plugin PROPERTIES ENABLE_EXPORTS ON)
     # the demo add-on four ways: as is, for another ABI or version, without jb_plugin_init (fixtures/plugin_demo.c)

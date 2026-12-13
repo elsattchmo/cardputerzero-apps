@@ -154,12 +154,18 @@ static void test_ctl_quoting(void)
     ctl_quote("plain", q, sizeof q);    CHECK_STR(q, "plain");
     ctl_quote("", q, sizeof q);         CHECK_STR(q, "\"\"");
     CHECK(ctl_quote("The Wifi", q, 5) < 0);   /* does not fit: an error, never half a word */
+    {   /* the worst 32-byte SSID fits 68 bytes (jbd.c autojoin_reply's hotspot name) */
+        char hq[68];
+        CHECK(ctl_quote("\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\", hq, sizeof hq) == 66);
+    }
 }
 
 static void test_ctl_links(void)
 {
     CHECK(parse("wifi") == 0 && c.verb == CTL_WIFI);
     CHECK(parse("wifi scan") == 0 && c.verb == CTL_WIFI_SCAN);
+    CHECK(parse("wifi read") == 0 && c.verb == CTL_WIFI_READ);
+    CHECK(parse("wifi read x") == -1);
     CHECK(parse("wifi connect \"The Wifi\"") == 0 && c.verb == CTL_WIFI_CONNECT);
     CHECK_STR(c.arg1, "The Wifi");
     CHECK(parse("wifi forget Home") == 0 && c.verb == CTL_WIFI_FORGET);
@@ -177,11 +183,106 @@ static void test_ctl_links(void)
     CHECK(parse("ts") == 0 && c.verb == CTL_TS);
     CHECK(parse("ts up") == 0 && c.verb == CTL_TS_UP);
     CHECK(parse("ts down") == 0 && c.verb == CTL_TS_DOWN);
+    CHECK(parse("ts login") == 0 && c.verb == CTL_TS_LOGIN);
+    CHECK(parse("ts logout") == 0 && c.verb == CTL_TS_LOGOUT);
+    CHECK(parse("ts info") == 0 && c.verb == CTL_TS_INFO);
+    CHECK(parse("ts offer-exit on") == 0 && c.verb == CTL_TS_OFFER_EXIT && c.onoff == 1);
+    CHECK(parse("ts accept-routes 0") == 0 && c.verb == CTL_TS_ACCEPT_ROUTES && c.onoff == 0);
+    CHECK(parse("ts accept-dns off") == 0 && c.verb == CTL_TS_ACCEPT_DNS && c.onoff == 0);
+    CHECK(parse("ts serve 1") == 0 && c.verb == CTL_TS_SERVE && c.onoff == 1);
+    CHECK(parse("ts serve 0") == 0 && c.verb == CTL_TS_SERVE && c.onoff == 0);
+    CHECK(parse("ts hostname Cp0") == 0 && c.verb == CTL_TS_HOSTNAME);
+    CHECK_STR(c.arg1, "cp0");   /* folded to lowercase */
+    CHECK(parse("ts hostname a-b") == 0 && c.verb == CTL_TS_HOSTNAME);
+    CHECK_STR(c.arg1, "a-b");
+    CHECK(parse("ts hostname 012345678901234567890123456789012345678901234567890123456789012") == 0);   /* 63 */
+    for (int pi = 0; pi < 2; pi++) {   /* a peer: a 100.64/10 address or a name */
+        const char *verb = pi ? "ping" : "exit";
+        char l[64];
+        ctl_verb_t want = pi ? CTL_TS_PING : CTL_TS_EXIT;
+        snprintf(l, sizeof l, "ts %s 100.64.0.5", verb);
+        CHECK(parse(l) == 0 && c.verb == want);
+        CHECK_STR(c.arg1, "100.64.0.5");
+        snprintf(l, sizeof l, "ts %s tower", verb);
+        CHECK(parse(l) == 0 && c.verb == want);
+        CHECK_STR(c.arg1, "tower");
+        snprintf(l, sizeof l, "ts %s off", verb);
+        CHECK(parse(l) == 0 && c.verb == want);
+        CHECK_STR(c.arg1, pi ? "off" : "");   /* exit off: no exit node; ping off: a peer named off */
+        snprintf(l, sizeof l, "ts %s 10.0.0.1", verb);
+        CHECK(parse(l) == -1 && c.verb == CTL_INVALID);
+        snprintf(l, sizeof l, "ts %s 192.0.2.1", verb);
+        CHECK(parse(l) == -1);
+        /* the 100.64/10 edges, built at run time: the leak check flags such addresses written out */
+        static const int edge[][5] = {{100, 63, 255, 255, 0}, {100, 128, 0, 0, 0}, {100, 127, 255, 254, 1}, {100, 64, 0, 0, 1}};
+        for (int e = 0; e < 4; e++) {
+            snprintf(l, sizeof l, "ts %s %d.%d.%d.%d", verb, edge[e][0], edge[e][1], edge[e][2], edge[e][3]);
+            if ((parse(l) == 0) != edge[e][4]) printf("FAIL edge %s\n", l), failures++;
+        }
+        snprintf(l, sizeof l, "ts %s --x", verb);
+        CHECK(parse(l) == -1);
+        snprintf(l, sizeof l, "ts %s", verb);
+        CHECK(parse(l) == -1);
+        snprintf(l, sizeof l, "ts %s a b", verb);
+        CHECK(parse(l) == -1);
+    }
     CHECK(parse("ports") == 0 && c.verb == CTL_PORTS);
     CHECK(parse("port grove") == 0 && c.verb == CTL_PORT);
     CHECK_STR(c.arg1, "grove");
     CHECK(parse("grove scan") == 0 && c.verb == CTL_GROVE_SCAN);
     CHECK(parse("set via_wait 45") == 0 && c.verb == CTL_SET);
+    CHECK(parse("set phone_bt -") == 0 && c.verb == CTL_SET);
+    CHECK_STR(c.arg2, "-");
+    CHECK(parse("set uplink_order -") == 0 && c.verb == CTL_SET);
+    {
+        static const char *const nk[] = {"uplink_order", "autofind", "autofind_every", "autofind_preempt",
+                                         "phone_bt", "phone_hotspot", "setup_done", "tabs", "wifi_radio", "bt_radio"};
+        for (int i = 0; i < 10; i++) {
+            char l[64];
+            snprintf(l, sizeof l, "set %s 1", nk[i]);
+            CHECK(parse(l) == 0 && c.verb == CTL_SET);
+            snprintf(l, sizeof l, "get %s", nk[i]);
+            CHECK(parse(l) == 0 && c.verb == CTL_GET);
+        }
+    }
+
+    CHECK(parse("radio wifi off") == 0 && c.verb == CTL_RADIO && c.onoff == 0);
+    CHECK_STR(c.arg1, "wifi");
+    CHECK(parse("radio bt 1") == 0 && c.verb == CTL_RADIO && c.onoff == 1);
+    CHECK_STR(c.arg1, "bt");
+    CHECK(parse("radio fm on") == -1 && !strcmp(err, "expected radio wifi|bt on|off") && c.verb == CTL_INVALID);
+    CHECK(parse("radio wifi") == -1 && parse("radio wifi on x") == -1 && parse("radio bt maybe") == -1);
+
+    /* the preferred phones: 1-8 mac:0|1 entries (normalised) or "-" */
+    CHECK(parse("bt pref AA:BB:CC:DD:EE:FF:1 11:22:33:44:55:66:0") == 0 && c.verb == CTL_BT_PREF);
+    CHECK_STR(c.arg2, "aa:bb:cc:dd:ee:ff:1,11:22:33:44:55:66:0");
+    CHECK(parse("bt pref -") == 0 && c.verb == CTL_BT_PREF && !c.arg2[0]);
+    CHECK(parse("bt pref aa:bb:cc:dd:ee:ff:1 AA:BB:CC:DD:EE:FF:0") == 0 && !strcmp(c.arg2, "aa:bb:cc:dd:ee:ff:1"));
+    CHECK(parse("bt pref aa:bb:cc:dd:ee:ff:2") == -1 && c.verb == CTL_INVALID);
+    CHECK(parse("bt pref") == -1 && parse("bt") == -1 && parse("bt pref - x") == -1 && parse("bt pref aa:bb:cc:dd:ee:ff") == -1);
+    CHECK(parse("bt pref 00:00:00:00:00:01:1 00:00:00:00:00:02:1 00:00:00:00:00:03:1 00:00:00:00:00:04:1 00:00:00:00:00:05:1 "
+                "00:00:00:00:00:06:1 00:00:00:00:00:07:1 00:00:00:00:00:08:1") == 0);
+    CHECK(parse("bt pref 00:00:00:00:00:01:1 00:00:00:00:00:02:1 00:00:00:00:00:03:1 00:00:00:00:00:04:1 00:00:00:00:00:05:1 "
+                "00:00:00:00:00:06:1 00:00:00:00:00:07:1 00:00:00:00:00:08:1 00:00:00:00:00:09:1") == -1);
+
+    /* the preferred Wi-Fi order: 1-16 SSID words (kept verbatim) or "-"; Auto-join per network; the auto-join state */
+    CHECK(parse("wifi order \"A B\" C") == 0 && c.verb == CTL_WIFI_ORDER);
+    CHECK_STR(c.list, "\"A B\" C");
+    CHECK(parse("wifi order -") == 0 && c.verb == CTL_WIFI_ORDER);
+    CHECK_STR(c.list, "-");
+    CHECK(parse("wifi order a b c d e f g h i j k l m n o p") == 0 && c.verb == CTL_WIFI_ORDER);   /* 16 */
+    CHECK(parse("wifi order a b c d e f g h i j k l m n o p q") == -1 && err[0] && c.verb == CTL_INVALID);   /* 17 */
+    CHECK(parse("wifi order") == -1 && parse("wifi order \"\"") == -1 && parse("wifi order \"A B") == -1);
+    CHECK(parse("wifi order 123456789012345678901234567890123") == -1);   /* 33 bytes */
+    CHECK(parse("wifi auto Home 1") == 0 && c.verb == CTL_WIFI_AUTO && c.num == 1);
+    CHECK_STR(c.arg1, "Home");
+    CHECK(parse("wifi auto \"Work Corp\" 0") == 0 && c.verb == CTL_WIFI_AUTO && c.num == 0);
+    CHECK(parse("wifi auto Home 2") == -1 && err[0]);
+    CHECK(parse("wifi auto Home") == -1 && parse("wifi auto Home 1 x") == -1);
+    CHECK(parse("autojoin") == 0 && c.verb == CTL_AUTOJOIN);
+    CHECK(parse("autojoin x") == -1 && err[0]);
+    CHECK(parse("set wifi_autojoin 0") == 0 && c.verb == CTL_SET);
+    CHECK(parse("get wifi_order") == 0 && c.verb == CTL_GET);
 
     CHECK(parse("wifi connect") == -1 && err[0]);
     CHECK(parse("wifi connect \"\"") == -1 && err[0]);                                /* empty SSID */
@@ -193,6 +294,12 @@ static void test_ctl_links(void)
     CHECK(parse("wifi via x") == -1 && err[0]);
     CHECK(parse("wifi jump x") == -1 && err[0]);
     CHECK(parse("ts sideways") == -1 && err[0]);
+    CHECK(parse("ts info now") == -1 && parse("ts login x") == -1 && parse("ts logout x") == -1);
+    CHECK(parse("ts serve") == -1 && parse("ts serve yes") == -1 && parse("ts serve 1 2") == -1);
+    CHECK(parse("ts offer-exit 2") == -1 && parse("ts accept-dns") == -1);
+    CHECK(parse("ts hostname -a") == -1 && parse("ts hostname a-") == -1 && parse("ts hostname a.b") == -1);
+    CHECK(parse("ts hostname a b") == -1 && parse("ts hostname") == -1 && parse("ts hostname a_b") == -1);
+    CHECK(parse("ts hostname 0123456789012345678901234567890123456789012345678901234567890123") == -1);   /* 64 */
     CHECK(parse("port") == -1 && err[0]);
     CHECK(parse("port moon") == -1 && err[0]);
     CHECK(parse("grove") == -1 && err[0]);
@@ -252,6 +359,20 @@ static void test_ctl_fw(void)
     static const char *const ll_bad[] = { "linklocal", "linklocal yes", "linklocal on now", "fw cambium", "fw cambium on",
                                           "fw cambium all off", NULL };
     for (int i = 0; ll_bad[i]; i++) CHECK(parse(ll_bad[i]) == -1 && c.verb == CTL_INVALID);
+    /* the uplink checker's verbs */
+    CHECK(parse("uplink") == 0 && c.verb == CTL_UPLINK);
+    CHECK(parse("uplink order wifi, ethernet") == 0 && c.verb == CTL_UPLINK_ORDER && !strcmp(c.arg2, "wifi, ethernet"));
+    CHECK(parse("uplink try phone-hotspot") == 0 && c.verb == CTL_UPLINK_TRY && !strcmp(c.arg1, "phone-hotspot"));
+    CHECK(parse("idle") == 0 && c.verb == CTL_IDLE);
+    CHECK(parse("busy page 120") == 0 && c.verb == CTL_BUSY && !strcmp(c.arg1, "page") && c.num == 120);
+    CHECK(parse("busy shell 1") == 0 && c.verb == CTL_BUSY && c.num == 1);
+    static const char *const ul_bad[] = { "uplink order", "uplink try", "uplink try phone", "uplink try wifi,ethernet",
+                                          "uplink try wifi x", "uplink up", "idle now", "busy", "busy page", "busy ssh 30",
+                                          "busy page 0", "busy page 121", "busy page 3 x", "busy page,shell 3", NULL };
+    for (int i = 0; ul_bad[i]; i++) {
+        if (parse(ul_bad[i]) == 0) printf("  accepted: %s\n", ul_bad[i]);
+        CHECK(parse(ul_bad[i]) == -1 && c.verb == CTL_INVALID);
+    }
     static const char *const pol_bad[] = { "fw allow", "fw allow eth", "fw allow eth udp", "fw allow eth udp 1 2 3",
                                            "fw allow eth udp 1;flush", "fw allow eth udp 1 }", "fw unallow", "fw unallow 0",
                                            "fw unallow x", "fw unallow 1 2", "fw cambium", "fw cambium on", "fw safe",

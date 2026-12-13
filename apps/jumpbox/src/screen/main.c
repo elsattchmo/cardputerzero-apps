@@ -12,11 +12,14 @@
 #include <time.h>
 
 #include "app.h"
+#include "cydscreen/app/views.h"
 #include "net/net.h"
 #include "platform/plat.h"
 #include "ui/gfx.h"
 
 static volatile sig_atomic_t stop;
+static app_t app;
+static void redraw(void) { ui_draw(&app); plat_present(&gfx_fb[0][0]); }   /* the CYD views, before a long ask */
 static void on_signal(int s) { (void)s; stop = 1; }
 
 static int shot(app_t *a, const char *dir, const char *name)
@@ -44,16 +47,18 @@ static int screenshots(const char *dir)
     static app_t a;
     double t = 1000;
     char name[64];
+    app_cyd_dir = "/nonexistent/cydscreen";   /* the tabs as on any JumpBox; the CYD tab's own shots below */
     if (app_init(&a, NULL, 1, t)) {
-        fprintf(stderr, "jumpbox: demo daemon failed to start\n");
+        fprintf(stderr, "jumpbox: start failed (demo daemon, or out of memory)\n");
         return 1;
     }
     ticks(&a, &t, 12);   /* past the first gateway check, before the screen dims */
     int rc = 0;
-    for (int tab = 0; tab < app_ntabs() && !rc; tab++) {
-        a.tab = (tab_t)tab;
+    int shown[APP_SHOWN_MAX], ns = app_shown(&a, shown);
+    for (int i = 0; i < ns && !rc; i++) {   /* the shown tabs, by their number keys */
+        a.tab = (tab_t)shown[i];
         a.sel = 0;
-        snprintf(name, sizeof name, "%02d-%s", tab + 1, app_tab_name(tab));
+        snprintf(name, sizeof name, "%02d-%s", i + 1, app_tab_name(shown[i]));
         rc = shot(&a, dir, name);
     }
     /* the editing screens, reached with keys: Settings > Wi-Fi name, VLANs > action menu, VLANs > + Add profile,
@@ -118,6 +123,45 @@ static int screenshots(const char *dir)
     rc = rc || shot(&a, dir, "25-WIFI-PASSWORD");
     app_key(&a, KEY_BACK, 0);
     app_key(&a, KEY_BACK, 0);
+    /* Settings > Set up: QR 1 (the hotspot), QR 2 (the phone's page, a demo token), the progress; then the rows */
+    a.tab = TAB_SETTINGS;
+    a.sel = SET_SETUP;
+    app_key(&a, KEY_OK, 0);
+    rc = rc || shot(&a, dir, "35-SETUP-JOIN");
+    app_key(&a, KEY_OK, 0);
+    rc = rc || shot(&a, dir, "36-SETUP-PHONE");
+    app_key(&a, KEY_OK, 0);
+    ticks(&a, &t, 10);   /* the demo's phone: a step every 3 s */
+    rc = rc || shot(&a, dir, "37-SETUP-PROGRESS");
+    app_key(&a, KEY_BACK, 0);
+    a.sel = SET_SETUP;   /* Auto-find, Uplink order and Set up all in view */
+    rc = rc || shot(&a, dir, "38-SETTINGS-SETUP-ROWS");
+    app_cyd_dir = "/";   /* any directory: the CYD backend present; its pages from cyd_views_demo, never ticked */
+    a.tab = TAB_CYD;
+    cyd_views_demo(a.cyd);
+    for (int p = 0; p < CYD_V_SETTINGS && !rc; p++) {   /* Settings: 46, after the shots that came before it */
+        static const char *const pg[CYD_V_SETTINGS] = {"STATUS", "PICTURE", "SCREENS", "VIDEO"};
+        cyd_views_page(a.cyd, p);
+        snprintf(name, sizeof name, "%02d-CYD-%s", 39 + p, pg[p]);
+        rc = shot(&a, dir, name);
+    }
+    a.tab = TAB_CONN;   /* Connections with a CYD linked: the strip, then as on the CYD (touch) */
+    a.conn_sel = 0;
+    a.cydst = (conn_cyd_t){1, "Grove 2.5M", "cp0's screen", 10};
+    rc = rc || shot(&a, dir, "43-CONN-CYD");
+    ui_set_touch(1);
+    rc = rc || shot(&a, dir, "44-CONN-CYD-TOUCH");
+    ui_set_touch(0);
+    a.tab = TAB_SETTINGS;   /* the Tabs editor, with the CYD tab on offer */
+    a.sel = SET_TABS;
+    app_key(&a, KEY_OK, 0);
+    rc = rc || shot(&a, dir, "45-TABS-EDITOR");
+    app_key(&a, KEY_BACK, 0);
+    a.tab = TAB_CYD;
+    cyd_views_page(a.cyd, CYD_V_SETTINGS);
+    rc = rc || shot(&a, dir, "46-CYD-SETTINGS");
+    app_cyd_dir = "/nonexistent/cydscreen";
+    a.tab = TAB_SETTINGS;
     for (int tab = TAB_COUNT; tab < app_ntabs() && !rc; tab++) {   /* each add-on tab's next page (Right) */
         a.tab = (tab_t)tab;
         app_key(&a, KEY_NEXT, 0);
@@ -128,6 +172,27 @@ static int screenshots(const char *dir)
     }
     /* privacy: a call (mic + speaker) and a web shell with remote control: red icons and the bars */
     a.sim.ts_broken = 0;
+    sim_cmd(&a.sim, t, "ts up", name, sizeof name);
+    ticks(&a, &t, 2);
+    /* Tailscale: the exit node picker, the off confirm, then logged out: the Log in row and its QR */
+    a.tab = TAB_TS;
+    a.sel = 1;
+    app_key(&a, KEY_OK, 0);
+    app_key(&a, KEY_DOWN_, 0);   /* laptop: offline, refused */
+    rc = rc || shot(&a, dir, "30-TAILSCALE-EXIT-NODE");
+    app_key(&a, KEY_BACK, 0);
+    a.sel = 0;
+    app_key(&a, KEY_OK, 0);
+    rc = rc || shot(&a, dir, "31-TAILSCALE-CONFIRM-OFF");
+    app_key(&a, KEY_BACK, 0);
+    snprintf(a.sim.ts_ierr, sizeof a.sim.ts_ierr, "serve: access denied");   /* a later failure: on the last row */
+    rc = rc || shot(&a, dir, "34-TAILSCALE-ERROR");
+    a.sim.ts_ierr[0] = 0;
+    sim_cmd(&a.sim, t, "ts logout", name, sizeof name);
+    rc = rc || shot(&a, dir, "32-TAILSCALE-LOGIN");
+    app_key(&a, KEY_OK, 0);
+    rc = rc || shot(&a, dir, "33-TAILSCALE-LOGIN-QR");
+    app_key(&a, KEY_BACK, 0);
     sim_cmd(&a.sim, t, "ts up", name, sizeof name);
     ticks(&a, &t, 2);
     a.tab = TAB_STATUS;
@@ -171,16 +236,19 @@ int main(int argc, char **argv)
         fprintf(stderr, "jumpbox: display init failed\n");
         return 1;
     }
-    static app_t app;
+    cyd_views_redraw = redraw;
     if (app_init(&app, NULL, demo, net_now())) {
-        fprintf(stderr, "jumpbox: demo daemon failed to start\n");
+        fprintf(stderr, "jumpbox: start failed (demo daemon, or out of memory)\n");
         plat_shutdown();
         return 1;
     }
+    ui_set_touch(plat_has_touch());   /* the CYD: finger-sized rows; also opts in to the touch fd */
     while (!stop) {
         key_t_ k;
+        int down, x, y;
         while (plat_poll_key(&k))
             if (app_key(&app, k.kind, k.ch)) stop = 1;
+        while (plat_poll_touch(&down, &x, &y)) app_touch(&app, down, x, y);   /* drained every pass */
         app_tick(&app, net_now());
         if (app.bl) {   /* backlight off: nothing to see, save the battery */
             ui_draw(&app);

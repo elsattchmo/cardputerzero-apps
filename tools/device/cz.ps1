@@ -2,6 +2,7 @@
 #   .\tools\device\cz.ps1 find [host-or-ip] [-User pi] [-Port 22] | find -Usb
 #   .\tools\device\cz.ps1 setup-key | deploy <app|path.deb> | run <app> [secs] [-Sudo]
 #   .\tools\device\cz.ps1 logs [lines] [-Follow] | shell [cmd...] | facts
+#   .\tools\device\cz.ps1 web    (over USB: jbweb at http://127.0.0.1:8780; Remote Control > Screen = its display and keys)
 param(
   [Parameter(Position = 0)][string]$Cmd = 'help',
   [Parameter(Position = 1, ValueFromRemainingArguments = $true)][string[]]$Rest = @(),
@@ -19,6 +20,10 @@ $SshOpts = '-o', 'ConnectTimeout=5', '-o', 'StrictHostKeyChecking=accept-new', '
 $PwOpts = '-o', 'ConnectTimeout=5', '-o', 'StrictHostKeyChecking=accept-new'  # setup-key only: password allowed
 
 function Fail($msg) { Write-Host $msg -ForegroundColor Red; exit 1 }
+# a shell opened before platform-tools was installed has the old PATH: pick up the saved one
+if (-not (Get-Command adb -ErrorAction SilentlyContinue)) {
+  $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
+}
 
 function Test-Ssh($h, $p) {
   $c = New-Object Net.Sockets.TcpClient
@@ -95,11 +100,20 @@ switch ($Cmd) {
     Invoke-Ssh (Get-Target) -t "journalctl --user -u APPLaunch.service --no-pager -n $n $f"
   }
   'shell' { Invoke-Ssh (Get-Target) -t @Rest }
+  'web' {
+    # jbweb listens on cp0's 127.0.0.1:8780: the adb forward lands there. A PC process on 8780 would shadow it
+    if (-not (Get-Command adb -ErrorAction SilentlyContinue)) { Fail "adb not found: winget install Google.PlatformTools" }
+    if (-not (adb devices | Select-String "\sdevice$")) { Fail "No CardputerZero on USB: USB-SW to device, Settings > Developer > ADB, right-hand USB-C" }
+    adb forward tcp:8780 tcp:8780 *> $null
+    if ($LASTEXITCODE) { Fail "adb forward failed (port 8780 in use on this PC?)" }
+    Write-Host "jbweb over USB: http://127.0.0.1:8780  (the screen and keys: Remote Control > Screen)"
+    Start-Process "http://127.0.0.1:8780/#m/remote"
+  }
   'facts' {
     $c = Get-Target
     # tr strips the CRs and UTF-8 BOM PowerShell may add when piping to a native exe (facts.sh is ASCII)
     Get-Content (Join-Path $PSScriptRoot 'facts.sh') -Raw | & ssh @SshOpts -p $c.port "$($c.user)@$($c.host)" "tr -d '\r\357\273\277' | sh"
     exit $LASTEXITCODE
   }
-  default { Get-Content $PSCommandPath -TotalCount 4 | Select-Object -Skip 1 | ForEach-Object { $_.TrimStart('# ') } }
+  default { Get-Content $PSCommandPath -TotalCount 5 | Select-Object -Skip 1 | ForEach-Object { $_.TrimStart('# ') } }
 }

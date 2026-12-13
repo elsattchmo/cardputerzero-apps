@@ -1,7 +1,9 @@
 """Apps-mode home screen: layout, hit-testing, HUD data and warnings, and HomeSource, which draws Home, the Apps
 grid, the detail pages and an open app's frame (Pillow; without it the pictures are black)."""
+import collections
 import functools
 import glob
+import ipaddress
 import json
 import os
 import socket
@@ -29,7 +31,7 @@ STRIP_KEYS = {"left": 105, "up": 103, "down": 108, "right": 106, "ok": 28, "esc"
 
 # rev 3: 3 stat slots (flat), one network line (flat), 4 quick-action slots (raised buttons), then Apps / Menu
 STAT_Y, STAT_H, NET_Y, NET_H, ACT_Y, ACT_H = 45, 52, 97, 28, 125, 65
-STATS = ("cpu", "temp", "mem", "load", "uptime", "none")
+STATS = ("cpu", "temp", "mem", "load", "uptime", "cyd_link", "cyd_fps", "cyd_up", "none")
 TOGGLES = ("hotspot", "tailscale")   # jumpboxd's: (on, off) commands, the question before off
 CMDS = {"hotspot": ("ap on", "ap off"), "tailscale": ("ts up", "ts down")}
 ASK = {"hotspot": "Turn the hotspot off? Devices on it lose their link.",
@@ -189,7 +191,8 @@ def default_run(what):
         if what == "jumpbox":
             ok, rest = ctl("status")
             return "OK " + rest if ok else None
-        argv = {"iwgetid": ["iwgetid", "-r"], "tailscale": ["tailscale", "status", "--json"]}[what]
+        argv = {"iwgetid": ["iwgetid", "-r"], "tailscale": ["tailscale", "status", "--json"],
+                "ipaddr": ["ip", "-j", "addr"]}[what]
         return subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=2).stdout
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
@@ -239,7 +242,7 @@ def hud_read(root="/", run=default_run):
     """Everything the Home screen shows; a field is None when it can't be read."""
     root = root.rstrip("/")
     d = dict.fromkeys(("battery", "charging", "mem_mb", "mem_pct", "cpu_pct", "temp_c", "load", "uptime_s", "ssid",
-                       "signal_dbm", "tailscale", "ts_addr", "hotspot", "eth"))
+                       "signal_dbm", "tailscale", "ts_addr", "hotspot", "eth", "clients", "profiles", "uplink"))
     for p in sorted(glob.glob(root + "/sys/class/power_supply/*/capacity")):
         c = _int(_read(p))
         if c is not None:
@@ -282,10 +285,79 @@ def hud_read(root="/", run=default_run):
     st = (_cached(run, "jumpbox") or "").split()
     if st[:1] == ["OK"] and ("ap=1" in st or "ap=0" in st):
         d["hotspot"] = "ap=1" in st
+        kv = dict(x.split("=", 1) for x in st if "=" in x)
+        d["clients"] = _int(kv.get("clients"))
+        d["profiles"] = None if kv.get("profiles") in (None, "-", "") else kv["profiles"]
+        d["uplink"] = kv.get("uplink") or None
     if os.path.isdir(root + "/sys/class/net/eth0"):
         sp, du = (_read(root + "/sys/class/net/eth0/" + n) for n in ("speed", "duplex"))
         d["eth"] = "" if _read(root + "/sys/class/net/eth0/carrier") != "1" else "%s/%s" % (sp, du) if sp and du else "up"
     return d
+
+
+_net = {}   # root -> (time, {iface: (rx, tx)}) of the previous call
+
+
+def net_rates(root="/"):
+    """{interface: (rx, tx) bytes/s} since the previous call with this root (not lo); {} the first time."""
+    root = root.rstrip("/")
+    cur = {}
+    for line in (_read(root + "/proc/net/dev") or "").split("\n"):
+        name, _, v = line.partition(":")
+        v = v.split()
+        if len(v) > 8 and _int(v[0]) is not None and _int(v[8]) is not None and name.strip() != "lo":
+            cur[name.strip()] = (int(v[0]), int(v[8]))
+    t = _now()
+    prev = _net.get(root)
+    _net[root] = (t, cur)
+    if not prev or t <= prev[0]:
+        return {}
+    dt = t - prev[0]
+    return {k: (max(0, rx - prev[1][k][0]) / dt, max(0, tx - prev[1][k][1]) / dt) for k, (rx, tx) in cur.items() if k in prev[1]}
+
+
+def ip_addrs(run=default_run):
+    """{interface: ["192.0.2.20 255.255.255.0", ...]} from `ip -j addr`; {} when unavailable."""
+    out = {}
+    try:
+        items = json.loads(_cached(run, "ipaddr") or "")
+    except ValueError:
+        return {}
+    for i in items if isinstance(items, list) else []:
+        try:
+            for a in i.get("addr_info", []):
+                if a.get("family") == "inet":
+                    mask = ipaddress.IPv4Network("0.0.0.0/%d" % a["prefixlen"]).netmask
+                    out.setdefault(i["ifname"], []).append("%s %s" % (a["local"], mask))
+        except (ValueError, TypeError, KeyError, AttributeError):
+            continue   # a malformed entry
+    return out
+
+
+class EventLog:
+    """The last 20 network events (Wi-Fi, Tailscale, hotspot, Ethernet) found by comparing successive HUD reads."""
+    def __init__(self):
+        self.events = collections.deque(maxlen=20)
+        self.prev = None
+
+    def feed(self, hud, wall):
+        """A field that reads None (a failed read) keeps its previous value and logs nothing; ssid "" is a real loss."""
+        old = self.prev
+        cur = [hud.get("ssid"), None if hud.get("tailscale") is None else hud["tailscale"] == "Running",
+               hud.get("hotspot"), None if hud.get("eth") is None else bool(hud["eth"])]
+        if old is not None:
+            cur = [o if c is None else c for c, o in zip(cur, old)]
+            hm = time.strftime("%H:%M", time.localtime(wall))
+            if cur[0] != old[0]:
+                self.events.append("%s Wi-Fi joined %s" % (hm, cur[0]) if cur[0] else "%s Wi-Fi lost" % hm)
+            for i, (on, off) in ((1, ("Tailscale connected", "Tailscale off")), (2, ("Hotspot on", "Hotspot off")),
+                                 (3, ("Ethernet up", "Ethernet down"))):
+                if cur[i] != old[i] and (old[i] is not None or cur[i]):   # the first real read only logs an "on"
+                    self.events.append("%s %s" % (hm, on if cur[i] else off))
+        self.prev = cur
+
+    def lines(self, n=2):
+        return list(self.events)[::-1][:n]
 
 
 def warn_level(hud):
@@ -385,19 +457,25 @@ STAT_X = (0, 107, 213, 320)
 STAT_INFO = {"cpu": ("CPU", "cpu_pct", None, "cpu_pct", 0, 100, False),
              "temp": ("TEMP", "temp_c", "temp", "temp_c", 20, 90, False),
              "mem": ("FREE", "mem_mb", "mem", "mem_pct", 0, 100, True),
-             "load": ("LOAD", "load", None, None, 0, 1, False), "uptime": ("UP", "uptime_s", None, None, 0, 1, False)}
+             "load": ("LOAD", "load", None, None, 0, 1, False), "uptime": ("UP", "uptime_s", None, None, 0, 1, False),
+             # the CYD's own (the service fills them into the HUD): link text, frames/s, uptime from DIAG
+             "cyd_link": ("LINK", "cyd_link", None, None, 0, 1, False),
+             "cyd_fps": ("FPS", "cyd_fps", None, "cyd_fps", 0, 30, False),
+             "cyd_up": ("CYD UP", "cyd_up", None, None, 0, 1, False)}
 STAT_NAMES = {"cpu": "CPU", "temp": "Temperature", "mem": "Free memory", "load": "Load", "uptime": "Uptime",
-              "none": "None"}
+              "cyd_link": "CYD link", "cyd_fps": "CYD frame rate", "cyd_up": "CYD uptime", "none": "None"}
 
 
 def stat_text(k, v):
     if v is None:
         return NA
-    if k == "uptime":
+    if k == "cyd_link":
+        return v
+    if k in ("uptime", "cyd_up"):
         m = v // 60
         return "%dd %dh" % (m // 1440, m // 60 % 24) if m >= 1440 else "%dh %dm" % (m // 60, m % 60) if m >= 60 else \
             "%dm" % m
-    return {"cpu": "%d%%", "temp": "%d°C", "mem": "%d MB", "load": "%.2f"}[k] % v
+    return {"cpu": "%d%%", "temp": "%d°C", "mem": "%d MB", "load": "%.2f", "cyd_fps": "%.0f"}[k] % v
 
 
 def toggle_on(a, hud):
@@ -413,7 +491,7 @@ def action_name(a, apps):
 
 class History:
     """The stats' samples: mem_pct, cpu_pct, temp_c at most every HIST_S, HIST_N each, None a gap."""
-    KEYS = ("mem_pct", "cpu_pct", "temp_c")
+    KEYS = ("mem_pct", "cpu_pct", "temp_c", "cyd_fps")
 
     def __init__(self):
         self.d, self.last, self.n = {k: [] for k in self.KEYS}, None, 0   # n: counts samples (the redraw key)

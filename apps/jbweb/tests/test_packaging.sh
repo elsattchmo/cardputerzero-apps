@@ -302,7 +302,9 @@ else
     echo "skip the private-strings checks (no tools/export/private-strings.txt here)"
 fi
 C="$T/ctl/control"
-for f in 'Package: jbweb' "Version: $VER" 'Architecture: all' 'Depends: python3 (>= 3.11), jumpbox (>= 0.3.11), polkitd, procps, usbip, kmod, mount, util-linux, openssh-server, passwd, iproute2,' ' bluez, python3-dbus, python3-gi, dnsmasq-base, psmisc' \
+FLOOR="$(sed -n 's/.*jumpbox (>= \([0-9.]*\)).*/\1/p' "$PK/build-deb.sh" | head -1)"   # the Depends floor, read as test_public_docs does
+check "control: a jumpbox floor" "[ -n '$FLOOR' ]"
+for f in 'Package: jbweb' "Version: $VER" 'Architecture: all' "Depends: python3 (>= 3.11), jumpbox (>= $FLOOR), polkitd, procps, usbip, kmod, mount, util-linux, openssh-server, passwd, iproute2," ' bluez, python3-dbus, python3-gi, dnsmasq-base, psmisc' \
          'Recommends: nmap, dnsutils, mtr-tiny, whois, nbtscan, fping, curl, openssl'; do
     check "control: $f" "grep -qxF '$f' '$C'"
 done

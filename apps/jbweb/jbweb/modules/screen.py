@@ -7,12 +7,14 @@ named jbweb-remote-keys (udev gives group jbweb rw), which only apps that look f
 The page's WebSocket carries binary messages: 0x00 + JSON control, 0x01 + zlib(RGB565 LE, rows of w pixels).
 Site -> page: {"size": [w, h], "control", "keys", "apps": bool, "screen": "cp0"|"cyd"} first, {"control": "you"|"other"|null}
 when it changes, {"control", "err"} when taking it fails, {"size", "screen"[, "err"]} when the screen shown changes,
-0x01 frames. Page -> site: {"control": bool} take or give back, {"screen": "cp0"|"cyd"} (Apps mode only: the CYD's
-virtual screen, the framebuffer of platform cpzvfb.0), {"key": name, "down": bool} from the controller only (names:
-KEYS); with the CYD shown they go to cydscreen's `top-key`, else into the keyboard device. Every viewer and every control session is
+0x01 frames. Page -> site: {"control": bool} take or give back, {"screen": "cp0"|"cyd"} (the CYD: whatever it shows,
+cydscreen's `frame`, while it is linked), {"key": name, "down": bool} and, on the CYD, {"touch": [x, y, down]} (the
+picture's pixels) from the controller only (names: KEYS); with the CYD shown keys go to cydscreen's `top-key` (Apps
+mode) and touches to its `touch`, else keys into the keyboard device. Every viewer and every control session is
 logged, and the screen app shows REMOTE CONTROL while someone has control (auth's "remote status").
 """
 import asyncio
+import base64
 import fcntl
 import json
 import logging
@@ -129,16 +131,10 @@ def _lcd():
     return 0
 
 
-def _cyd_screen(gfx="/sys/class/graphics", dev="/dev"):
-    """(device path, sysfs dir) of the CYD's virtual screen, the framebuffer of platform cpzvfb.0 (loaded on the first
-    Apps-mode start, kept until reboot), or None."""
-    try:
-        for n in sorted(os.listdir(gfx)):
-            if n.startswith("fb") and os.path.basename(os.path.realpath(os.path.join(gfx, n, "device"))) == "cpzvfb.0":
-                return os.path.join(dev, n), os.path.join(gfx, n)
-    except OSError:
-        pass
-    return None
+def _touch(t, geo):
+    """[x, y, down] on a picture of geo's size."""
+    return (isinstance(t, list) and len(t) == 3 and all(type(n) is int for n in t[:2]) and isinstance(t[2], bool)
+            and 0 <= t[0] < geo[0] and 0 <= t[1] < geo[1])
 
 
 class Viewer:
@@ -151,19 +147,17 @@ class Screen(Module):
     id, title, heavy = "screen", "Screen", False
     quiet = ("status",)
     max_viewers, period, rate = 2, 0.2, 50   # tests shorten period
-    apps_every = 2.0   # showing the CYD: Apps mode checked this often (its virtual screen stays after Apps mode ends)
     ping_every, dead_after = 5.0, 15.0
 
-    def __init__(self, fb=None, sysfs=None, uinput=remote_keys, ask=None, gfx="/sys/class/graphics", dev="/dev"):
+    def __init__(self, fb=None, sysfs=None, uinput=remote_keys, ask=None):
         super().__init__()
         n = _lcd() if fb is None else 0
         self.fb = fb or "/dev/fb%d" % n
         self.sysfs = sysfs or "/sys/class/graphics/fb%d" % n
         self.uinput, self.keys, self.loop = uinput, None, None
         self.ask = ask or (lambda obj: cydsock.request(obj, 1.0))
-        self.gfx, self.dev = gfx, dev
         self.which, self.src, self.epoch = "cp0", None, 0   # the screen shown; (fb, geometry) of it; bumped on a switch
-        self.pool = ThreadPoolExecutor(1)   # top-key calls, one at a time so keys stay in order
+        self.pool = ThreadPoolExecutor(1)   # top-key and touch calls, one at a time so they stay in order
         self.viewers, self.controller = [], None
         self.frame, self.seq, self.new, self.grab = None, 0, None, None
 
@@ -215,29 +209,29 @@ class Screen(Module):
             raw = f.read(stride * h)
         return raw if stride == 2 * w else b"".join(raw[y * stride:y * stride + 2 * w] for y in range(h))
 
-    def _apps(self):
-        """(fb, sysfs) of the CYD's screen when Apps mode is on and its virtual screen exists; else (None, why)."""
+    def _cyd(self, since=None, use=True):
+        """cydscreen's picture, the one the CYD shows: (reply, None), the reply {"same": true} while it is still
+        number since; else (None, why). use: someone watches it, it keeps the CYD awake. Blocking."""
+        req = dict({"cmd": "frame"}, **({} if since is None else {"since": since}), **({"use": True} if use else {}))
         try:
-            if not self.ask({"cmd": "screens"}).get("apps_mode"):
-                return None, "Apps mode isn't on"
+            return self.ask(req), None
         except (cydsock.CydDown, cydsock.CydError) as e:
             return None, str(e)
-        return _cyd_screen(self.gfx, self.dev) or (None, "the CYD's screen isn't there")
 
     async def _switch(self, which, notice=None):
         """Show cp0 or the CYD for everyone (nothing stays pressed on the screen being left; frames restart).
         Returns why it can't, else None."""
         if which == "cyd":
-            found = await self.loop.run_in_executor(None, self._apps)
-            if found[0] is None:
-                return found[1]
-            fb, sysfs = found
+            r, why = await self.loop.run_in_executor(None, self._cyd)
+            if r is None:
+                return why
+            fb, geo = "cyd", (r["w"], r["h"], 2 * r["w"])
         else:
-            fb, sysfs = self.fb, self.sysfs
-        try:
-            geo = await self.loop.run_in_executor(None, self._geometry, sysfs)
-        except (OSError, ValueError) as e:
-            return "no screen: %s" % e
+            fb = self.fb
+            try:
+                geo = await self.loop.run_in_executor(None, self._geometry, self.sysfs)
+            except (OSError, ValueError) as e:
+                return "no screen: %s" % e
         for v in self.viewers:
             for name in list(v.held):
                 try:
@@ -252,25 +246,33 @@ class Screen(Module):
 
     async def _grabber(self):
         """While anyone watches: read the screen every period; a change becomes the newest frame."""
-        last, epoch, check_at = None, self.epoch, self.loop.time() + self.apps_every
+        last, epoch, seq = None, self.epoch, None
         try:
             while self.viewers:
                 if epoch != self.epoch:
-                    last, epoch, check_at = None, self.epoch, self.loop.time() + self.apps_every
+                    last, epoch, seq = None, self.epoch, None
                 fb, geo = self.src
-                if self.which == "cyd" and self.loop.time() >= check_at:
-                    check_at = self.loop.time() + self.apps_every
-                    found = await self.loop.run_in_executor(None, self._apps)
-                    if found[0] is None:
-                        await self._switch("cp0", "the CYD's screen is gone (%s)" % found[1])
+                if self.which == "cyd":   # cydscreen's picture comes compressed already, numbered
+                    r, why = await self.loop.run_in_executor(None, self._cyd, seq)
+                    if r is None:
+                        if await self._switch("cp0", "the CYD's screen is gone (%s)" % why):
+                            await asyncio.sleep(self.period)   # cp0's screen can't be shown either: never a hot loop
                         continue
+                    if not r.get("same"):
+                        seq = r["seq"]
+                        if [r["w"], r["h"]] != list(geo[:2]):   # a new mode, a new size: every page learns it
+                            self.src = ("cyd", (r["w"], r["h"], 2 * r["w"]))
+                            await self._tell_all(size=True)
+                        self.frame = base64.b64decode(r["z"])
+                        self.seq += 1
+                        self.new.set()
+                    await asyncio.sleep(self.period)
+                    continue
                 try:
                     raw = await self.loop.run_in_executor(None, self._read, fb, geo)
                 except OSError as e:
                     log.warning("screen read failed: %s", e)
                     raw = last
-                    if self.which == "cyd" and not os.path.exists(fb):   # the CYD's screen went away
-                        await self._switch("cp0", "the CYD's screen is gone (Apps mode ended)")
                 if raw != last:
                     last = raw
                     self.frame = await self.loop.run_in_executor(None, zlib.compress, raw)
@@ -288,13 +290,16 @@ class Screen(Module):
             self.keys.emit(code, value)
 
     def _top_key(self, code, value):
+        self._to_cyd({"cmd": "top-key", "code": code, "value": value}, "key")
+
+    def _to_cyd(self, obj, what):
         try:
-            self.ask({"cmd": "top-key", "code": code, "value": value})
+            self.ask(obj)
         except cydsock.CydError as e:   # refused (Apps mode ended): back to cp0 for everyone
-            log.warning("remote key for the CYD refused: %s", e)
+            log.warning("remote %s for the CYD refused: %s", what, e)
             asyncio.run_coroutine_threadsafe(self._refused(str(e)), self.loop)
         except cydsock.CydDown as e:
-            log.warning("remote key for the CYD failed: %s", e)
+            log.warning("remote %s for the CYD failed: %s", what, e)
 
     async def _refused(self, why):
         if self.which == "cyd" and self.viewers:
@@ -365,18 +370,26 @@ class Screen(Module):
         elif c.get("control") is False and self.controller is v:
             self._release(v)
             await self._tell_all()
+        elif self.controller is v and self.which == "cyd" and _touch(c.get("touch"), self.src[1]):
+            if self._over_rate(v):
+                return
+            x, y, down = c["touch"]
+            self.pool.submit(self._to_cyd, {"cmd": "touch", "x": x, "y": y, "down": down}, "touch")
         elif self.controller is v and isinstance(c.get("key"), str) and c["key"] in KEYS \
                 and isinstance(c.get("down"), bool):
-            now = self.loop.time()
-            if now - v.win >= 1:
-                v.win, v.n = now, 0
-            v.n += 1
-            if v.n > self.rate:
+            if self._over_rate(v):
                 return
             try:
                 self._press(v, c["key"], c["down"])
             except OSError as e:
                 log.warning("remote key failed: %s", e)
+
+    def _over_rate(self, v):
+        now = self.loop.time()
+        if now - v.win >= 1:
+            v.win, v.n = now, 0
+        v.n += 1
+        return v.n > self.rate
 
     # ---- the page ----
     @staticmethod
@@ -395,7 +408,7 @@ class Screen(Module):
             return Response.error(409, "%d viewers are watching already" % self.max_viewers)
         try:
             geo = await self.loop.run_in_executor(None, self._geometry)
-            apps = await self.loop.run_in_executor(None, self._apps)
+            cyd = (await self.loop.run_in_executor(None, self._cyd, None, False))[0] is not None   # a probe: no "use"
         except (OSError, ValueError) as e:
             return Response.error(503, "no screen: %s" % e)
         if len(self.viewers) >= self.max_viewers:   # another page got in during the await
@@ -413,7 +426,7 @@ class Screen(Module):
         if not self.grab:
             self.grab = self.loop.create_task(self._grabber())
         alive = self.loop.create_task(sock.keepalive(self.ping_every, self.dead_after))
-        out = self.loop.create_task(self._out(v, apps[0] is not None))
+        out = self.loop.create_task(self._out(v, cyd))
         try:
             while True:
                 m = await sock.recv()
@@ -430,8 +443,8 @@ class Screen(Module):
             await sock.close()
         return None
 
-    async def _out(self, v, apps):
-        await self._ctrl(v.sock, {"size": list(self.src[1][:2]), "control": self._who(v), "keys": self._keys_ok(), "apps": apps,
+    async def _out(self, v, cyd):
+        await self._ctrl(v.sock, {"size": list(self.src[1][:2]), "control": self._who(v), "keys": self._keys_ok(), "apps": cyd,
                                   "screen": self.which})
         sent = 0
         while not v.sock.closed:

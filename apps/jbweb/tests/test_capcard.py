@@ -1,5 +1,6 @@
 """The I/O page's Cap card: the probe on fake chips, the cap file, Detect through a fake root helper (refused while
 Sub-GHz has the radio), CSRF, and the helper's cap verbs themselves (5 V on only for the probe, file written, RF_SW0)."""
+import asyncio
 import os
 import subprocess
 import tempfile
@@ -18,7 +19,7 @@ def rd(p):
         return f.read()
 
 
-DETECTED = "name=CC1101 sub-GHz + NFC\ntime=1764320000\nce1=cc1101 0x14\nce2=st25r3916 0x2a\nnfc=found\n"
+DETECTED = "name=Sub-GHz CC1101 + NFC\ntime=1764320000\nce1=cc1101 0x14\nce2=st25r3916 0x2a\nnfc=found\n"
 
 
 class Chip:
@@ -44,12 +45,12 @@ class Probe(unittest.TestCase):
 
     def test_cc1101_and_nfc(self):
         cap = self.run_probe({"/dev/spidev0.1": FakeCC1101, "/dev/spidev0.2": lambda: Chip("st25")})
-        self.assertEqual(cap, {"name": "CC1101 sub-GHz + NFC", "time": 1764320000, "ce1": "cc1101 0x14",
+        self.assertEqual(cap, {"name": "Sub-GHz CC1101 + NFC", "time": 1764320000, "ce1": "cc1101 0x14",
                                "ce2": "st25r3916 0x2a", "nfc": "found"})
 
     def test_no_overlay_lora_and_nothing(self):
         cap = self.run_probe({"/dev/spidev0.1": lambda: FakeCC1101(version=0x04)})
-        self.assertEqual((cap["ce1"], cap["ce2"]), ("cc1101 0x04", "absent"))
+        self.assertEqual((cap["ce1"], cap["ce2"], cap["name"]), ("cc1101 0x04", "absent", "Sub-GHz CC1101"))   # NFC unchecked: not named
         self.assertIn("needs /dev/spidev0.2", cap["nfc"])
         self.assertEqual(self.run_probe({"/dev/spidev0.1": lambda: Chip("sx1262")})["name"], "LoRa SX1262")
         none = self.run_probe({"/dev/spidev0.1": lambda: Chip("-"), "/dev/spidev0.2": lambda: Chip("-")})
@@ -72,7 +73,9 @@ class CardTest(Base):
         self.answer, self.verbs, self.busy = (0, DETECTED), [], False
         sub = types.SimpleNamespace(busy=lambda: self.busy)
         self.app.system = types.SimpleNamespace(_root_verb=self.verb, mods=types.SimpleNamespace(live={"subghz": (sub,)}))
-        CapCard(self.app, self.file, self.led)
+        self.marker = os.path.join(self.d.name, "cap-detected")
+        self.boot = 1764320000 - 100   # booted 100 s before DETECTED's time
+        self.card = CapCard(self.app, self.file, self.led, self.marker, lambda: self.boot, 0.01, 0.01)
 
     def verb(self, v):
         self.verbs.append(v)
@@ -83,9 +86,9 @@ class CardTest(Base):
 
     async def test_detect_get_and_refusals(self):
         st, j = await jcall(self.port, "GET", "/api/io/cap")
-        self.assertEqual((st, j), (200, {"cap": None, "power": 0, "busy": False}))
+        self.assertEqual((st, j), (200, {"cap": None, "power": 0, "busy": False, "stale": False}))
         st, j = await jcall(self.port, "POST", "/api/io/cap_detect", {})
-        self.assertEqual((st, j["cap"]["name"], self.verbs), (200, "CC1101 sub-GHz + NFC", ["cap-detect"]))
+        self.assertEqual((st, j["cap"]["name"], self.verbs), (200, "Sub-GHz CC1101 + NFC", ["cap-detect"]))
         self.assertEqual(self.store.get("cap.last")["ce1"], "cc1101 0x14")
         st, j = await jcall(self.port, "GET", "/api/io/cap")
         self.assertEqual((j["cap"]["time"], j["power"]), (1764320000, 0))
@@ -101,6 +104,35 @@ class CardTest(Base):
         self.assertEqual((st, len(self.verbs)), (403, 2))
 
 
+    async def test_older_than_boot_is_stale_and_boot_detect_runs_once(self):
+        with open(self.file, "w") as f:
+            f.write(DETECTED)
+        self.boot = 1764320000 + 1000   # the file is from before this boot
+        j = (await jcall(self.port, "GET", "/api/io/cap"))[1]
+        self.assertEqual((j["stale"], j["cap"]["name"]), (True, "Sub-GHz CC1101 + NFC"))
+        self.busy = True   # a Sub-GHz tool has the radio: no detect, however long we wait
+        self.app.loop = asyncio.get_running_loop()
+        self.card.start()
+        await asyncio.sleep(0.15)
+        self.assertEqual(self.verbs, [])
+        self.busy = False
+        await asyncio.sleep(0.15)
+        self.assertEqual(self.verbs, ["cap-detect"])
+        self.assertTrue(os.path.exists(self.marker))
+        self.card.start()   # a second start in the same boot
+        await asyncio.sleep(0.1)
+        self.assertEqual(self.verbs, ["cap-detect"])
+        self.boot = 1764320000 - 100   # the fresh result is this boot's
+        self.assertFalse((await jcall(self.port, "GET", "/api/io/cap"))[1]["stale"])
+
+    async def test_boot_detect_failure_is_not_retried(self):
+        self.answer = (1, "refused")
+        self.app.loop = asyncio.get_running_loop()
+        self.card.start()
+        await asyncio.sleep(0.15)
+        self.assertEqual(self.verbs, ["cap-detect"])
+
+
 class HelperVerbs(unittest.TestCase):
     def setUp(self):
         self.t = tempfile.TemporaryDirectory()
@@ -113,7 +145,7 @@ class HelperVerbs(unittest.TestCase):
         self.log = os.path.join(b, "log")
         self.probe = os.path.join(b, "probe")
         with open(self.probe, "w") as f:   # what the probe saw of the 5 V goes into the file too
-            f.write('#!/bin/sh\necho "name=CC1101 sub-GHz + NFC"\necho "time=1"\necho "power=$(cat %s)"\n' % self.led)
+            f.write('#!/bin/sh\necho "name=Sub-GHz CC1101 + NFC"\necho "time=1"\necho "power=$(cat %s)"\n' % self.led)
         self.pinctrl = os.path.join(b, "pinctrl")
         with open(self.pinctrl, "w") as f:
             f.write('#!/bin/sh\necho "$*" >>%s\n[ "$1" = get ] && echo " 14: a5    -- | hi // GPIO14 = TXD1"\nexit 0\n' % self.log)
@@ -139,7 +171,7 @@ class HelperVerbs(unittest.TestCase):
         self.assertIn("power=1", out)   # on while probing
         self.assertEqual(self.led_now(), "0")   # and back off
         cap = os.path.join(self.capdir, "cap")
-        self.assertEqual(rd(cap), "name=CC1101 sub-GHz + NFC\ntime=1\npower=1\n")
+        self.assertEqual(rd(cap), "name=Sub-GHz CC1101 + NFC\ntime=1\npower=1\n")
         self.assertEqual(os.stat(cap).st_mode & 0o777, 0o644)
         with open(self.led, "w") as f:
             f.write("1\n")

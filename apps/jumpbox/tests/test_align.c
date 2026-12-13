@@ -123,7 +123,7 @@ static void test_view_keys(void)
     app_key(&a, KEY_CHAR, 'b');
     CHECK(got_has("align beep 1\n") && a.align.beep == 1);
     app_key(&a, KEY_CHAR, '2');   /* the view takes every key: no tab change */
-    CHECK(a.tab == TAB_STATUS && a.align.screen);
+    CHECK(a.tab == TAB_CONN && a.align.screen);
     app_key(&a, KEY_OK, 0);
     CHECK(got_has("align stop\n") && !a.align.on);
     ui_draw(&a);

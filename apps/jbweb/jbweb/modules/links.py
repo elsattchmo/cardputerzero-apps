@@ -22,7 +22,7 @@ from .. import snmp as S
 from ..align import Align, tone_hz
 from ..ctl import CtlDown
 from ..http import Response
-from . import ActionError, Module, Setting, addon
+from . import ActionError, BadReply, Module, Setting, addon
 
 try:   # the jbweb-private add-on's half of Links (absent, hidden, or of another version: Links is without it)
     _addon = addon()
@@ -147,7 +147,7 @@ def freq_mhz(v):
 class Links(Addon, Module):
     id, title = "links", "Links"
     settings = {"align_hz": Setting("int", 5, 2, 10, label="Alignment polls per second"), **Addon.settings}
-    quiet = ("creds_get", "detect", "radio_info", "align_get", "align_beep", "cc_preview", "test_radio") + Addon.quiet
+    quiet = ("creds_get", "detect", "radio_info", "align_get", "align_beep", "cc_preview", "test_radio", "linklocal") + Addon.quiet
 
     def __init__(self, snmp_factory=None, clock=time.time, paths=None, **addon):
         super().__init__()
@@ -664,7 +664,18 @@ class Links(Addon, Module):
             ip, cred = cred_ip(body)
             return self.cc_preview(ip, cred, self._cc(body))
 
-        return {"creds_get": lambda body: self.public_creds(), "test_radio": test_radio,
+        def linklocal(body):   # {"set": "on"|"off"} or nothing (status): jumpboxd answers "<on|off> <seconds left>"
+            v = body.get("set", "status")
+            if v not in ("on", "off", "status"):
+                raise ValueError("set: on or off")
+            w = self.ctl("linklocal " + v).split()
+            if v != "status":   # quiet (the page polls the status): log the switch itself
+                self.hub.log("action", "Links: link-local 169.254.1.250 on eth0 " + v)
+            if len(w) < 2 or w[0] not in ("on", "off") or not w[1].isdigit():
+                raise BadReply(" ".join(w)[:60])
+            return {"on": w[0] == "on", "left_s": int(w[1])}
+
+        return {"creds_get": lambda body: self.public_creds(), "test_radio": test_radio, "linklocal": linklocal,
                 "detect": detect, "radio_info": radio_info,
                 "align_start": align_start, "align_stop": align_stop, "align_get": align_get, "align_beep": align_beep,
                 "cc_preview": cc_preview, **self.cn_actions()}

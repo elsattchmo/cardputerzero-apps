@@ -259,7 +259,7 @@
       "LastSeen": "0001-01-01T00:00:00Z",
       "LastHandshake": "0001-01-01T00:00:00Z",
       "Online": true,
-      "ExitNode": false,
+      "ExitNode": true,
       "ExitNodeOption": true,
       "Active": false,
       "PeerAPIURL": [

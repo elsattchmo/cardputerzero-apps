@@ -1,5 +1,6 @@
 import asyncio
 import os
+import re
 import subprocess
 import tempfile
 import time
@@ -203,6 +204,21 @@ class SystemTest(SysBase):
         j = (await jcall(self.port, "POST", "/api/scripts/run", {"verb": "reboot", "confirm": True}))[1]
         self.assertEqual(self.runs, [["/usr/bin/systemctl", "start", "--no-block", "jbweb-script@reboot.service"]])
         self.assertTrue(j["ok"])
+
+    def test_poweroff_is_a_helper_verb_not_a_page_script(self):
+        self.helper["poweroff"] = (0, "")
+        self.runs.clear()
+        self.assertEqual(self.sys._root_verb("poweroff"), (0, "Powering off."))
+        self.assertEqual(self.runs, [["/usr/bin/systemctl", "start", "--no-block", "jbweb-script@poweroff.service"]])
+        self.assertNotIn("poweroff", SCRIPTS)   # power.py's critical battery only
+        pk = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "packaging")
+        with open(os.path.join(pk, "50-jbweb.rules")) as fh:
+            group = re.search(r"/\^jbweb-script@\((.*)\)\\\.service\$/", fh.read()).group(1)
+        self.assertIn("poweroff", group.split("|"))   # a whole alternative of the anchored verb group
+        with open(os.path.join(pk, "jbweb-script")) as fh:
+            sh = fh.read()
+        self.assertRegex(sh, r"(?m)^    hdmi-on \|.*\| poweroff \|.*\) ;;$")              # accepted verb
+        self.assertRegex(sh, r'(?m)^        poweroff\) echo "powering off"; "\$SYSTEMCTL" poweroff ;;')  # its branch
 
     async def test_restart_jbweb_exits_75_after_answering(self):
         st, j = await jcall(self.port, "POST", "/api/scripts/run", {"verb": "restart-jbweb", "confirm": True})

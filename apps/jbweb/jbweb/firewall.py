@@ -27,7 +27,7 @@ import subprocess
 import time
 
 from . import fwstatus
-from .auth import client_ip
+from .auth import client_ip, via_serve
 from .ctl import CtlDown
 from .http import Response
 from .modules import Hub
@@ -39,8 +39,8 @@ _UPLOAD = re.compile(r"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) upload (\S+) \((\d+) byt
 LEASES = ("/var/lib/NetworkManager/dnsmasq-ap0.leases", "/run/jbweb-btd/pan.leases")   # hotspot, Bluetooth PAN
 # zone -> interface patterns when no fw status has been read yet (jumpbox's guard.c fw_zones)
 PATTERNS = {"wifi": ["wlan0"], "eth": ["eth0", "eth0.*"], "hotspot": ["ap0"], "tailscale": ["tailscale0"],
-            "bluetooth": ["pan0", "bnep*"]}
-ZONE_IDS = ("wifi", "eth", "hotspot", "tailscale", "bluetooth", "other")
+            "bluetooth": ["pan0"], "phone": ["bnep*"]}
+ZONE_IDS = ("wifi", "eth", "hotspot", "tailscale", "bluetooth", "phone", "other")
 
 
 def connection_of(local, client, ips, patterns=PATTERNS, forwarded=False):
@@ -260,9 +260,7 @@ class Firewall:
 
     def connection(self, req):
         """connection_of() for this request."""
-        peer = req.peer[0] if req.peer else ""
-        fwd = peer in ("127.0.0.1", "::1") and bool(req.headers.get("x-forwarded-for", "").strip())
-        return connection_of(getattr(req, "local", None), client_ip(req), self.ips(), self.patterns, fwd)
+        return connection_of(getattr(req, "local", None), client_ip(req), self.ips(), self.patterns, via_serve(req))
 
     def names(self):
         """{ip: hostname} from the hotspot and Bluetooth DHCP leases, by IP or (through the neighbour table) by MAC."""

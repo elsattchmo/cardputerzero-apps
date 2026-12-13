@@ -15,21 +15,85 @@ typedef enum { CTL_ON, CTL_OFF, CTL_AP, CTL_ROUTING, CTL_STATUS, CTL_SET, CTL_GE
                CTL_FW_STATUS, CTL_FW_OPEN, CTL_FW_CLOSE, CTL_FW_FTP_TS, CTL_FW_CONFIRM, CTL_FW_UNBAN,
                CTL_FW_ALLOW, CTL_FW_UNALLOW, CTL_FW_SWITCH, CTL_FW_SAFE,
                CTL_LINKLOCAL,
+               CTL_TS_LOGIN, CTL_TS_LOGOUT, CTL_TS_EXIT, CTL_TS_OFFER_EXIT, CTL_TS_ACCEPT_ROUTES, CTL_TS_ACCEPT_DNS,
+               CTL_TS_SERVE, CTL_TS_HOSTNAME, CTL_TS_PING, CTL_TS_INFO,
+               CTL_UPLINK, CTL_UPLINK_ORDER, CTL_UPLINK_TRY, CTL_IDLE, CTL_BUSY,
+               CTL_PHONE_HS, CTL_PHONE_BT, CTL_PHONE_FORGET, CTL_WIFI_READ, CTL_RADIO,
+               CTL_WIFI_ORDER, CTL_WIFI_AUTO, CTL_AUTOJOIN, CTL_BT_PREF,
                CTL_INVALID } ctl_verb_t;   /* LINKLOCAL: num 1 on, 0 off, 2 status */   /* CTL_FW_ALLOW: onoff 1 = deny, arg2 the spec; UNALLOW: num the id;
                                               SWITCH: num the switch (fwswitch.h index), onoff; SAFE: num minutes */   /* CTL_INVALID: set on every parse failure */
 
 /* The Wi-Fi, Tailscale and Ports commands take and reply with words (ctl_word): SSIDs may hold spaces.
- *   wifi                      OK <state> <ssid> <signal> <step> <to> <via> <note> [<name> <via> <signal> <age>]...
+ *   wifi                      OK <state> <ssid> <signal> <step> <to> <via> <note> [<name> <via> <signal> <age> <prio> <auto>]...
  *                             state off|connecting|up|failed; signal 0-100, -1 not in range; step idle|via|ts|target|back;
- *                             age: seconds since last used, -1 never
+ *                             age: seconds since last used, -1 never; prio, auto: NetworkManager's autoconnect-priority and
+ *                             autoconnect (0|1) as read
  *   wifi scan                 OK [<ssid> <signal> <secure 0|1>]...   in range, not saved (rescans at most every 20 s)
+ *   wifi read                 OK 0|1: the saved profiles have been read from NetworkManager since jumpboxd started
+ *                             (sticky; until then the wifi list is empty for want of knowing, not because none is saved)
  *   wifi connect|forget <ssid>, wifi add <ssid> [<psk>], wifi via <ssid> <via>|-
+ *   wifi order <ssid>...|-    the preferred order, top first (1-16 saved networks): stored as their uuids (wifi_order), each
+ *                             gets connection.autoconnect-priority 10 x (n - position), top highest; the phone hotspot's
+ *                             SSID is dropped (Uplink order places it); "-" clears it (no priority written). ERR no saved
+ *                             network <ssid>: nothing stored
+ *   wifi auto <ssid> 0|1      the network's connection.autoconnect (Auto-join). ERR joins through <via>: connect by hand
+ *   autojoin                  OK <wifi> <wifi_name> <bt> <bt_name>: what auto-join is doing. wifi off|no-order|radio-off|
+ *                             idle|joining|waiting, bt off|radio-off|idle|joining|waiting; the name: the network or phone
+ *                             it joins or waits for ("" none). waiting: one is there, the link is in use. Auto-join
+ *                             (wifi_autojoin): every autofind_every s, JumpBox on or off, from the network wlan0 is on to
+ *                             the highest-ranked one above it in wifi_order that is in NetworkManager's scan list,
+ *                             autoconnect, without a via and not failed in the last 600 s; under the idle rule unless
+ *                             autofind_preempt. A failed join goes back to the network before
  *   ts                        OK <state> <addr> <tailnet> <login_url> <err> [<name> <online 0|1> <addr>]...   (state Reachable: see README)
  *                             state Running|Starting|NeedsLogin|Stopped|NoState|failed|missing
  *   ts up|down
+ *   ts login                  `tailscale login`; OK at once, the URL then shows in ts / ts info (status AuthURL)
+ *   ts logout
+ *   ts exit <peer>|off        use <peer> as the exit node with LAN access kept (--exit-node-allow-lan-access: the
+ *                             hotspot and the LAN stay reachable); a name is resolved to its 100.x address from the last
+ *                             status (ERR no such peer); ERR <name> is offline for a peer status lists offline. off: none
+ *   ts offer-exit|accept-routes|accept-dns on|off   (also 1|0)
+ *   ts hostname <name>        [a-z0-9-], 1-63, no '-' at either end; uppercase folded to lowercase
+ *   ts serve on|off           jbweb (port 8780) over Tailscale HTTPS; on answers at once
+ *     These run one at a time (else ERR busy: wait). up, down, login and serve on answer OK at once; the rest wait for
+ *     tailscale's exit (up to 10 s) and reply OK or ERR <its last line>; a later failure shows in ts info's err (a
+ *     link tailscale waited on, such as Serve's "enable" page, rather than "did not finish"). login and up may run
+ *     300 s, the rest 15 s. down and logout end a running action nobody waits for (a login, a serve on) instead of
+ *     answering busy.
+ *     <peer>: an IPv4 address in 100.64.0.0/10, or a name [A-Za-z0-9][A-Za-z0-9._-]{0,62}
+ *   ts ping <peer>            OK <ms> <direct|relay> <via>   via: ip:port (direct) or the DERP region; within 5 s, so ctl
+ *                             clients use a per-call timeout of 6 s or more
+ *   ts info                   OK <hostname> <exit_node|-> <offer_exit 0|1|-> <accept_routes 0|1|-> <accept_dns 0|1|->
+ *                             <serve 0|1> <err|-> <dns_name|-> [<peer_name> <addr> <online 0|1> <exit_capable 0|1>]...
+ *                             "-" for the three: unknown (the prefs could not be read; err says why). dns_name: this
+ *                             device's MagicDNS name (cp0.tail-example.ts.net). Peers as in ts, with whole names (ts
+ *                             cuts them to 23 characters; a name given back matches whole), then every other
+ *                             exit-capable peer, 16 in all
  *   ports                     OK [<port> <st> <summary>]...   port by jb_port_names, st 0-3 (absent ports left out)
  *   port <name>               OK [<line>]...                  the detail view
  *   grove scan                starts an I2C scan (Grove in I2C mode only); "port grove" shows what answered
+ *   uplink                    OK <current|none> <order> <in_range,...|-> <stay|switch:<kind>> <reason>
+ *                             the uplink checker's view: the kind in use, uplink_order, the kinds that could be used
+ *                             now, what it would do at its next look and why (the rest of the line: "on the best in
+ *                             range", "nothing in range", "auto-find off", "stayed: <what> in use", "no uplink",
+ *                             "idle", "in use, preempt on"). Kinds: ethernet, wifi, phone-hotspot, phone-bt
+ *   uplink order <list>       saved as `set uplink_order` (normalised: unknown ids and duplicates dropped, empty = the
+ *                             default; "-" resets it). OK <order as saved>. NetworkManager's autoconnect-priority follows
+ *   uplink try <kind>         connect it now, the checker's own join path (wifi: the strongest saved network in range;
+ *                             phone-hotspot: the phone_hotspot profile; phone-bt: `connection up` of jumpbox-phone-bt).
+ *                             OK once started (wifi shows the outcome); ethernet: OK if it is usable, else ERR
+ *   phone hotspot <ssid> [<psk>]   the phone's hotspot as NetworkManager profile jumpbox-phone-hs (created with a uuid
+ *                             jumpboxd chooses, or the saved one changed), autoconnect yes; its uuid becomes
+ *                             phone_hotspot. SSID 1-32 bytes; psk 8-63 printable ASCII, none or "" an open network
+ *   phone bt <mac>            the phone's Bluetooth tethering: jumpbox-phone-bt (bt-type panu, bluetooth.bdaddr),
+ *                             added or changed; the MAC (lowercased) becomes phone_bt
+ *   bt pref <mac:0|1>...|-    the preferred phones, top first (1-8 entries, mac:auto): bt_pref, arg2 the normalised comma list
+ *                             ("" for -). Reply OK
+ *   phone forget hotspot|bt   deletes that profile and clears the setting at once. Each: OK once nmcli is started (a
+ *                             failure shows in the wifi note); hotspot and bt store their setting only once nmcli
+ *                             succeeded. ERR busy: wait also until the saved profiles were read once (asked for now)
+ *   idle                      OK idle | OK busy <what>   what: ssh|usbip|clients|shell|screen|files|page, the first in use
+ *   busy <what> <secs>        jbweb: <what> (shell|screen|files|page) is in use for 1-120 s more; sent again while it lasts
  *   linklocal on|off|status   cp0's temporary 169.254.1.250/16 on eth0 (a factory Cambium SM is 169.254.1.1): on adds
  *                             or renews it for 30 min (the kernel's valid_lft drops it after, nothing is saved), off
  *                             removes it. OK <on|off> <secs left>
@@ -65,7 +129,8 @@ typedef enum { CTL_ON, CTL_OFF, CTL_AP, CTL_ROUTING, CTL_STATUS, CTL_SET, CTL_GE
  *     ftp=<secs>              left on the FTP window, 0 closed
  *     ftp_tailscale=0|1 usbip=0|1
  *     zones=<zone>/<if>[+<if>]...           wifi/wlan0,eth/eth0+eth0.*,hotspot/ap0,tailscale/tailscale0,
- *                             bluetooth/pan0+bnep* and other with interface "*" (any interface not listed)
+ *                             bluetooth/pan0,phone/bnep* and other with interface "*" (any interface not listed).
+ *                             While wlan0 is joined to the phone's hotspot: wifi/- (none) and phone/bnep*+wlan0
  *     rules=<zone>/<svc>/<proto>/<ports>/<state>/<secs>   the allow matrix in order; state open|closed|limited|timed,
  *                             secs left when timed else 0. Anything not listed is dropped (new connections). ports:
  *                             "22", "50000-50009", or tailscaled's ports joined by '+' ("41641+51136")
@@ -82,14 +147,17 @@ typedef enum { CTL_ON, CTL_OFF, CTL_AP, CTL_ROUTING, CTL_STATUS, CTL_SET, CTL_GE
  *     blocked=<zone>/<proto>/<src>/<dport>/<count>/<first age>/<last age>   logged drops grouped, most recent first (24) */
 typedef struct {
     ctl_verb_t verb;
-    char arg1[64];    /* key, profile name or SSID; CTL_REACH: the profile to go via, "" = the uplink;
+    char arg1[64];    /* key, profile name or SSID (CTL_PHONE_HS too); CTL_PHONE_BT: the MAC; CTL_PHONE_FORGET: hotspot|bt;
+                         CTL_UPLINK_TRY: the kind; CTL_RADIO: wifi|bt; CTL_WIFI_AUTO: the SSID; CTL_BUSY: what; CTL_REACH: the profile to go via, "" = the uplink;
+                         CTL_TS_EXIT/PING: the peer (EXIT "" = off); CTL_TS_HOSTNAME: the name, lowercase;
                          CTL_FW_OPEN/CLOSE: "ftp" or "usbip" */
-    char arg2[256];   /* set value, the profiles.conf line of "profile add" (verbatim), CTL_REACH's IPv4 address,
-                         CTL_WIFI_ADD's psk ("" open), CTL_WIFI_VIA's via SSID ("" none) */
-    int onoff;        /* CTL_AP / CTL_ROUTING: 1 on, 0 off. CTL_REACH: 1 trace, 0 ping. CTL_FW_FTP_TS: 1/0 */
-    int num;          /* CTL_REACH_GET: id. CTL_EXPORT: byte offset. CTL_FW_OPEN: minutes (ftp) */
+    char arg2[256];   /* set value, CTL_UPLINK_ORDER's list, the profiles.conf line of "profile add" (verbatim), CTL_REACH's IPv4 address,
+                         CTL_WIFI_ADD's and CTL_PHONE_HS's psk ("" open), CTL_WIFI_VIA's via SSID ("" none) */
+    int onoff;        /* CTL_AP / CTL_ROUTING / CTL_RADIO: 1 on, 0 off. CTL_REACH: 1 trace, 0 ping. CTL_FW_FTP_TS: 1/0 */
+    int num;          /* CTL_WIFI_AUTO: 1|0. CTL_BUSY: secs. CTL_REACH_GET: id. CTL_EXPORT: byte offset. CTL_FW_OPEN: minutes (ftp) */
     char data[CTL_IMPORT_CHUNK_B64 + 1];   /* CTL_IMPORT_CHUNK: base64 (charset and length checked) */
     char via[80];     /* CTL_FW_ALLOW/UNALLOW/SWITCH: "<zone> <port> <addr>" or "" */
+    char list[CTL_MAX_LINE];   /* CTL_WIFI_ORDER: the SSID words verbatim (checked: 1-16), or "-" */
     int try_;         /* ... with "try" */
 } ctl_cmd_t;
 

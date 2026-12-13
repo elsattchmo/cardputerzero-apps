@@ -94,8 +94,8 @@ test("home renders the hotspot, live strip, tools with badges and recent from fa
   assert.equal(text(p.doc.getElementById("battery")), "82%");
   assert.equal(text(p.doc.getElementById("ver")), "jbweb 0.3.0");
   const t = text(page);
-  assert.match(t, /On · 3 clients/);
-  assert.match(t, /Wi-Fi: sharing its internet · channel 6/);
+  assert.match(t, /HotspotOn · 3JumpBox-B1B8/);   // Home's Connections card
+  assert.match(t, /OutWi-Fi Site Wi-Fi → internet ok/);
   assert.match(t, /Web shell open · 1 session/);
   assert.match(t, /Camera and Intercom are idle: nothing streams until you start it\./);
   assert.match(t, /Web shell opened from 100\.64\.0\.4/);
@@ -110,21 +110,25 @@ test("home renders the hotspot, live strip, tools with badges and recent from fa
   assert.equal(nav.find((e) => e.getAttribute("aria-current")).textContent, "Home");
 });
 
-test("home: Turn off posts, shows busy, toasts, and re-reads the status", async () => {
+test("home: Turn off asks (clients on it), posts, shows busy, toasts, and re-reads the status", async () => {
   let off = 0;
   const routes = base({ "POST /api/m/jumpbox/off": () => { off++; routes["/api/status"] = Object.assign({}, STATUS, { ap: 0, routing: 0 }); return { ok: true }; } });
   const p = boot({ routes });
   await settle();
   const page = p.doc.getElementById("page");
-  const b = byText(page, "button", "Turn off");
-  await b.click();
+  const b = byText(page, "button", "Turn hotspot off");
+  b.click();
+  await settle();
+  const d = p.doc.body.find((e) => e.tagName === "DIALOG" && e.open);
+  assert.match(text(d), /Turn the hotspot off\? 3 clients are on it\./);
+  await byText(d, "button", "Turn off").click();
   await settle();
   assert.equal(off, 1);
   const post = p.calls.find((c) => c.path === "/api/m/jumpbox/off");
   assert.equal(post.opts.headers["X-JBW-CSRF"], "tok");
   assert.equal(text(p.doc.getElementById("toasts")), "Hotspot off");
   assert.match(text(page), /Off/);
-  assert.ok(byText(page, "button", "Turn on"));
+  assert.ok(byText(page, "button", "Turn hotspot on"));
 });
 
 test("a module page uses the kit: reach runs with a busy button and shows the output", async () => {
@@ -362,4 +366,160 @@ test("edition: the version reads '<v> private' in the header and System's apps w
     assert.ok(t.includes("jbweb" + want), edition + ": " + t.slice(0, 300));   // the name cell, then the version cell
     assert.ok(t.includes("JumpBox0.3.1"), t.slice(0, 300));
   }
+});
+
+test("menu: Log out posts /api/logout, stops the open page and shows the login form", async () => {
+  let out = false, posted = null;
+  const p = boot({ routes: base({ "/api/status": () => (out ? { status: 401, body: { err: "login" } } : STATUS),
+    "POST /api/logout": (b) => { posted = b; out = true; return { ok: true }; } }) });
+  await settle();
+  let stopped = false;
+  p.jbw.page("x", () => () => { stopped = true; });
+  await p.go("#m/x");
+  await p.doc.getElementById("menu").click();
+  const sheet = p.doc.body.find((e) => e.tagName === "DIALOG" && e.open);
+  const items = sheet.all((e) => e.attributes && /\bli\b/.test(e.attributes.class || ""));
+  assert.match(text(items[items.length - 1]), /^Log out/);
+  await items[items.length - 1].click();
+  await settle();
+  const csrf = p.calls.find((c) => c.path === "/api/logout").opts.headers["X-JBW-CSRF"];
+  assert.deepEqual([posted, csrf, stopped], [{}, "tok", true]);
+  assert.equal(p.doc.getElementById("login").hidden, false);
+  assert.equal(p.doc.getElementById("page").hidden, true);
+});
+
+// ---- Power page: Low-power mode and the CYD sleep rows (Task 8) ----
+const CRIT = { values: { crit_enabled: true, crit_pct: "3" }, defs: {
+  crit_enabled: { type: "bool", label: "Shut down when the battery is critical" }, crit_pct: { type: "choice", choices: ["2", "3", "5"], label: "Shut down at, %" } } };
+async function powerPage(cyd, battery = null, critical = CRIT) {
+  const posts = [];
+  const mods = [{ id: "shell", title: "Shell", heavy: false, enabled: true }, { id: "cyd", title: "CYD", heavy: false, enabled: cyd }];
+  const p = boot({ scripts: ["power.js", "devctl.js"], routes: base({
+    "/api/power": { battery, critical, saver: { values: {}, active: false, defs: {} }, dials: null, dials_err: "x", dial_defs: {}, modules: mods },
+    "POST /api/power/settings": (b) => { posts.push(["power", b]); return { ok: true }; },
+    "/api/devctl": { lowpower: false },
+    "POST /api/m/cyd/settings": { ok: true, values: { sleep_after: "60", battery_sleep_after: "30" }, schema: {
+      sleep_after: { type: "choice", choices: ["0", "30", "60"], names: ["Never", "30 s", "1 min"], label: "x" },
+      battery_sleep_after: { type: "choice", choices: ["0", "30", "60"], names: ["Never", "30 s", "1 min"], label: "y" } } },
+    "POST /api/m/cyd/set": (b) => { posts.push(["cyd", b]); return { ok: true }; },
+    "POST /api/devctl/lowpower": (b) => { posts.push(["lp", b]); return { ok: true }; } }) });
+  await settle();
+  await p.go("#power");
+  await settle();
+  return { p, posts, page: p.doc.getElementById("page") };
+}
+const rowSel = (page, label) => { const l = page.find((e) => e.tagName === "LABEL" && text(e).startsWith(label)); return l && page.find((e) => e.id === l.attributes.for); };
+
+test("Power page: Low-power mode asks first; the CYD sleep rows save the key and value", async () => {
+  const { p, posts, page } = await powerPage(true);
+  const lp = rowSel(page, "Low-power mode");
+  lp.checked = true;
+  lp.dispatch("change");
+  await settle();
+  const dlg = p.doc.body.find((e) => e.tagName === "DIALOG" && e.open);
+  assert.match(text(dlg), /Start low-power mode\?/);
+  await byText(dlg, "button", "Start").click();
+  await settle();
+  assert.deepEqual(posts, [["lp", { on: true }]]);
+  assert.ok(rowSel(page, "CYD sleep (plugged in)"));
+  const bat = rowSel(page, "CYD sleep on battery");
+  assert.equal(bat.value, "30");
+  bat.value = "60";
+  await bat.dispatch("change");
+  await settle();
+  assert.deepEqual(posts[1], ["cyd", { key: "battery_sleep_after", value: "60" }]);
+});
+
+test("Power page: no CYD rows while the CYD module is off", async () => {
+  const { page, p } = await powerPage(false);
+  assert.ok(rowSel(page, "Low-power mode"));
+  assert.equal(rowSel(page, "CYD sleep (plugged in)"), undefined);
+  assert.ok(!p.calls.some((c) => c.path === "/api/m/cyd/settings"));
+});
+
+test("Power page: critical-battery setting saves; the shut-down line shows only when armed and close", async () => {
+  const bat = (pct, discharging = true) => ({ pct, discharging, current_ma: -300, runtime: { kind: "unknown" } });
+  let { page, posts } = await powerPage(false, bat(5));
+  const warn = (pg) => pg.find((e) => e.tagName === "P" && /will shut down at/.test(text(e)));
+  assert.equal(text(warn(page)), "cp0 will shut down at 3% battery. Plug in the charger to keep it on.");
+  assert.equal(rowSel(page, "Shut down when the battery is critical").checked, true);
+  const sel = rowSel(page, "Shut down at, %");
+  sel.value = "5";
+  await sel.dispatch("change");
+  await settle();
+  assert.deepEqual(posts, [["power", { crit_pct: "5" }]]);
+  assert.equal(warn((await powerPage(false, bat(6))).page), undefined);          // more than 2 % above
+  assert.equal(warn((await powerPage(false, bat(4, false))).page), undefined);   // charging
+  assert.equal(warn((await powerPage(false, bat(3), { values: { crit_enabled: false, crit_pct: "3" }, defs: CRIT.defs })).page), undefined);
+});
+
+// custom bottom tabs: Home first, More last, up to three of the user's choice between (store key ui.tabs)
+const navOf = (p) => p.doc.getElementById("nav").all((e) => e.tagName === "A").map(text);
+const tabsRoutes = (tabs, mods = MODS, posts = []) => base({ "/api/modules": mods, "/api/ui/tabs": () => ({ tabs: tabs.v }),
+  "POST /api/ui/tabs": (b) => { posts.push(b); tabs.v = b.tabs; return { ok: true }; } });
+
+test("custom tabs: unset keeps today's bar; a saved list goes between Home and More; hidden or surplus ids drop", async () => {
+  const tabs = { v: null };
+  let p = boot({ routes: tabsRoutes(tabs) });
+  await settle();
+  assert.deepEqual(navOf(p), ["Home", "OnSite", "Links", "More"]);
+  tabs.v = ["bluetooth", "jumpbox"];
+  p = boot({ routes: tabsRoutes(tabs) });
+  await settle();
+  assert.deepEqual(navOf(p), ["Home", "Bluetooth", "JumpBox", "More"]);
+  tabs.v = ["jumpbox", "screen", "bluetooth"];   // Screen is off: gone
+  p = boot({ routes: tabsRoutes(tabs) });
+  await settle();
+  assert.deepEqual(navOf(p), ["Home", "JumpBox", "Bluetooth", "More"]);
+  tabs.v = ["links", "onsite", "shell", "jumpbox", "bluetooth"];   // written directly: only three show
+  p = boot({ routes: tabsRoutes(tabs) });
+  await settle();
+  assert.deepEqual(navOf(p), ["Home", "Links", "OnSite", "Shell", "More"]);
+});
+
+test("custom tabs: the Tabs sheet refuses a 4th switch, Save posts the order with Up applied, Reset posts null", async () => {
+  const tabs = { v: null }, posts = [];
+  const p = boot({ routes: tabsRoutes(tabs, MODS, posts) });
+  await settle();
+  const dlg = () => p.doc.body.all((e) => e.tagName === "DIALOG").find((d) => d.getAttribute("aria-label") === "Tabs");
+  const openTabs = async () => {
+    await p.doc.getElementById("menu").click();
+    await p.doc.body.find((e) => e.tagName === "DIALOG").find((e) => /^TabsChoose/.test(text(e)) && e.listeners.click).click();
+  };
+  await openTabs();
+  assert.ok(dlg());
+  const row = (label) => dlg().find((e) => e.className === "row" && text(e).startsWith(label));
+  const sw = (label) => row(label).find((e) => e.tagName === "INPUT");
+  assert.deepEqual([sw("OnSite").checked, sw("Links").checked, sw("JumpBox").checked], [true, true, false]);
+  sw("JumpBox").checked = true; await sw("JumpBox").dispatch("change");   // the third: fine
+  assert.equal(sw("JumpBox").checked, true);
+  sw("Bluetooth").checked = true; await sw("Bluetooth").dispatch("change");   // the fourth: refused
+  assert.equal(sw("Bluetooth").checked, false);
+  assert.match(text(p.doc.getElementById("toasts")), /Five tabs fit a phone: turn one off first/);
+  await byText(row("Links"), "button", "Up").click();   // Links above OnSite
+  await byText(dlg(), "button", "Save").click();
+  await settle();
+  assert.deepEqual(posts, [{ tabs: ["links", "onsite", "jumpbox"] }]);
+  assert.deepEqual(navOf(p), ["Home", "Links", "OnSite", "JumpBox", "More"]);
+  await openTabs();
+  await byText(dlg(), "button", "Reset").click();
+  await settle();
+  assert.deepEqual(posts[1], { tabs: null });
+  assert.deepEqual(navOf(p), ["Home", "OnSite", "Links", "More"]);
+});
+
+test("custom tabs: a stale stored id (module off) is not counted by the sheet and Save drops it; duplicates show once", async () => {
+  const tabs = { v: ["screen", "links", "links", "jumpbox"] }, posts = [];   // Screen is off
+  const p = boot({ routes: tabsRoutes(tabs, MODS, posts) });
+  await settle();
+  assert.deepEqual(navOf(p), ["Home", "Links", "JumpBox", "More"]);
+  await p.doc.getElementById("menu").click();
+  await p.doc.body.find((e) => e.tagName === "DIALOG").find((e) => /^TabsChoose/.test(text(e)) && e.listeners.click).click();
+  const dlg = p.doc.body.all((e) => e.tagName === "DIALOG").find((d) => d.getAttribute("aria-label") === "Tabs");
+  const sw = (l) => dlg.find((e) => e.className === "row" && text(e).startsWith(l)).find((e) => e.tagName === "INPUT");
+  sw("OnSite").checked = true; await sw("OnSite").dispatch("change");   // the third: allowed, Screen does not count
+  assert.equal(sw("OnSite").checked, true);
+  await byText(dlg, "button", "Save").click();
+  await settle();
+  assert.deepEqual(posts, [{ tabs: ["links", "jumpbox", "onsite"] }]);
 });

@@ -1,0 +1,170 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 760" font-family="Segoe UI,Helvetica,Arial,sans-serif" font-size="13">
+<rect width="1000" height="760" fill="#fff"/>
+<text x="24" y="34" font-size="22" font-weight="700">GUITION JC4880P443 (ESP32-P4 + C6, 4.3" 480x800) pinout</text>
+<text x="24" y="56" fill="#666">From Guition's schematic (JP4880P443 V1.0). Connector placement on the board is not shown: check the silkscreen.</text>
+<text x="220" y="96" font-size="16" font-weight="700">JP1 expansion header (2x13, 2.54 mm)</text>
+<rect x="250" y="110" width="70" height="348" rx="6" fill="#222"/>
+<circle cx="270" cy="128" r="8" fill="#d4af37" stroke="#fff" stroke-width="2"/>
+<text x="270" y="132" font-size="9" text-anchor="middle" fill="#000">1</text>
+<line x1="242" y1="128" x2="260" y2="128" stroke="#d9534f" stroke-width="2"/>
+<rect x="80" y="118" width="160" height="20" rx="4" fill="#d9534f"/><text x="160" y="132" text-anchor="middle" fill="#fff">3V3</text>
+<circle cx="300" cy="128" r="8" fill="#d4af37" stroke="#fff" stroke-width="0"/>
+<text x="300" y="132" font-size="9" text-anchor="middle" fill="#000">2</text>
+<line x1="310" y1="128" x2="328" y2="128" stroke="#d9534f" stroke-width="2"/>
+<rect x="330" y="118" width="160" height="20" rx="4" fill="#d9534f"/><text x="410" y="132" text-anchor="middle" fill="#fff">5V</text>
+<circle cx="270" cy="154" r="8" fill="#d4af37" stroke="#fff" stroke-width="0"/>
+<text x="270" y="158" font-size="9" text-anchor="middle" fill="#000">3</text>
+<line x1="242" y1="154" x2="260" y2="154" stroke="#d9534f" stroke-width="2"/>
+<rect x="80" y="144" width="160" height="20" rx="4" fill="#d9534f"/><text x="160" y="158" text-anchor="middle" fill="#fff">3V3</text>
+<circle cx="300" cy="154" r="8" fill="#d4af37" stroke="#fff" stroke-width="0"/>
+<text x="300" y="158" font-size="9" text-anchor="middle" fill="#000">4</text>
+<line x1="310" y1="154" x2="328" y2="154" stroke="#d9534f" stroke-width="2"/>
+<rect x="330" y="144" width="160" height="20" rx="4" fill="#d9534f"/><text x="410" y="158" text-anchor="middle" fill="#fff">5V</text>
+<circle cx="270" cy="180" r="8" fill="#d4af37" stroke="#fff" stroke-width="0"/>
+<text x="270" y="184" font-size="9" text-anchor="middle" fill="#000">5</text>
+<line x1="242" y1="180" x2="260" y2="180" stroke="#444" stroke-width="2"/>
+<rect x="80" y="170" width="160" height="20" rx="4" fill="#444"/><text x="160" y="184" text-anchor="middle" fill="#fff">GND</text>
+<circle cx="300" cy="180" r="8" fill="#d4af37" stroke="#fff" stroke-width="0"/>
+<text x="300" y="184" font-size="9" text-anchor="middle" fill="#000">6</text>
+<line x1="310" y1="180" x2="328" y2="180" stroke="#444" stroke-width="2"/>
+<rect x="330" y="170" width="160" height="20" rx="4" fill="#444"/><text x="410" y="184" text-anchor="middle" fill="#fff">GND</text>
+<circle cx="270" cy="206" r="8" fill="#d4af37" stroke="#fff" stroke-width="0"/>
+<text x="270" y="210" font-size="9" text-anchor="middle" fill="#000">7</text>
+<line x1="242" y1="206" x2="260" y2="206" stroke="#2a7ae2" stroke-width="2"/>
+<rect x="80" y="196" width="160" height="20" rx="4" fill="#2a7ae2"/><text x="160" y="210" text-anchor="middle" fill="#fff">GPIO52</text>
+<circle cx="300" cy="206" r="8" fill="#d4af37" stroke="#fff" stroke-width="0"/>
+<text x="300" y="210" font-size="9" text-anchor="middle" fill="#000">8</text>
+<line x1="310" y1="206" x2="328" y2="206" stroke="#2a7ae2" stroke-width="2"/>
+<rect x="330" y="196" width="160" height="20" rx="4" fill="#2a7ae2"/><text x="410" y="210" text-anchor="middle" fill="#fff">GPIO33</text>
+<circle cx="270" cy="232" r="8" fill="#d4af37" stroke="#fff" stroke-width="0"/>
+<text x="270" y="236" font-size="9" text-anchor="middle" fill="#000">9</text>
+<line x1="242" y1="232" x2="260" y2="232" stroke="#2a7ae2" stroke-width="2"/>
+<rect x="80" y="222" width="160" height="20" rx="4" fill="#2a7ae2"/><text x="160" y="236" text-anchor="middle" fill="#fff">GPIO51</text>
+<circle cx="300" cy="232" r="8" fill="#d4af37" stroke="#fff" stroke-width="0"/>
+<text x="300" y="236" font-size="9" text-anchor="middle" fill="#000">10</text>
+<line x1="310" y1="232" x2="328" y2="232" stroke="#2a7ae2" stroke-width="2"/>
+<rect x="330" y="222" width="160" height="20" rx="4" fill="#2a7ae2"/><text x="410" y="236" text-anchor="middle" fill="#fff">GPIO31</text>
+<circle cx="270" cy="258" r="8" fill="#d4af37" stroke="#fff" stroke-width="0"/>
+<text x="270" y="262" font-size="9" text-anchor="middle" fill="#000">11</text>
+<line x1="242" y1="258" x2="260" y2="258" stroke="#2a7ae2" stroke-width="2"/>
+<rect x="80" y="248" width="160" height="20" rx="4" fill="#2a7ae2"/><text x="160" y="262" text-anchor="middle" fill="#fff">GPIO50</text>
+<circle cx="300" cy="258" r="8" fill="#d4af37" stroke="#fff" stroke-width="0"/>
+<text x="300" y="262" font-size="9" text-anchor="middle" fill="#000">12</text>
+<line x1="310" y1="258" x2="328" y2="258" stroke="#2a7ae2" stroke-width="2"/>
+<rect x="330" y="248" width="160" height="20" rx="4" fill="#2a7ae2"/><text x="410" y="262" text-anchor="middle" fill="#fff">GPIO30</text>
+<circle cx="270" cy="284" r="8" fill="#d4af37" stroke="#fff" stroke-width="0"/>
+<text x="270" y="288" font-size="9" text-anchor="middle" fill="#000">13</text>
+<line x1="242" y1="284" x2="260" y2="284" stroke="#2a7ae2" stroke-width="2"/>
+<rect x="80" y="274" width="160" height="20" rx="4" fill="#2a7ae2"/><text x="160" y="288" text-anchor="middle" fill="#fff">GPIO49</text>
+<circle cx="300" cy="284" r="8" fill="#d4af37" stroke="#fff" stroke-width="0"/>
+<text x="300" y="288" font-size="9" text-anchor="middle" fill="#000">14</text>
+<line x1="310" y1="284" x2="328" y2="284" stroke="#2a7ae2" stroke-width="2"/>
+<rect x="330" y="274" width="160" height="20" rx="4" fill="#2a7ae2"/><text x="410" y="288" text-anchor="middle" fill="#fff">GPIO29</text>
+<circle cx="270" cy="310" r="8" fill="#d4af37" stroke="#fff" stroke-width="0"/>
+<text x="270" y="314" font-size="9" text-anchor="middle" fill="#000">15</text>
+<line x1="242" y1="310" x2="260" y2="310" stroke="#c0392b" stroke-width="2"/>
+<rect x="80" y="300" width="160" height="20" rx="4" fill="#c0392b"/><text x="160" y="314" text-anchor="middle" fill="#fff">GPIO35 BOOT</text>
+<circle cx="300" cy="310" r="8" fill="#d4af37" stroke="#fff" stroke-width="0"/>
+<text x="300" y="314" font-size="9" text-anchor="middle" fill="#000">16</text>
+<line x1="310" y1="310" x2="328" y2="310" stroke="#444" stroke-width="2"/>
+<rect x="330" y="300" width="160" height="20" rx="4" fill="#444"/><text x="410" y="314" text-anchor="middle" fill="#fff">GND</text>
+<circle cx="270" cy="336" r="8" fill="#d4af37" stroke="#fff" stroke-width="0"/>
+<text x="270" y="340" font-size="9" text-anchor="middle" fill="#000">17</text>
+<line x1="242" y1="336" x2="260" y2="336" stroke="#2a7ae2" stroke-width="2"/>
+<rect x="80" y="326" width="160" height="20" rx="4" fill="#2a7ae2"/><text x="160" y="340" text-anchor="middle" fill="#fff">GPIO34</text>
+<circle cx="300" cy="336" r="8" fill="#d4af37" stroke="#fff" stroke-width="0"/>
+<text x="300" y="340" font-size="9" text-anchor="middle" fill="#000">18</text>
+<line x1="310" y1="336" x2="328" y2="336" stroke="#d9534f" stroke-width="2"/>
+<rect x="330" y="326" width="160" height="20" rx="4" fill="#d9534f"/><text x="410" y="340" text-anchor="middle" fill="#fff">3V3</text>
+<circle cx="270" cy="362" r="8" fill="#d4af37" stroke="#fff" stroke-width="0"/>
+<text x="270" y="366" font-size="9" text-anchor="middle" fill="#000">19</text>
+<line x1="242" y1="362" x2="260" y2="362" stroke="#2a7ae2" stroke-width="2"/>
+<rect x="80" y="352" width="160" height="20" rx="4" fill="#2a7ae2"/><text x="160" y="366" text-anchor="middle" fill="#fff">GPIO32</text>
+<circle cx="300" cy="362" r="8" fill="#d4af37" stroke="#fff" stroke-width="0"/>
+<text x="300" y="366" font-size="9" text-anchor="middle" fill="#000">20</text>
+<line x1="310" y1="362" x2="328" y2="362" stroke="#16a085" stroke-width="2"/>
+<rect x="330" y="352" width="160" height="20" rx="4" fill="#16a085"/><text x="410" y="366" text-anchor="middle" fill="#fff">C6 U0RXD</text>
+<circle cx="270" cy="388" r="8" fill="#d4af37" stroke="#fff" stroke-width="0"/>
+<text x="270" y="392" font-size="9" text-anchor="middle" fill="#000">21</text>
+<line x1="242" y1="388" x2="260" y2="388" stroke="#2a7ae2" stroke-width="2"/>
+<rect x="80" y="378" width="160" height="20" rx="4" fill="#2a7ae2"/><text x="160" y="392" text-anchor="middle" fill="#fff">GPIO28</text>
+<circle cx="300" cy="388" r="8" fill="#d4af37" stroke="#fff" stroke-width="0"/>
+<text x="300" y="392" font-size="9" text-anchor="middle" fill="#000">22</text>
+<line x1="310" y1="388" x2="328" y2="388" stroke="#16a085" stroke-width="2"/>
+<rect x="330" y="378" width="160" height="20" rx="4" fill="#16a085"/><text x="410" y="392" text-anchor="middle" fill="#fff">C6 U0TXD</text>
+<circle cx="270" cy="414" r="8" fill="#d4af37" stroke="#fff" stroke-width="0"/>
+<text x="270" y="418" font-size="9" text-anchor="middle" fill="#000">23</text>
+<line x1="242" y1="414" x2="260" y2="414" stroke="#8e44ad" stroke-width="2"/>
+<rect x="80" y="404" width="160" height="20" rx="4" fill="#8e44ad"/><text x="160" y="418" text-anchor="middle" fill="#fff">I2C SDA (GPIO7)</text>
+<circle cx="300" cy="414" r="8" fill="#d4af37" stroke="#fff" stroke-width="0"/>
+<text x="300" y="418" font-size="9" text-anchor="middle" fill="#000">24</text>
+<line x1="310" y1="414" x2="328" y2="414" stroke="#16a085" stroke-width="2"/>
+<rect x="330" y="404" width="160" height="20" rx="4" fill="#16a085"/><text x="410" y="418" text-anchor="middle" fill="#fff">C6 IO9 (boot)</text>
+<circle cx="270" cy="440" r="8" fill="#d4af37" stroke="#fff" stroke-width="0"/>
+<text x="270" y="444" font-size="9" text-anchor="middle" fill="#000">25</text>
+<line x1="242" y1="440" x2="260" y2="440" stroke="#8e44ad" stroke-width="2"/>
+<rect x="80" y="430" width="160" height="20" rx="4" fill="#8e44ad"/><text x="160" y="444" text-anchor="middle" fill="#fff">I2C SCL (GPIO8)</text>
+<circle cx="300" cy="440" r="8" fill="#d4af37" stroke="#fff" stroke-width="0"/>
+<text x="300" y="444" font-size="9" text-anchor="middle" fill="#000">26</text>
+<line x1="310" y1="440" x2="328" y2="440" stroke="#16a085" stroke-width="2"/>
+<rect x="330" y="430" width="160" height="20" rx="4" fill="#16a085"/><text x="410" y="444" text-anchor="middle" fill="#fff">C6 CHIP_PU (reset)</text>
+<text x="750" y="100" font-size="15" font-weight="700">CN2  power + UART0 in</text><text x="750" y="117" fill="#666" font-size="12">MX1.25 4-pin</text>
+<rect x="750" y="126" width="26" height="20" rx="3" fill="#222"/><text x="763" y="140" text-anchor="middle" fill="#fff" font-size="11">1</text>
+<rect x="782" y="126" width="190" height="20" rx="4" fill="#d9534f"/><text x="877" y="140" text-anchor="middle" fill="#fff">VIN (5 V in)</text>
+<rect x="750" y="150" width="26" height="20" rx="3" fill="#222"/><text x="763" y="164" text-anchor="middle" fill="#fff" font-size="11">2</text>
+<rect x="782" y="150" width="190" height="20" rx="4" fill="#e08e0b"/><text x="877" y="164" text-anchor="middle" fill="#fff">UART0 TXD (GPIO37)</text>
+<rect x="750" y="174" width="26" height="20" rx="3" fill="#222"/><text x="763" y="188" text-anchor="middle" fill="#fff" font-size="11">3</text>
+<rect x="782" y="174" width="190" height="20" rx="4" fill="#e08e0b"/><text x="877" y="188" text-anchor="middle" fill="#fff">UART0 RXD (GPIO38)</text>
+<rect x="750" y="198" width="26" height="20" rx="3" fill="#222"/><text x="763" y="212" text-anchor="middle" fill="#fff" font-size="11">4</text>
+<rect x="782" y="198" width="190" height="20" rx="4" fill="#444"/><text x="877" y="212" text-anchor="middle" fill="#fff">GND</text>
+<text x="750" y="240" font-size="15" font-weight="700">J5  UART1 (TTL)</text><text x="750" y="257" fill="#666" font-size="12">4-pin</text>
+<rect x="750" y="266" width="26" height="20" rx="3" fill="#222"/><text x="763" y="280" text-anchor="middle" fill="#fff" font-size="11">1</text>
+<rect x="782" y="266" width="190" height="20" rx="4" fill="#d9534f"/><text x="877" y="280" text-anchor="middle" fill="#fff">USB 5 V</text>
+<rect x="750" y="290" width="26" height="20" rx="3" fill="#222"/><text x="763" y="304" text-anchor="middle" fill="#fff" font-size="11">2</text>
+<rect x="782" y="290" width="190" height="20" rx="4" fill="#e08e0b"/><text x="877" y="304" text-anchor="middle" fill="#fff">TX1 (GPIO26)</text>
+<rect x="750" y="314" width="26" height="20" rx="3" fill="#222"/><text x="763" y="328" text-anchor="middle" fill="#fff" font-size="11">3</text>
+<rect x="782" y="314" width="190" height="20" rx="4" fill="#e08e0b"/><text x="877" y="328" text-anchor="middle" fill="#fff">RX1 (GPIO27)</text>
+<rect x="750" y="338" width="26" height="20" rx="3" fill="#222"/><text x="763" y="352" text-anchor="middle" fill="#fff" font-size="11">4</text>
+<rect x="782" y="338" width="190" height="20" rx="4" fill="#444"/><text x="877" y="352" text-anchor="middle" fill="#fff">GND</text>
+<text x="750" y="380" font-size="15" font-weight="700">J4  RS485 (MAX485, auto direction)</text><text x="750" y="397" fill="#666" font-size="12">4-pin; powered from USB 5 V only</text>
+<rect x="750" y="406" width="26" height="20" rx="3" fill="#222"/><text x="763" y="420" text-anchor="middle" fill="#fff" font-size="11">1</text>
+<rect x="782" y="406" width="190" height="20" rx="4" fill="#d9534f"/><text x="877" y="420" text-anchor="middle" fill="#fff">USB 5 V</text>
+<rect x="750" y="430" width="26" height="20" rx="3" fill="#222"/><text x="763" y="444" text-anchor="middle" fill="#fff" font-size="11">2</text>
+<rect x="782" y="430" width="190" height="20" rx="4" fill="#e08e0b"/><text x="877" y="444" text-anchor="middle" fill="#fff">A</text>
+<rect x="750" y="454" width="26" height="20" rx="3" fill="#222"/><text x="763" y="468" text-anchor="middle" fill="#fff" font-size="11">3</text>
+<rect x="782" y="454" width="190" height="20" rx="4" fill="#e08e0b"/><text x="877" y="468" text-anchor="middle" fill="#fff">B</text>
+<rect x="750" y="478" width="26" height="20" rx="3" fill="#222"/><text x="763" y="492" text-anchor="middle" fill="#fff" font-size="11">4</text>
+<rect x="782" y="478" width="190" height="20" rx="4" fill="#444"/><text x="877" y="492" text-anchor="middle" fill="#fff">GND</text>
+<text x="750" y="520" font-size="15" font-weight="700">CN3  I2C</text><text x="750" y="537" fill="#666" font-size="12">4-pin; shared with touch + codec</text>
+<rect x="750" y="546" width="26" height="20" rx="3" fill="#222"/><text x="763" y="560" text-anchor="middle" fill="#fff" font-size="11">1</text>
+<rect x="782" y="546" width="190" height="20" rx="4" fill="#444"/><text x="877" y="560" text-anchor="middle" fill="#fff">GND</text>
+<rect x="750" y="570" width="26" height="20" rx="3" fill="#222"/><text x="763" y="584" text-anchor="middle" fill="#fff" font-size="11">2</text>
+<rect x="782" y="570" width="190" height="20" rx="4" fill="#d9534f"/><text x="877" y="584" text-anchor="middle" fill="#fff">3V3</text>
+<rect x="750" y="594" width="26" height="20" rx="3" fill="#222"/><text x="763" y="608" text-anchor="middle" fill="#fff" font-size="11">3</text>
+<rect x="782" y="594" width="190" height="20" rx="4" fill="#8e44ad"/><text x="877" y="608" text-anchor="middle" fill="#fff">SCL (GPIO8)</text>
+<rect x="750" y="618" width="26" height="20" rx="3" fill="#222"/><text x="763" y="632" text-anchor="middle" fill="#fff" font-size="11">4</text>
+<rect x="782" y="618" width="190" height="20" rx="4" fill="#8e44ad"/><text x="877" y="632" text-anchor="middle" fill="#fff">SDA (GPIO7)</text>
+<text x="30" y="520" font-size="15" font-weight="700">CN4  battery (IP5306)</text><text x="30" y="537" fill="#666" font-size="12">1S Li-ion; sense GPIO53</text>
+<rect x="30" y="546" width="26" height="20" rx="3" fill="#222"/><text x="43" y="560" text-anchor="middle" fill="#fff" font-size="11">1</text>
+<rect x="62" y="546" width="190" height="20" rx="4" fill="#d9534f"/><text x="157" y="560" text-anchor="middle" fill="#fff">BAT+</text>
+<rect x="30" y="570" width="26" height="20" rx="3" fill="#222"/><text x="43" y="584" text-anchor="middle" fill="#fff" font-size="11">2</text>
+<rect x="62" y="570" width="190" height="20" rx="4" fill="#444"/><text x="157" y="584" text-anchor="middle" fill="#fff">BAT-</text>
+<text x="30" y="620" font-size="15" font-weight="700">CN1  speaker (NS4150 amp)</text><text x="30" y="637" fill="#666" font-size="12">enable GPIO11</text>
+<rect x="30" y="646" width="26" height="20" rx="3" fill="#222"/><text x="43" y="660" text-anchor="middle" fill="#fff" font-size="11">1</text>
+<rect x="62" y="646" width="190" height="20" rx="4" fill="#2a7ae2"/><text x="157" y="660" text-anchor="middle" fill="#fff">SPK+</text>
+<rect x="30" y="670" width="26" height="20" rx="3" fill="#222"/><text x="43" y="684" text-anchor="middle" fill="#fff" font-size="11">2</text>
+<rect x="62" y="670" width="190" height="20" rx="4" fill="#2a7ae2"/><text x="157" y="684" text-anchor="middle" fill="#fff">SPK-</text>
+<text x="290" y="500" font-size="15" font-weight="700">Notes</text>
+<text x="290" y="522">Free GPIO on JP1: 28-34, 49-52 (GPIO35 is the BOOT strap).</text>
+<text x="290" y="541">USB-C full speed: flashing + console (303a:1001).</text>
+<text x="290" y="560">USB-C high speed: the P4's own USB (cydscreen link, 303a:82aa).</text>
+<text x="290" y="579">Inside: LCD RST 5, backlight 23, touch INT 21 / RST 22 or 3 (?),</text>
+<text x="290" y="598">  C6 SDIO 14-19 + reset 54, SD card 39-44, I2S 9/10/12/13/48.</text>
+<rect x="290" y="640" width="16" height="16" rx="3" fill="#d9534f"/><text x="312" y="653">power</text>
+<rect x="440" y="640" width="16" height="16" rx="3" fill="#444"/><text x="462" y="653">ground</text>
+<rect x="590" y="640" width="16" height="16" rx="3" fill="#2a7ae2"/><text x="612" y="653">GPIO / audio</text>
+<rect x="740" y="640" width="16" height="16" rx="3" fill="#8e44ad"/><text x="762" y="653">I2C</text>
+<rect x="290" y="666" width="16" height="16" rx="3" fill="#e08e0b"/><text x="312" y="679">UART / RS485</text>
+<rect x="440" y="666" width="16" height="16" rx="3" fill="#16a085"/><text x="462" y="679">ESP32-C6 flashing</text>
+<rect x="590" y="666" width="16" height="16" rx="3" fill="#c0392b"/><text x="612" y="679">strap pin</text>
+</svg>

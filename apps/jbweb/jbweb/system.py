@@ -258,10 +258,10 @@ class System:
     def _root_verb(self, verb):
         code_path, out_path = (os.path.join(self.out_dir, verb + ext) for ext in (".code", ".out"))
         before = self._mtime(code_path)   # the helper rewrites .code last: changed means this run's output
-        argv = [SYSTEMCTL, "start"] + (["--no-block"] if verb == "reboot" else []) + ["jbweb-script@%s.service" % verb]
+        argv = [SYSTEMCTL, "start"] + (["--no-block"] if verb in ("reboot", "poweroff") else []) + ["jbweb-script@%s.service" % verb]
         r = self._cmd(argv, timeout=ROOT_TIMEOUT + 30)
-        if verb == "reboot" and r.returncode == 0:
-            return 0, "Rebooting."
+        if verb in ("reboot", "poweroff") and r.returncode == 0:
+            return 0, "Rebooting." if verb == "reboot" else "Powering off."
         try:
             now = self._mtime(code_path)
             fresh = now is not None and now != before
