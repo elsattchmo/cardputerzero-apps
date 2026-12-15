@@ -3,14 +3,14 @@
 #include <stddef.h>
 #include <string.h>
 #include "esp_err.h"
-#include "czlink.h"
+#include "panel_types.h"
 
 esp_err_t display_init(void);
 void display_size(int *w, int *h);                 /* logical size for the current rotation */
 void display_set_rotation(int quarter_turns);      /* 0..3; 1 = landscape 800x480 (default) */
 int  display_rotation(void);
-void display_blit(const czl_blit *b, const uint16_t *px);      /* raw RGB565, scaled */
-esp_err_t display_blit_jpeg(const czl_blit *b, const uint8_t *jpg, size_t n);
+void display_blit(const panel_blit *b, const uint16_t *px);      /* raw RGB565, scaled */
+esp_err_t display_blit_jpeg(const panel_blit *b, const uint8_t *jpg, size_t n);
 void display_fill(int x, int y, int w, int h, uint16_t c);
 void display_fill_fb(int x, int y, int w, int h, uint16_t c);   /* into fb even between pic_begin/end: never the canvas, so no mtx needed */
 void display_present(void);
@@ -24,10 +24,11 @@ void display_present(void);
 void display_view(int vw, int vh, int zoom, int area_h);
 int  display_view_on(void);
 int  display_pic_begin(void);   /* 1: into the canvas; 0: straight into fb (no PPA) */
-void display_pic_end(void);
+int display_pic_end(void);   /* true after decoding a whole view */
 typedef struct { int x, y, w, h, ox, oy; float sx, sy; } display_pic;   /* canvas block, scale, logical spot */
 int  display_pic_take(int area_h, display_pic *p, int *y0, int *y1);
 void display_pic_put(const display_pic *p);
+void display_pic_copy(uint16_t *dst, const display_pic *p);
 /* that PPA pass from any RGB565 source sw x sh (the cast's remote framebuffer): block x, y, w, h scaled by sx, sy onto
  * logical ox, oy; it takes the fb lock. display_pic_put(p) is display_put_from(canvas, lw, lh, p) */
 void display_put_from(const uint16_t *src, int sw, int sh, const display_pic *p);

@@ -31,6 +31,12 @@ static esp_netif_t *sta;
 static volatile int held;        /* SLEEP: the station stays stopped (C6 task) */
 static volatile int tries;       /* joins failed in a row */
 static esp_timer_handle_t retry_t;
+static uint32_t sta_ip;
+static int last_rssi, sample_due;
+static int64_t last_sample;
+/* Hotspot DHCP was ready at cp0 +74 s, with the P4 already at +82 s.
+ * Leave room for the slower host, then taper off if it never appears. */
+#define BOOT_JOIN_US 150000000LL
 #define RETRY_FAST 5
 #define RETRY_SLOW_S 30
 
@@ -89,16 +95,30 @@ static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) { if (ssid[0] && !keep_off && !held) esp_wifi_connect(); }
     else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
         connected = 0;
+        __atomic_store_n(&sta_ip, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&last_rssi, 0, __ATOMIC_RELEASE);
         if (!started || !ssid[0] || keep_off || held) return;
-        if (++tries < RETRY_FAST) esp_wifi_connect();
-        else {   /* the network isn't there: try again in a while (the C6 task does it), not every ~2.4 s forever */
-            if (tries == RETRY_FAST) ESP_LOGW(TAG, "'%s' not joined after %d tries: trying every %d s", ssid, tries, RETRY_SLOW_S);
-            esp_timer_stop(retry_t);
-            esp_timer_start_once(retry_t, RETRY_SLOW_S * 1000000LL);
+        /* The paired hotspot may itself still be booting. Keep trying while
+         * the AP is absent, without hammering a network refusing authentication. */
+        int reason = data ? ((wifi_event_sta_disconnected_t *)data)->reason : 0;
+        int boot = esp_timer_get_time() < BOOT_JOIN_US;
+        if (++tries < RETRY_FAST || (boot && reason == WIFI_REASON_NO_AP_FOUND)) {
+            if (esp_wifi_connect() == ESP_OK) return;
         }
+        /* Only transient association failures get a short timer. */
+        int delay = boot && (reason == WIFI_REASON_NO_AP_FOUND || reason == WIFI_REASON_BEACON_TIMEOUT ||
+                             reason == WIFI_REASON_ASSOC_FAIL) ? 3 : RETRY_SLOW_S;
+        if (tries == RETRY_FAST || delay == RETRY_SLOW_S)
+            ESP_LOGW(TAG, "join attempt %d failed (%d), retry in %d s", tries, reason, delay);
+        esp_timer_stop(retry_t);
+        esp_timer_start_once(retry_t, delay * 1000000LL);
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_SCAN_DONE) scan_done();
     else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
+        esp_timer_stop(retry_t);
+        __atomic_store_n(&sta_ip, ((ip_event_got_ip_t *)data)->ip_info.ip.addr, __ATOMIC_RELEASE);
         connected = 1; tries = 0;
+        __atomic_store_n(&sample_due, 1, __ATOMIC_RELEASE);
+        radio_apply();
         ESP_LOGI(TAG, "joined '%s' as %s.local, " IPSTR, ssid, host, IP2STR(&((ip_event_got_ip_t *)data)->ip_info.ip));
     }
 }
@@ -119,6 +139,15 @@ static int token_ok(const uint8_t *t)   /* constant time: a wrong guess learns n
     uint8_t d = 0;
     for (int i = 0; i < CYD_TOKEN_LEN; i++) d |= t[i] ^ token[i];
     return d == 0;
+}
+
+/* C6 task owns the power-save RPCs. A cast and a display stream can overlap. */
+static int display_fast, cast_fast, ps_off;
+static void update_power_save(int on);
+
+static void display_streaming(int on)
+{
+    if (__atomic_exchange_n(&display_fast, on, __ATOMIC_ACQ_REL) != on) radio_apply();
 }
 
 static void server_task(void *arg)
@@ -143,11 +172,18 @@ static void server_task(void *arg)
         if (client >= 0) { shutdown(client, SHUT_RDWR); }
         client = fd;
         cyd_link_up(CYD_L_TCP);
+        int64_t last_picture = 0;
         for (;;) {
             int r = recv(fd, buf, sizeof buf, 0);
             if (r <= 0) break;
+            /* Only authenticated bulk traffic holds the modem awake. Idle
+             * sessions send a heartbeat each second or time out at 3 s. */
+            int64_t now = esp_timer_get_time();
+            if (r >= 1024) last_picture = now;
+            display_streaming(last_picture && now - last_picture < 2500000);
             cyd_rx(CYD_L_TCP, 0, buf, (size_t)r);
         }
+        display_streaming(0);
         if (client == fd) client = -1;
         close(fd);
         cyd_link_down(CYD_L_TCP);
@@ -241,7 +277,7 @@ void wifi_cyd_radio(int on)
     esp_wifi_disconnect();
     esp_wifi_stop();
     esp_wifi_deinit();
-    wifi_up = 0;
+    wifi_up = ps_off = 0;
     ESP_LOGI(TAG, "Wi-Fi off");
 }
 
@@ -277,16 +313,34 @@ int wifi_cyd_set(const uint8_t *p, uint16_t len)
     return 0;
 }
 
+/* Only the C6 task makes this RPC. A slow radio must not hold cyd_rx's
+ * protocol mutex and stall both USB and the Wi-Fi display. */
+void wifi_cyd_sample(void)
+{
+    if (started && connected)
+        update_power_save(__atomic_load_n(&display_fast, __ATOMIC_ACQUIRE) ||
+                          __atomic_load_n(&cast_fast, __ATOMIC_ACQUIRE));
+    if (!__atomic_exchange_n(&sample_due, 0, __ATOMIC_ACQ_REL) || !connected || !started) return;
+    wifi_ap_record_t ap;
+    if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK && connected)
+        __atomic_store_n(&last_rssi, ap.rssi, __ATOMIC_RELEASE);
+}
+
 uint16_t wifi_cyd_info(uint8_t *a)
 {
     uint16_t n = 0;
-    esp_netif_ip_info_t ip = { 0 };
-    int on = started && ssid[0] && !keep_off, up = on && connected;
-    if (up && sta) esp_netif_get_ip_info(sta, &ip);
-    wifi_ap_record_t ap;
-    int8_t rssi = up && esp_wifi_sta_get_ap_info(&ap) == ESP_OK ? ap.rssi : 0;
+    uint32_t ip = __atomic_load_n(&sta_ip, __ATOMIC_ACQUIRE);
+    int on = started && ssid[0] && !keep_off, up = on && connected && ip;
+    if (!up) ip = 0;
+    int8_t rssi = up ? __atomic_load_n(&last_rssi, __ATOMIC_ACQUIRE) : 0;
+    int64_t now = esp_timer_get_time();
+    if (up && now - last_sample >= 5000000) {
+        last_sample = now;
+        __atomic_store_n(&sample_due, 1, __ATOMIC_RELEASE);
+        radio_apply();
+    }
     a[n++] = !on ? CYD_WIFI_OFF : up ? CYD_WIFI_CONNECTED : CYD_WIFI_CONNECTING;
-    memcpy(a + n, &ip.ip.addr, 4); n += 4;   /* network order, as IPAddress's bytes */
+    memcpy(a + n, &ip, 4); n += 4;   /* network order, as IPAddress's bytes */
     a[n++] = (uint8_t)rssi;
     size_t sl = strlen(ssid), hl = on ? strlen(host) : 0;
     a[n++] = (uint8_t)sl; memcpy(a + n, ssid, sl); n += sl;
@@ -319,22 +373,25 @@ int wifi_cyd_vnc_why(void)
 /* a cast connecting or ON: power save off (modem sleep holds each reply up to a beacon interval: 4-97 ms pings), the
  * mode before it back at the end. A refusal (e.g. the C6's Bluetooth coexistence needs power save) leaves it on */
 static wifi_ps_type_t ps_was;
-static int ps_off;
-
 void wifi_cyd_fast(int on)
+{
+    if (__atomic_exchange_n(&cast_fast, on, __ATOMIC_ACQ_REL) != on) radio_apply();
+}
+
+static void update_power_save(int on)
 {
     if (on == ps_off) return;
     esp_err_t e;
     if (on) {
         if ((e = esp_wifi_get_ps(&ps_was)) == ESP_OK) e = esp_wifi_set_ps(WIFI_PS_NONE);
-        if (e != ESP_OK) { ESP_LOGW(TAG, "cast: Wi-Fi power save stays on (%s)", esp_err_to_name(e)); return; }
+        if (e != ESP_OK) { ESP_LOGW(TAG, "stream: Wi-Fi power save stays on (%s)", esp_err_to_name(e)); return; }
         ps_off = 1;
-        ESP_LOGI(TAG, "cast: Wi-Fi power save off (was mode %d)", (int)ps_was);
+        ESP_LOGI(TAG, "stream: Wi-Fi power save off (was mode %d)", (int)ps_was);
         return;
     }
     ps_off = 0;
     e = esp_wifi_set_ps(ps_was);   /* Wi-Fi switched off meanwhile: it fails, and the next start has the default anyway */
-    ESP_LOGI(TAG, "cast over: Wi-Fi power save back to mode %d (%s)", (int)ps_was, esp_err_to_name(e));
+    ESP_LOGI(TAG, "stream idle: Wi-Fi power save back to mode %d (%s)", (int)ps_was, esp_err_to_name(e));
 }
 
 /* an incoming cast's peer (vnc.c's take, just after its accept: the TCP handshake resolved its MAC if it is on this

@@ -334,6 +334,7 @@ class Apps(unittest.TestCase):
         self.addCleanup(p.stop)
         svc = self.svc = cz.Service.__new__(cz.Service)
         svc.cfg = cz.Settings(os.path.join(d, "settings.conf"))
+        svc.key_at = 0.0
         svc.status, svc.mode, self.st = {"state": "linked"}, None, {}
         svc.set_status = lambda **kw: (svc.status.update(kw), self.st.update(kw))
         svc.dash, svc.blank, svc.fb = cz.Dashboard(), cz.Blank(), Source([frame(320, 170)])
@@ -443,24 +444,71 @@ class Apps(unittest.TestCase):
         with open(self.svc.cfg.path) as f:
             self.assertIn("app_pins=notes", f.read())   # kept in settings.conf
 
+    def test_app_tap_interrupts_active_wait(self):
+        self.apps()
+        svc, m = self.svc, self.m
+        svc.key_at = 100.
+        svc.frame_cap(m, 100.)
+        self.assertFalse(m.idle_wake())
+        svc.on_touch(15, 30, True)
+        svc.on_touch(15, 30, False)
+        svc.bar_tick(m, 100.)
+        self.assertEqual(len(svc.taps), 2)
+        with mock.patch.object(m.link, "pump") as pump:
+            m._idle(time.monotonic() + .2)
+            pump.assert_not_called()
+        with mock.patch.object(svc, "cyd_stats"), mock.patch.object(svc.top, "tick", return_value=None):
+            svc.top_tick(m, 101.)
+        self.assertTrue(m.redraw_after_input)
+        self.assertFalse(svc.taps)
+
+    def test_quiet_apps_and_motion(self):
+        self.apps()
+        svc, m = self.svc, self.m
+        base = (m.period, m.fast_period)
+        svc.key_at = svc.top.keys.at = 100.
+        m.reset, m.recent = False, [False, True, False]
+        svc.frame_cap(m, 100)
+        svc.frame_cap(m, 103)
+        self.assertEqual(m.fast_period, .2)
+        svc.frame_cap(m, 109)
+        self.assertEqual(m.fast_period, .5)
+        self.assertFalse(m.idle_wake())
+        svc.key_at = 109.01
+        self.assertTrue(m.idle_wake())
+        svc.frame_cap(m, 109.02)
+        self.assertEqual((m.period, m.fast_period), base)
+        svc.frame_cap(m, 120)
+        self.assertEqual(m.fast_period, .5)
+        m.recent = [True, True]
+        svc.frame_cap(m, 121)
+        self.assertEqual((m.period, m.fast_period), base)
+        m.recent = []
+        svc.cfg.values["app_idle"] = "off"
+        svc.frame_cap(m, 135)
+        self.assertEqual((m.period, m.fast_period), base)
+
     def test_battery_caps_home_not_video(self):
         self.apps()
         top, m = self.svc.top, self.m
         base = (m.period, m.fast_period)
-        top.home.hud = {"battery": 50, "charging": False}
+        top.home.hud = {"battery": 50, "charging": False, "discharging": True}
         self.svc.frame_cap(m)
         self.assertEqual((m.period, m.fast_period), base)   # a CYD (HomeSource) keeps today's rates
         if not cydbig.available():
             return
         top.set_screen(800, 480, "auto")
         self.assertIsInstance(top.home, cydbig.BigSource)
-        top.home.hud = {"battery": 50, "charging": False}
+        top.home.hud = {"battery": 50, "charging": False, "discharging": True}
         self.svc.frame_cap(m)
         self.assertGreaterEqual(min(m.period, m.fast_period), 0.2)   # Home, menus and apps: at most 5 fps
-        top.home.hud["charging"] = True
+        # Plugged in with a stale HUD and a "Not charging" fuel gauge.
+        self.svc.bat = (100, False, 0)
         self.svc.frame_cap(m)
         self.assertEqual((m.period, m.fast_period), base)
-        top.home.hud["charging"] = False
+        self.svc.bat = (50, True, -400)
+        self.svc.frame_cap(m)
+        self.assertGreaterEqual(m.fast_period, .2)
         with mock.patch.object(self.svc.ctl, "vsrc", object()):   # a video keeps its own rate
             self.svc.frame_cap(m)
             self.assertEqual((m.period, m.fast_period), base)
@@ -726,7 +774,7 @@ class Apps(unittest.TestCase):
         svc.touch_tick = lambda m: None
         svc.ctl.used_at = -cz.IN_USE_S
         sent = []
-        m = types.SimpleNamespace(last_change=1000.0, link=types.SimpleNamespace(
+        m = types.SimpleNamespace(last_change=1000.0, recent=[], reset=False, link=types.SimpleNamespace(
             request=lambda cmd, data=b"", *a: sent.append((cmd, data))), info=self.m.info, view_h=0, src=None,
             screen_to_source=self.m.screen_to_source, set_source=self.m.set_source, set_fill=self.m.set_fill,
             set_status=self.m.set_status, zoom=False, vh=170, period=0.1, fast_period=0.03)
@@ -2131,9 +2179,37 @@ class BigScreen(unittest.TestCase):
         with self.assertRaises(KeyError):
             p.get("no_such_setting")
 
+    def test_native_settings_tile(self):
+        t, h = self.top, self.top.home
+        cydtop.Top._open_id(t, "cydscreen")
+        self.assertEqual(h.view, "custom")
+        t._press("ui_advanced", 0.0)
+        self.assertEqual(t.cfg.get("screen_ui"), "advanced")
+        t._press("tab_Power", 0.0)
+        self.assertIn("dec_brightness", h.layout())
+        t._press("dec_brightness", 0.0)
+        self.assertEqual(t.cfg.get("brightness"), "40")
+        t._press("ui_easy", 0.0)
+        self.assertIn("p4_stream", h.layout())
+
+    def test_big_settings_stream_row(self):
+        t, h = self.top, self.top.home
+        t._press("rail_settings", 0.0)
+        self.assertIn("p4_stream", h.layout())
+        self.assertIn("p4_fps", h.layout())
+        for i, fps in enumerate(("45", "60", "60", "45", "30", "20", "20")):
+            t._press("p4_fps" if i < 3 else "dec_p4_fps", 0.0)
+            self.assertEqual((t.cfg.get("p4_fps"), h.p4_fps), (fps, fps))
+        for mode in ("sharp", "balanced", "smooth", "performance", "auto"):
+            t._press("p4_stream", 0.0)
+            self.assertEqual((t.cfg.get("p4_stream"), h.p4_stream), (mode, mode))
+
     def test_big_settings_radio_rows(self):
         t, h = self.top, self.top.home
         t._press("rail_settings", 0.0)
+        t._press("ui_advanced", 0.0)
+        t._press("tab_Device", 0.0)
+        self.assertIn("bt_radio", h.layout())
         self.assertEqual(h.radios, {"wifi_radio": "on", "bt_radio": "on"})
         t._press("bt_radio", 0.0)
         self.assertEqual((t.cfg.get("bt_radio"), h.radios["bt_radio"]), ("off", "off"))
@@ -2144,6 +2220,8 @@ class BigScreen(unittest.TestCase):
         """0.26.4: the microSD row only once the board reported a slot; a tap steps board -> cp0 -> off -> board."""
         t, h = self.top, self.top.home
         t._press("rail_settings", 0.0)
+        t._press("ui_advanced", 0.0)
+        t._press("tab_Device", 0.0)
         self.assertNotIn("sd_mode", h.layout())
         h.sd = "microSD 32.0 GB FAT32, 10.0 GB free"
         self.assertIn("sd_mode", h.layout())

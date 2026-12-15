@@ -80,6 +80,8 @@ these places; all of them write the same settings and the service applies them l
 | Layout (`layout`) | Auto, Big screen, Classic | Auto | Pic | - | Picture | P4 (a CYD always gets the classic layout) |
 | Encoding (`codec`) | Auto, Lossless, JPEG | Auto | Pic | - | Picture | both (P4: over Wi-Fi only; USB sends raw pixels) |
 | JPEG quality (`quality`) | 60, 70, 80, 90 | 80 | Pic | - | Picture | both (P4: over Wi-Fi only) |
+| P4 video FPS (`p4_fps`) | 20, 30, 45, 60 | 30 | Pic | Settings | Picture | P4 over Wi-Fi |
+| P4 video (`p4_stream`) | Auto, Sharp, Balanced, Smooth, Performance | Auto | Pic | Settings | Picture | P4 over Wi-Fi |
 | CYD board (`board`) | Auto, 2-USB ST7789, 2-USB ILI9341, Original, ESP32-P4 4.3in | Auto | Conn | - | Picture | both |
 | Brightness (`brightness`) | 25%, 40%, 60%, 80%, 100% | 60% | Power | - | Display | both |
 | Follow the screen (`follow_backlight`) | On, Off | On | Power | - | Display | both |
@@ -160,7 +162,7 @@ CYD builds, and P4 firmware 1.2.4. There is nothing to build.
 On the CardputerZero, with the .deb from the GitHub Releases page:
 
 ```sh
-sudo apt install ./cydscreen_0.27.0_arm64.deb
+sudo apt install ./cydscreen_0.33.1_arm64.deb
 ```
 
 - The package builds the **virtual-screen module** (`cpzvfb`) for the running kernel, so the kernel headers
@@ -632,6 +634,110 @@ failed. So the CYD picks a layout at boot from its saved network:
   UART error, so the cause isn't found yet. At 2.5 Mbaud, even the first packet after switching fails. 1.5 Mbaud
   ran about 5,000 packets clean, so it is the default (`--baud` to try others).
 - With small packets, the per-packet round trip (stop-and-wait) limits the speed more than the line rate does.
+
+### P4 side Grove cable (0.33.1, experimental)
+
+Use P4 1.3.3 or later with CONFIG_P4_GROVE_UART, CONFIG_P4_GROVE_CN2 and
+CONFIG_P4_JP1_INPUTS enabled. On the JC4880P443 V1.0, CN2 is socket 7
+in the manufacturer photo. Its four contacts are VIN (leave open),
+GPIO37 TX to CP0 G15 RX, GPIO38 RX from CP0 G14 TX and ground.
+Verify pin numbers and signal levels before fitting the unpowered cable.
+Remove the Grove red conductor and insulate it. JP1 stays available as
+ten read-only inputs. The previous 1.3.1 bench image uses JP1 instead.
+Select Connection > Setup > P4 CN2 data only on the CP0. This uses
+the side UART with CRC and one packet in flight. The two ends start at
+1.5 Mbaud. The 0.33.1 bench package retains the tested 1.3.3 image.
+It stays at 1.5 Mbaud even if a faster speed is selected. A truncated
+frame on that firmware can be cleared with bounded CRC ping packets.
+The experimental 1.3.4 build negotiates faster speeds and returns to 1.5
+after 2.5 seconds of silence. Grove speed sets the requested rate.
+Auto video starts at 400x240 and caps playback at 20 FPS on Grove.
+It adapts JPEG quality and resolution to the measured frame sizes.
+Sharp keeps the full 800x480 image.
+
+Select P4 Auto for USB first, then CN2, then saved Wi-Fi. Set up Wi-Fi
+first with its radio enabled. Auto probes for returning cables without
+turning on the Grove supply. To test CN2 with USB attached, select
+P4 CN2 data only instead.
+Use separate power. Leave Grove 5V disconnected. The classic Grove and
+Grove power + Wi-Fi options enable the power output and are unsuitable.
+Choose Own power + Wi-Fi to return to wireless. Advanced > GPIO shows
+the JP1 inputs advertised by the firmware. See the P4 DOCK notes for
+pin assignments and the preflight checks.
+
+### Screen controls (0.31.0)
+
+On the CP0, press M to switch Easy and Advanced or change Controls on Status.
+Use left and right for pages, up and down for rows, Enter to advance and
+Backspace to step back. The live screen determines the available settings.
+Advanced adds Touch, Tools and Diagnostics and reveals additional settings
+on Picture, Connection and Power. Long lists scroll with the selection.
+
+In Apps mode on the P4, open CYD Screen or Settings for touch controls.
+Easy has Quick and Home. Advanced adds Video, Power, Touch and Device.
+The mode is shared with the CP0. Device > All controls opens the keyboard app.
+Choose Sharp and Full for fixed 800 x 480 video. New player sessions default
+to Full on the P4. An explicit Half selection overrides the profile.
+
+Slow idle apps is on by default. Change it under Advanced > Device on the
+P4 or Advanced > Power on the CP0. Apps mode checks quiet screens at most
+5 times per second after 2 seconds and twice per second after 8 seconds.
+Touch, key input or sustained frame changes restore the normal app rate.
+From 0.31.1, the P4 Apps limit of 5 FPS applies only while discharging.
+Touch releases trigger a fresh read immediately, even at the idle rate. Identical pictures
+are skipped. This changes host capture and transmission, not panel scanout.
+Video playback and the maze retain their own timing.
+
+### P4 video (0.31.0)
+
+On P4 firmware 1.3.0 or newer, 30 FPS video over Wi-Fi requests a four-slot
+presentation queue. It starts with a 100 ms cushion and holds the last
+picture when a frame is late. This adds video latency and does not delay
+CP0 audio. USB, 20/45/60 FPS, menus and older receivers keep immediate playback.
+A new picture size can be queued alongside the previous size. Stopping
+video or losing the connection discards pending frames.
+
+For a paired P4, choose **Own power + Wi-Fi** in Connection to keep sending video over
+Wi-Fi with USB connected for power. Setup **USB** still prefers USB when available.
+Choose **P4 video** on Picture or tap the row in the P4 Settings screen.
+
+Full video now scales directly to the P4 JPEG dimensions. Fixed modes use
+FFmpeg at the chosen size until the next play. Auto fits native YUV frames
+to the current target using libswscale when available. The 800x480 test
+pattern stays the same across modes. Other aspect ratios retain black bars.
+P4 firmware 1.2.7 centres reduced JPEGs and expands 480x288 exactly to
+800x480 using a 5:3 pixel mapping on both axes.
+
+Firmware 1.2.7 includes the 1.2.6 startup change.
+This extends fast retries for a missing hotspot through 150 seconds of board
+uptime, including the case where JumpBox needs a second attempt to start.
+
+On a brief P4 Wi-Fi interruption the player keeps its clock running for up to
+35 seconds. It shows the latest frame when the same paired screen reconnects.
+Stopping playback, a mode or peer change, or timeout cancels this recovery.
+The direct JumpBox link tries the saved address first during startup, then
+resumes normal address discovery.
+
+**P4 video FPS** selects 20, 30 (default), 45 or 60 for the next video or test pattern.
+Restart playback after changing the rate. Higher settings cannot create new detail
+in a slower source. USB video on a compatible P4 uses the same profiles and encoder. Other boards
+keep their 30 fps player. SPI remains a separate bench transport.
+The P4 test pattern shows player FPS, video dimensions, profile and target,
+plus average and maximum intervals between player frames over the last
+measurement window (about one second). These exclude panel scanout.
+P4 firmware 1.2.8 keeps the previous picture on screen between Auto sizes.
+
+Auto uses native updates for isolated edits. At 45 or 60 fps it starts video at
+480x288. At 20 or 30 fps it starts at 640×384 and steps down
+to 480×288 or 400×240 if frames slow down. It steps back up after sustained faster
+frames and restores lossless native detail after 0.4 seconds of stillness.
+Sharp uses 800×480, Balanced 640×384, Smooth 480×288 and Performance 400×240.
+These sizes apply to full 800×480 sources. Choose Full in Video to compare modes.
+Half stays at 400×240. The P4 scales each reduced picture on the board.
+
+The service uses the CM0 JPEG encoder at /dev/video31. Lossless mode, the tap bar,
+unsupported sizes and encoder failures use the existing picture path. The LCD
+mirror keeps its source resolution. Use firmware 1.2.7 for full-screen Smooth playback.
 
 ### Encodings and pipelining (firmware 0.3, `--codec`, `--window`)
 

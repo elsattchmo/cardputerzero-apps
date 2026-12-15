@@ -5,9 +5,17 @@
 set -eu
 
 HERE="$(cd "$(dirname "$0")/.." && pwd)"   # apps/cydscreen
-[ "$(uname -m)" = aarch64 ] || { echo "build-deb.sh: run it on the CardputerZero (arm64): this is $(uname -m)" >&2; exit 1; }   # the app is native code
+# Optional Linux cross build with the ARM64 GNU toolchain.
+if [ "${CROSS_COMPILE:-}" = aarch64-linux-gnu- ]; then
+    export CC=aarch64-linux-gnu-gcc
+    STRIP=aarch64-linux-gnu-strip
+else
+    [ "$(uname -m)" = aarch64 ] || { echo "build-deb.sh: run on arm64 or set CROSS_COMPILE=aarch64-linux-gnu-" >&2; exit 1; }
+    export CC=gcc
+    STRIP=strip
+fi
 VERSION="$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' "$HERE/app-builder.json" | head -1)"
-make -C "$HERE/app" LP="$HERE/../linkprobe/src" VERSION="$VERSION" >/dev/null
+make -B -C "$HERE/app" LP="$HERE/../linkprobe/src" VERSION="$VERSION" >/dev/null
 make -B -C "$HERE/screens" LP="$HERE/../linkprobe/src" VERSION="$VERSION" all >/dev/null   # cpzs-slot, cyd-launcher
 
 STAGE="$(mktemp -d)"
@@ -19,6 +27,9 @@ install -D -m 0644 "$HERE/packaging/cydscreen.png" "$STAGE/usr/share/APPLaunch/s
 # the stock menu's built-in Store and Calculator, as .desktop files of our own (APPLaunch's directory is never written to)
 for a in store calculator cp0menu; do install -D -m 0644 "$HERE/packaging/applications/$a.desktop" "$STAGE/usr/share/cydscreen/applications/$a.desktop"; done
 install -D -m 0644 "$HERE/host/cydscreen.py" "$STAGE/usr/lib/cydscreen/cydscreen.py"
+install -D -m 0644 "$HERE/host/p4stream.py" "$STAGE/usr/lib/cydscreen/p4stream.py"
+"$CC" -Wall -Wextra -O3 -fPIC -shared "$HERE/host/p4jpeg.c" -o "$STAGE/usr/lib/cydscreen/p4jpeg.so"
+chmod 0644 "$STAGE/usr/lib/cydscreen/p4jpeg.so"
 install -D -m 0644 "$HERE/host/cydvideo.py" "$STAGE/usr/lib/cydscreen/cydvideo.py"
 install -D -m 0644 "$HERE/host/cydbar.py" "$STAGE/usr/lib/cydscreen/cydbar.py"
 install -D -m 0644 "$HERE/host/cydtop.py" "$STAGE/usr/lib/cydscreen/cydtop.py"
@@ -45,7 +56,7 @@ install -D -m 0644 "$HERE/packaging/60-cydscreen-p4.rules" "$STAGE/usr/lib/udev/
 install -D -m 0644 "$HERE/packaging/cydscreen-top.tmpfiles" "$STAGE/usr/lib/tmpfiles.d/cydscreen-top.conf"
 install -D -m 0644 "$HERE/README.md" "$STAGE/usr/share/doc/cydscreen/README.md"
 install -D -m 0644 "$HERE/packaging/copyright" "$STAGE/usr/share/doc/cydscreen/copyright"
-strip "$STAGE/usr/share/APPLaunch/bin/cydscreen-app" "$STAGE/usr/lib/cydscreen/cpzs-slot" "$STAGE/usr/lib/cydscreen/cyd-launcher"
+"$STRIP" "$STAGE/usr/share/APPLaunch/bin/cydscreen-app" "$STAGE/usr/lib/cydscreen/cpzs-slot" "$STAGE/usr/lib/cydscreen/cyd-launcher"
 # the CYD firmware, built on the PC for every board (cyd.ps1 package stages it in firmware-bin/): the app flashes it
 FW="$HERE/firmware-bin"
 [ -s "$FW/VERSION" ] || { echo "build-deb.sh: no firmware in $FW (cyd.ps1 package builds it)" >&2; exit 1; }

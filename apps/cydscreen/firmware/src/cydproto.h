@@ -143,6 +143,8 @@
 #define CYD_RADIO 0x1B      /* u8 wifi_on, u8 bt_on                             -> ACK */
 #define CYD_RADIO_GET 0x1C  /*                                                  -> RADIO_INFO */
 #define CYD_LOG_FETCH 0x23  /* u32 from (absolute log offset)                   -> LOG_DATA */
+#define CYD_JP1_GET 0x29    /* empty -> JP1_INFO, when CYD_F_IO */
+#define CYD_JP1_INFO 0x9A   /* repeated u8 contact, u8 GPIO, u8 level */
 #define CYD_RADIO_INFO 0x91 /* u8 wifi_on, u8 bt_on, u8 c6_state (CYD_C6_*), the C6's esp_hosted version text ("" unknown) */
 #define CYD_LOG_DATA 0x97   /* u32 start, u32 end (total written), the log bytes [start, start + n) */
 /* microSD card (CYD_F_SD, the P4 board 1.1.11). SD_MODE: board (the board mounts the card), cp0 (it hands the card to the

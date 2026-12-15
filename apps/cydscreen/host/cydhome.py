@@ -249,6 +249,7 @@ def hud_read(root="/", run=default_run):
             d["battery"] = max(0, min(100, c))
             st = _read(os.path.dirname(p) + "/status")
             d["charging"] = None if st is None else st in ("Charging", "Full")
+            d["discharging"] = st == "Discharging"
             break
     mem = {}
     for line in (_read(root + "/proc/meminfo") or "").split("\n"):

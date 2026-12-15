@@ -1,4 +1,5 @@
 #include "display.h"
+#include "smooth.h"
 #include "board.h"
 #include "panel_init.h"
 #include "font.h"
@@ -33,6 +34,8 @@ static ppa_client_handle_t ppa_srm;
  * onto the panel by the PPA at display_pic_flush, once per frame: 1:1 the union of the changed rectangles (dx0..dx1,
  * dy0..dy1), under a VIEW the host's vw x vh (centred across the width) scaled whole. */
 static uint16_t *canvas;
+static uint16_t smooth_line[800];
+static int smooth_view;
 static int to_canvas, canvas_dirty, dx0, dy0, dx1, dy1, view_w, view_h, view_x0, view_ox, view_oy, view_ow, view_oh;
 static float view_sx, view_sy;
 static int fb_r0 = PANEL_H, fb_r1;      /* the panel rows the CPU drew into since fb's cache was last written back */
@@ -111,11 +114,16 @@ void display_set_rotation(int q)
 }
 int display_rotation(void) { return rot; }
 
-void display_blit(const czl_blit *b, const uint16_t *px)
+void display_blit(const panel_blit *b, const uint16_t *px)
 {
     int s = b->scale ? b->scale : 1;
     if (to_canvas) {   /* the host's picture, as sent: rows into the canvas */
         int lw, lh; display_size(&lw, &lh);
+        if (smooth_view) {
+            smooth_blit(canvas, smooth_line, b->x, b->y, b->w, b->h, px, 0);
+            mark(0, 0, 800, 480);
+            return;
+        }
         int w = b->x + b->w > lw ? lw - b->x : b->w, h = b->y + b->h > lh ? lh - b->y : b->h;
         for (int y = 0; y < h && w > 0; y++)
             memcpy(canvas + (b->y + y) * lw + b->x, px + y * b->w, w * 2);
@@ -141,8 +149,8 @@ void display_blit(const czl_blit *b, const uint16_t *px)
     display_unlock();
 }
 
-esp_err_t display_blit_jpeg_clip(const czl_blit *b, const uint8_t *jpg, size_t n, int rows);
-esp_err_t display_blit_jpeg(const czl_blit *b, const uint8_t *jpg, size_t n) { return display_blit_jpeg_clip(b, jpg, n, b->h); }
+esp_err_t display_blit_jpeg_clip(const panel_blit *b, const uint8_t *jpg, size_t n, int rows);
+esp_err_t display_blit_jpeg(const panel_blit *b, const uint8_t *jpg, size_t n) { return display_blit_jpeg_clip(b, jpg, n, b->h); }
 
 static esp_err_t jdecode(const uint8_t *jpg, size_t n, int w, int h, int *mx, int *my, uint32_t *out, int *sm)
 {   /* under jmtx: a w x h JPEG into jbuf, out bytes; its MCU (mx x my px), which the decoder pads each side up to, and
@@ -169,16 +177,24 @@ static esp_err_t jdecode(const uint8_t *jpg, size_t n, int w, int h, int *mx, in
     return jpeg_decoder_process(jdec, &cfg, jpg, n, jbuf, jbuf_size, out);
 }
 
-esp_err_t display_blit_jpeg_clip(const czl_blit *b, const uint8_t *jpg, size_t n, int rows)
+esp_err_t display_blit_jpeg_clip(const panel_blit *b, const uint8_t *jpg, size_t n, int rows)
 {
     int mx, my, sm; uint32_t out;
     xSemaphoreTake(jmtx, portMAX_DELAY);
     esp_err_t err = jdecode(jpg, n, b->w, b->h, &mx, &my, &out, &sm);
     if (rows > b->h) rows = b->h;
+    /* Aligned JPEG rows are already contiguous. Blit them under jmtx. */
+    if (err == ESP_OK && to_canvas && out == (uint32_t)b->w * b->h * 2) {
+        panel_blit part = *b;
+        part.h = (uint16_t)rows;
+        display_blit(&part, (const uint16_t *)jbuf);
+        xSemaphoreGive(jmtx);
+        return ESP_OK;
+    }
     if (err == ESP_OK && display_jpeg_rows(scratch, b->w, (const uint16_t *)jbuf, out, mx, my, b->w, b->h, rows))
         err = ESP_ERR_INVALID_SIZE;
     if (err == ESP_OK) {
-        czl_blit part = *b; part.h = (uint16_t)rows;
+        panel_blit part = *b; part.h = (uint16_t)rows;
         display_blit(&part, scratch);
     }
     xSemaphoreGive(jmtx);
@@ -216,6 +232,11 @@ void display_fill(int x, int y, int w, int h, uint16_t c)
 {
     if (to_canvas) {
         int lw, lh; display_size(&lw, &lh);
+        if (smooth_view) {
+            smooth_blit(canvas, smooth_line, x, y, w, h, NULL, c);
+            mark(0, 0, 800, 480);
+            return;
+        }
         for (int j = y; j < y + h && j < lh; j++) for (int i = x; i < x + w && i < lw; i++) canvas[j * lw + i] = c;
         mark(x, y, x + w > lw ? lw - x : w, y + h > lh ? lh - y : h);
         return;
@@ -237,16 +258,28 @@ void display_view(int vw, int vh, int zoom, int area_h)
 {
     int lw, lh; display_size(&lw, &lh);
     view_h = vh && vw && canvas && ppa_srm ? vh : 0;
-    display_fill(0, 0, lw, area_h, 0);   /* borders black; the picture comes again whole after a VIEW */
+    /* A full-panel JPEG follows each Auto size change. Keep the last panel frame
+     * visible until that JPEG marks the new canvas dirty. The display worker
+     * may still be reading the old canvas after releasing the RX mutex. */
+    int hold = view_h && lw == 800 && lh == 480 && area_h == 480 &&
+               ((vw == 400 && vh == 240) || (vw == 480 && vh == 288) || (vw == 640 && vh == 384));
+    if (hold) display_lock();
+    else display_fill(0, 0, lw, area_h, 0);   /* clear borders for other views */
     canvas_dirty = 0;
+    smooth_view = view_h == 288 && vw == 480 && lw == 800 && lh == 480 && area_h == 480;
     if (!view_h) return;
     view_w = vw; view_x0 = (lw - vw) / 2;
     view_sx = floor16((float)lw / vw); view_sy = floor16((float)area_h / vh);
     if (zoom) view_sx = view_sy = view_sx < view_sy ? view_sx : view_sy;   /* zoom: same both ways, centred */
     view_ow = (int)(vw * view_sx); view_oh = (int)(vh * view_sy);
+    if (smooth_view) {
+        view_ow = lw; view_oh = area_h;
+        view_sx = view_sy = 1;   /* expanded during the blit, the PPA only rotates */
+    }
     view_ox = (lw - view_ow) / 2; view_oy = (area_h - view_oh) / 2;
     memset(canvas, 0, (size_t)lw * lh * 2);
-    canvas_dirty = 1;
+    canvas_dirty = !hold;
+    if (hold) display_unlock();
     ESP_LOGI(TAG, "view %dx%d -> %dx%d at %d,%d (x%.4g, y%.4g)", vw, vh, view_ow, view_oh, view_ox, view_oy, view_sx, view_sy);
 }
 
@@ -283,13 +316,24 @@ void display_put_from(const uint16_t *src, int sw, int sh, const display_pic *pi
 int display_view_on(void) { return view_h != 0; }
 int display_pic_begin(void) { return to_canvas = canvas && ppa_srm; }   /* without them: straight into fb by the CPU */
 
-void display_pic_end(void) { to_canvas = 0; }
+static int complete_jpeg;
+int display_pic_end(void)
+{
+    int ready = complete_jpeg;
+    complete_jpeg = to_canvas = 0;
+    return ready;
+}
 
 int display_pic_take(int area_h, display_pic *p, int *y0, int *y1)
 {
     if (!canvas_dirty) return 0;
     canvas_dirty = 0;
     if (view_h) {
+        if (smooth_view) {
+            *p = (display_pic){ 0, 0, 800, 480, 0, 0, 1, 1 };
+            *y0 = 0; *y1 = 480;
+            return 1;
+        }
         *p = (display_pic){ view_x0, 0, view_w, view_h, view_ox, view_oy, view_sx, view_sy };
         *y0 = view_oy; *y1 = view_oy + view_oh;
         return 1;
@@ -299,6 +343,13 @@ int display_pic_take(int area_h, display_pic *p, int *y0, int *y1)
     *p = (display_pic){ dx0, dy0, dx1 - dx0, dy1 - dy0, dx0, dy0, 1, 1 };   /* the driver writes back only these canvas rows */
     *y0 = dy0; *y1 = dy1;
     return 1;
+}
+
+void display_pic_copy(uint16_t *dst, const display_pic *p)
+{
+    int lw, lh; display_size(&lw, &lh);
+    for (int j = 0; j < p->h; j++)
+        memcpy(dst + j*p->w, canvas + (j+p->y)*lw + p->x, 2*p->w);
 }
 
 void display_pic_put(const display_pic *p) { int lw, lh; display_size(&lw, &lh); display_put_from(canvas, lw, lh, p); }
@@ -481,9 +532,16 @@ esp_err_t display_jpeg_at(int x, int y, const uint8_t *jpg, size_t n, int max_y)
     jpeg_decode_picture_info_t info;
     if (jpeg_decoder_get_info(jpg, n, &info) != ESP_OK || !info.width || !info.height) return ESP_ERR_INVALID_ARG;
     int lw, lh; display_size(&lw, &lh);
+    /* Hosts through 0.29.2 placed reduced full-view JPEGs at the origin. */
+    if (to_canvas && view_h && !x && !y && info.width == view_w && info.height >= view_h)
+        x = view_x0;
     if (x + (int)info.width > lw || y >= max_y) return ESP_ERR_INVALID_SIZE;
-    czl_blit b = { (uint16_t)x, (uint16_t)y, (uint16_t)info.width, (uint16_t)info.height, CZL_ENC_JPEG, 1 };
+    panel_blit b = { (uint16_t)x, (uint16_t)y, (uint16_t)info.width, (uint16_t)info.height, PANEL_ENC_JPEG, 1 };
     if (y + b.h > max_y) b.h = (uint16_t)(max_y - y);   /* rows past the picture area are not drawn */
-    czl_blit full = b; full.h = (uint16_t)info.height;
-    return display_blit_jpeg_clip(&full, jpg, n, b.h);
+    panel_blit full = b; full.h = (uint16_t)info.height;
+    esp_err_t err = display_blit_jpeg_clip(&full, jpg, n, b.h);
+    if (err == ESP_OK && to_canvas && !y && x == (view_h ? view_x0 : 0) &&
+        b.w == (view_h ? view_w : lw) && b.h >= (view_h ? view_h : max_y))
+        complete_jpeg = 1;
+    return err;
 }

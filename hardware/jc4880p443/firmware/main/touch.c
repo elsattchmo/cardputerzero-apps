@@ -2,7 +2,7 @@
 #include "board.h"
 #include "display.h"
 #include "cyd.h"
-#include "czlink.h"
+#include "panel_types.h"
 #include <string.h>
 #include "esp_lcd_touch_gt911.h"
 #include "esp_log.h"
@@ -15,30 +15,30 @@ static esp_lcd_touch_handle_t tp;
 static void touch_task(void *arg)
 {
     (void)arg;
-    czl_point prev[CZL_MAX_TOUCH]; int prev_n = 0;
+    panel_point prev[PANEL_MAX_TOUCH]; int prev_n = 0;
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(10));   /* 100 Hz poll; TODO(phase 5): wait on the INT pin instead */
         if (esp_lcd_touch_read_data(tp) != ESP_OK) continue;
-        esp_lcd_touch_point_data_t pts[CZL_MAX_TOUCH];
+        esp_lcd_touch_point_data_t pts[PANEL_MAX_TOUCH];
         uint8_t n = 0;
-        if (esp_lcd_touch_get_data(tp, pts, &n, CZL_MAX_TOUCH) != ESP_OK) n = 0;
-        czl_touch t = { 0 };
-        czl_point cur[CZL_MAX_TOUCH];
+        if (esp_lcd_touch_get_data(tp, pts, &n, PANEL_MAX_TOUCH) != ESP_OK) n = 0;
+        panel_touch t = { 0 };
+        panel_point cur[PANEL_MAX_TOUCH];
         for (int i = 0; i < n; i++) {
             int lx, ly, was = 0;
             display_phys_to_logical(pts[i].x, pts[i].y, &lx, &ly);
             for (int j = 0; j < prev_n; j++) was |= prev[j].id == pts[i].track_id;
-            cur[i] = (czl_point){ pts[i].track_id, was ? CZL_TOUCH_MOVE : CZL_TOUCH_DOWN, (uint16_t)lx, (uint16_t)ly };
+            cur[i] = (panel_point){ pts[i].track_id, was ? PANEL_TOUCH_MOVE : PANEL_TOUCH_DOWN, (uint16_t)lx, (uint16_t)ly };
             int same = 0;
             for (int j = 0; j < prev_n; j++) same |= prev[j].id == cur[i].id && prev[j].x == cur[i].x && prev[j].y == cur[i].y;
             if (!same) t.p[t.n++] = cur[i];
         }
-        for (int j = 0; j < prev_n && t.n < CZL_MAX_TOUCH; j++) {   /* fingers that lifted */
+        for (int j = 0; j < prev_n && t.n < PANEL_MAX_TOUCH; j++) {   /* fingers that lifted */
             int still = 0;
             for (int i = 0; i < n; i++) still |= cur[i].id == prev[j].id;
-            if (!still) { czl_point p = prev[j]; p.state = CZL_TOUCH_UP; t.p[t.n++] = p; }
+            if (!still) { panel_point p = prev[j]; p.state = PANEL_TOUCH_UP; t.p[t.n++] = p; }
         }
-        for (int i = 0; i < t.n; i++) cyd_touch(t.p[i].id, t.p[i].state != CZL_TOUCH_UP, t.p[i].x, t.p[i].y);
+        for (int i = 0; i < t.n; i++) cyd_touch(t.p[i].id, t.p[i].state != PANEL_TOUCH_UP, t.p[i].x, t.p[i].y);
         for (int i = 0; i < n; i++) prev[i] = cur[i];
         prev_n = n;
     }

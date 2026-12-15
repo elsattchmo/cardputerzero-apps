@@ -79,7 +79,7 @@ switch ($Cmd) {
     Remove-Item -Recurse -Force $st -ErrorAction SilentlyContinue
     New-Item -ItemType Directory $st | Out-Null
     Copy-Item (Join-Path $App "firmware\.pio\build\$envName\firmware.bin") $st
-    foreach ($f in 'cydscreen.py', 'cydvideo.py', 'cydbar.py', 'cydtop.py') {   # cydscreen imports them
+    foreach ($f in 'cydscreen.py', 'cydvideo.py', 'cydbar.py', 'cydtop.py', 'cydbig.py', 'cydhome.py', 'cydcast.py', 'cydmaze.py', 'p4stream.py') {   # cydscreen imports them
       $py = [IO.File]::ReadAllText((Join-Path $App "host\$f")).Replace("`r`n", "`n")
       [IO.File]::WriteAllText((Join-Path $st $f), $py)
     }
@@ -144,7 +144,8 @@ switch ($Cmd) {
   }
   'push' {
     $c = Get-Target
-    & scp @SshOpts -P $c.port (Join-Path $App 'host\cydscreen.py') (Join-Path $App 'host\cydvideo.py') (Join-Path $App 'host\cydbar.py') (Join-Path $App 'host\cydtop.py') "$($c.user)@$($c.host):"   # run imports them
+    $modules = Get-ChildItem -Path (Join-Path $App 'host') -File -Filter '*.py' | Where-Object { $_.Name -match '^(cyd.*|p4stream)\.py$' }
+    & scp @SshOpts -P $c.port $modules.FullName "$($c.user)@$($c.host):"
     exit $LASTEXITCODE
   }
   'run' {

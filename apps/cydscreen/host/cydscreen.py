@@ -41,6 +41,7 @@ import cydcast
 import cydhome
 import cydtop
 import cydvideo
+import p4stream
 from cydvideo import audio_sinks, start_video, video_why
 
 try:
@@ -131,6 +132,9 @@ BAUDS = (2500000, 2000000, 1500000, 1000000, 921600, 460800, 115200)
 USB_TOP_BAUD = 2000000   # the CYD's CH340: 2 Mbaud at most
 # the Pi's mini UART on G14/G15. 2 and 2.5 Mbaud are exact on both ends, but at 2 Mbaud a whole packet now and then
 # never reaches the CYD (no UART errors on either side: not found yet); 1.5 Mbaud ran clean
+P4_UART_BAUD = 1500000
+P4_RATES = (1500000, 2000000, 2500000, 3000000)
+P4_SETUPS = ("p4_uart", "p4_auto")
 GROVE_TOP_BAUD = 1500000
 # with dtoverlay=miniuart-bt the PL011 (ttyAMA0) is on G14/G15 instead: 0 errors up to 2.5 Mbaud (48 MHz clock,
 # 3 Mbaud doesn't link)
@@ -1057,12 +1061,12 @@ class Link:
         return self.wait(self.send(type_, payload), type_, want, timeout)
 
 
-def handshake(link, top=BAUDS[0], first_wait=5.0, bauds=BAUDS, flags=0, try_wait=0.5):
+def handshake(link, top=BAUDS[0], first_wait=5.0, bauds=BAUDS, flags=0, try_wait=0.5, initial=BASE_BAUD):
     """HELLO at 115200 asking for the fastest rate that both ends can do; returns (info, baud). A CYD left at a high
     rate by a previous run falls back to 115200 by itself after 3 s of silence, hence the first, long wait. try_wait:
     how long each HELLO waits for its answer."""
     for baud in [b for b in bauds if b <= top]:
-        link.port.set_baud(BASE_BAUD)
+        link.port.set_baud(initial)
         deadline = time.monotonic() + first_wait
         info = None
         while info is None:
@@ -1096,6 +1100,23 @@ def handshake(link, top=BAUDS[0], first_wait=5.0, bauds=BAUDS, flags=0, try_wait
         log.info("%d baud did not work, trying slower", baud)
         first_wait = 4.0
     raise LinkError("no baud rate worked")
+
+
+def grove_resync(link):
+    """Finish one truncated u16-length packet with harmless CRC-framed pings.
+
+    Only used after losing a known P4 on the data UART. Old receivers have
+    no idle parser reset. The first reply ends recovery immediately.
+    """
+    for _ in range(24):
+        try:
+            link.request(PING, bytes(3072), PONG, .06)
+            return True
+        except LinkGone:
+            raise
+        except LinkError:
+            pass
+    return False
 
 
 def parse_caps(p):
@@ -1319,10 +1340,13 @@ class Mirror:
     QUEUED_BYTES = 14000
 
     def __init__(self, link, source, info, period=0.1, follow_backlight=True, status=True, codec="auto",
-                 quality=80, window=2, refine_after=0.4, fast_period=0.03, motion_quality=60, report=60):
+                 quality=80, window=2, refine_after=0.4, fast_period=0.03, motion_quality=60, report=60,
+                 wifi_stream=None):
         self.link, self.src, self.info, self.period = link, source, info, period
         self.fast_period, self.report = fast_period, report
         self.motion_quality = min(motion_quality, quality)
+        self.idle_wake = None
+        self.redraw_after_input = False
         self.recent = []         # changed or not, the last 5 reads: motion lowers the JPEG quality
         self.key_at = None       # when a CYD key was last pressed: the next update tells the key-to-screen time
         self.frame_ms, self.key_ms = [], []
@@ -1345,6 +1369,7 @@ class Mirror:
         self.video_q, self.half, self.vid = None, False, None   # set_source(): a video's JPEG quality, half size, stats
         self.bar, self.bar_state, self.bar_pix, self.bar_due = None, None, None, False   # show_bar(): the tap bar
         self.frames = self.sent = self.acked = 0
+        self.stream = None
         zlib_ok = supports(info, "zlib")
         self.jpeg = jpeg_encoder() if zlib_ok and codec in ("auto", "jpeg") else None
         if codec == "rle" or not zlib_ok:
@@ -1365,9 +1390,22 @@ class Mirror:
         self.raw = False    # RAWRECT, no zlib: the service sets it for a board with CAPS "raw" on USB
         self.held = False   # a cast owns the board's screen (the service sets it): nothing drawn, keys and PINGs only
 
+        if wifi_stream is not None:
+            self.configure_stream("wifi", wifi_stream)
+
     def _crop_source(self, frame):
         if (self.src.w, self.src.h) != (self.w, self.h):   # its size changed (Apps mode's virtual screen): it all again
-            self.set_source(self.src)   # shortcut: a video's quality and half are dropped; videos never change size
+            if getattr(self.src, "adaptive", None) and self.video_q is not None:
+                # The next JPEG carries its VIEW. Keep the player, timing and quality
+                # intact, without clearing the panel between adaptive sizes.
+                self.w, self.h = self.vw, self.vh = self.src.w, self.src.h
+                self.view_h = self.vh if self.vh < self.info["bar_y"] else 0
+                self.zoom = bool(self.view_h)
+                self.ox, self.oy = (self.info["w"] - self.vw) // 2, 0
+                self.bar, self.bar_state, self.bar_due = None, None, False
+                self.shown = self.lossy = None
+                return frame
+            self.set_source(self.src)
             return None
         return frame if (self.vw, self.vh) == (self.w, self.h) else crop(frame, self.w, 0, 0, self.vw, self.vh)
 
@@ -1384,9 +1422,14 @@ class Mirror:
         self.by_codec[kind] = self.by_codec.get(kind, 0) + len(payload)
 
     def _ack_oldest(self):
-        seq, type_, _ = self.pending.pop(0)
+        seq, type_, size = self.pending.pop(0)
         try:
-            self.link.wait(seq, type_)
+            if self.stream and self.stream.transport == "p4_uart":
+                # Allow for serialization and decoding, without a one-second
+                # stall when the legacy P4 dropped a byte.
+                self.link.wait(seq, type_, timeout=.25 + 10*size/getattr(self.stream, "baud", P4_UART_BAUD))
+            else:
+                self.link.wait(seq, type_)
         except Nak:
             self.pending = []   # the rest of this frame is resent with the whole screen
             raise
@@ -1448,9 +1491,91 @@ class Mirror:
         return self._jpeg_parts(frame, x, y, w, half, False) + self._jpeg_parts(frame, x, y + half, w, h - half,
                                                                                False)
 
+    def configure_stream(self, kind, mode):
+        caps = self.info.get("caps") or {}
+        if kind not in ("wifi", "usb", "spi", "p4_uart") or caps.get("board") != "p4" or not all(
+                supports(self.info, f) for f in ("jpeg_hw", "view_fit")):
+            return
+        if not self.stream:
+            self.stream = p4stream.Stream()
+            self.stream.transport = kind
+            if kind == "wifi":
+                self.window = 3
+            elif kind == "p4_uart":
+                self.window = 1  # no flow control on the UART pair
+        mode = mode if mode in p4stream.MODES else "auto"
+        if self.video_q is not None and getattr(self.src, "direct_mode", None):
+            if self.src.adaptive:
+                self.src.adaptive.policy.mode = mode
+            else:
+                mode = self.src.direct_mode   # a fixed rawvideo pipe keeps its dimensions until the next play
+        if mode != self.stream.mode:
+            self.stream.mode = mode
+            self.reset = True
+
+    def _stream_view(self, size):
+        if self.stream.size == size:
+            return
+        w, h = size or (self.vw, self.view_h)
+        view = struct.pack("<HBH", 0 if h == 480 else h, self.zoom, w)
+        if (size and self.video_q is not None and self.stream.transport == "wifi"
+                and self.stream.fps == 30 and self.info["bar_y"] == 480
+                and self.info["w"] == 800 and fw_at_least(self.info, 1, 3, 0)):
+            view += bytes([30])  # independent P4 presentation clock for wireless video only
+        self._put(VIEW, view, "view")
+        self.stream.size = size
+        self.view_active = bool(size or self.view_h)
+
+    def _stream_frame(self, cur, motion):
+        s = self.stream
+        if s.transport != "wifi" and self.video_q is None:
+            return False  # retain native wired UI and lossless edits
+        if self.bar or self.codec not in ("jpeg", "auto") or s.failed:
+            return False
+        if self.video_q is not None and getattr(self.src, "direct_mode", None):
+            size = self.vw, self.vh
+            if size not in p4stream.SIZES.values() or len(cur) != 2*self.vw*self.vh:
+                return False
+        elif (self.vw, self.vh) == (800, 480):
+            size = s.choose(time.monotonic(), motion)
+            if not size:
+                return False
+        elif (self.vw, self.vh) == (320, 170) and self.view_h:
+            # CM0's encoder requires aligned rows. VIEW crops the padding.
+            size = (320, 170)
+            cur = bytes(cur) + bytes(320 * 6 * 2)
+        elif self.half and (self.vw, self.vh) == (400, 240):
+            size = (400, 240)
+        else:
+            return False
+        encode_size = (320, 176) if size == (320, 170) else size
+        quality = self.video_q or self.quality
+        if s.grove and s.mode == "auto" and self.video_q is not None:
+            quality = min(quality, s.grove.quality)
+        jpg = s.compress(cur, encode_size, quality, self.limit)
+        if s.grove and self.video_q is not None:
+            s.grove.observe(len(jpg) + OVERHEAD + 4 if jpg else self.limit)
+        if not jpg:
+            return False
+        self._stream_view(size)
+        # VIEW reads a horizontally centred region of the board's canvas.
+        self._put(JPEG, struct.pack("<HH", (self.info["w"] - size[0]) // 2, 0) + jpg, "jpeg_hw")
+        self.lossy = (0, 0, self.vw, self.vh) if s.mode == "auto" and self.video_q is None else None
+        return True
+
     def send_frame(self, prev, cur):
         """Sends what changed from prev to cur (all of cur when prev is None); returns the number of rectangles."""
+        hud = getattr(self.src, "pattern_hud", None)
+        if self.video_q is not None and isinstance(hud, p4stream.PatternHUD):
+            mode = "half" if self.half else self.stream.mode if self.stream else "full"
+            cur = hud.draw(cur, self.vw, self.vh, mode, self.stream.fps if self.stream else 30, time.monotonic())
         motion = self.video_q is not None or getattr(self.src, "motion", False)   # 0.18.3: the maze too
+        if self.stream:
+            if self._stream_frame(cur, motion):
+                return 1
+            if self.stream.size:
+                self._stream_view(None)
+                prev = self.lossy = None   # redraw all rows at native coordinates
         if motion and prev is not None:
             # a video: all JPEG, only the changed rows' span counts (static letterbox bars stay out); comparing rows
             # costs ~0.1 ms where dirty_rects took ~8 ms a frame on cp0
@@ -1519,6 +1644,8 @@ class Mirror:
         """VIEW_FIT (the P4 board): the scale both ways and the top-left of our picture on its screen, as its firmware
         works them out (display_view: steps of 1/16; zoom the smaller of the two)."""
         sw, area = self.info["w"], self.info["bar_y"]
+        if (sw, area, self.vw, self.view_h) == (800, 480, 480, 288) and fw_at_least(self.info, 1, 2, 7):
+            return 5/3, 5/3, 0, 0
         sx, sy = int(sw / self.vw * 16) / 16, int(area / self.view_h * 16) / 16
         if self.zoom:
             sx = sy = min(sx, sy)
@@ -1539,6 +1666,9 @@ class Mirror:
 
     def refine(self, cur):
         """Sends the JPEG-shown area again, losslessly."""
+        if self.stream and self.stream.size:
+            self._stream_view(None)
+            self.stream.reset()
         x0, y0, x1, y1 = self.lossy
         self.lossy = None
         for y in range(y0, y1, self.rect_rows):
@@ -1554,18 +1684,26 @@ class Mirror:
         self.ox = (self.info["w"] - self.vw) // 2
         self.lossy, self.reset = None, True
         self.video_q, self.half = quality, half
+        if self.stream and quality:
+            stream = self.stream
+            stream.grove = (p4stream.GroveBudget(getattr(stream, "baud", P4_UART_BAUD), stream.fps)
+                            if stream.transport == "p4_uart" else None)
+            if getattr(source, "adaptive", None):
+                source.adaptive.policy.grove = stream.grove
+                if stream.grove and stream.mode == "auto":
+                    source.target = p4stream.SIZES["performance"]
         self.bar, self.bar_state, self.bar_due = None, None, False
         self.vid = {"frames": 0, "bytes": 0, "ms": 0.0, "next": 0.0, "b0": None, "b1": None} if quality else None
         if quality and not self.jpeg and self.codec != "rle":
             self.jpeg = jpeg_encoder()
-        if half:
+        if half or getattr(source, "direct_mode", None):
             self.set_fill("zoom")
         self.set_status(self.status)
 
     def set_fill(self, how):
         """Fill the CYD's whole picture area with ours, scaled on the CYD: "stretch" (both ways to fit), "zoom" (the
         same both ways, the sides cropped), or anything else for 1:1. Older firmware stays 1:1."""
-        how = "zoom" if self.half else "stretch" if how is True else how   # half: 2x2, whatever the Fill setting
+        how = "zoom" if self.half or getattr(self.src, "direct_mode", None) else "stretch" if how is True else how   # half: 2x2, whatever the Fill setting
         fit = supports(self.info, "view_fit")   # a big board (P4): VIEW scales the width too
         if fit and how not in ("stretch", "zoom") and 2 * self.vw <= self.info["w"]:
             how = "zoom"   # 1:1 on a screen twice the picture's size is a stamp: fitted instead
@@ -1602,6 +1740,11 @@ class Mirror:
                 if self._idle(t0 + 0.02):
                     prev = None
                 continue
+            if getattr(self, "touch_pending", False) and hook:
+                # Dispatch input before encoding the next frame. Press/release
+                # events are kept in order by the service tap queue.
+                self.touch_pending = False
+                hook(self)
             cur, out = prev, None
             if not self.reset:
                 try:
@@ -1622,12 +1765,24 @@ class Mirror:
             if self.resend:   # out was made against a screen the CYD didn't get
                 prev, changed, self.resend = None, False, False
             if self.reset:   # a new source: clear and send it all (next pass; out was made against the old one)
+                if self.stream:
+                    self.stream.reset()
+                    self.lossy = None
                 if supports(self.info, "stretch"):
-                    if supports(self.info, "view_fit"):   # the picture's width too: scaled both ways
+                    if (getattr(self, "preserve", False) and not self.view_h and
+                            (self.vw, self.vh) == (self.info["w"], self.info["bar_y"]) and
+                            not getattr(self, "view_active", False)):
+                        # HELLO already selected native coordinates. Sending
+                        # VIEW again would clear the last picture on 1.3.3.
+                        pass
+                    elif supports(self.info, "view_fit"):   # the picture's width too: scaled both ways
                         link.request(VIEW, struct.pack("<HBH", self.view_h, self.zoom, self.vw))
                     else:
                         link.request(VIEW, struct.pack("<HB", self.view_h, 1) if self.zoom else struct.pack("<H", self.view_h))
-                link.request(FILL, struct.pack("<5H", 0, 0, self.info["w"], self.info["bar_y"], 0))
+                self.view_active = bool(self.view_h)
+                if not (getattr(self, "preserve", False) and (self.view_h or
+                        (self.vw, self.vh) == (self.info["w"], self.info["bar_y"]))):
+                    link.request(FILL, struct.pack("<5H", 0, 0, self.info["w"], self.info["bar_y"], 0))
                 prev, text, self.reset, changed = None, None, False, False
             self.recent = (self.recent + [changed])[-5:]
             try:
@@ -1635,6 +1790,10 @@ class Mirror:
                     sent0 = self.sent
                     for type_, payload, kind in out:
                         self._put(type_, payload, kind)
+                        if getattr(self, "touch_pending", False) and hook and len(out) > 1:
+                            # Discard the unsent tail and redraw from the new UI.
+                            self.resend = True
+                            break
                     prev, still_since, self.last_change = cur, t0, t0
                     self.shown = cur   # what the CYD shows now (Control's frame: jbweb's mirror)
                     self.frames += 1
@@ -1673,6 +1832,16 @@ class Mirror:
                 t_report = t0
             # fast after a change (motion), unless the source says its changes aren't motion (Home's HUD each second)
             period = self.fast_period if t0 - still_since < 1.0 and getattr(self.src, "fast", True) else self.period
+            if self.stream and self.stream.size and self.fast_period < .2:
+                if self.video_q is not None and not changed and t0 - still_since < .1:
+                    # FFmpeg paces playback. A poll just before the next frame must not cost a full frame.
+                    period = .002
+                elif changed:
+                    period = min(period, 1/60)
+            # The hook processes taps after the source read. Pick up its new pixels immediately.
+            if self.redraw_after_input:
+                self.redraw_after_input = False
+                period = 0
             if self._idle(t0 + period):
                 prev = None
 
@@ -1689,12 +1858,17 @@ class Mirror:
                 except LinkError as e:
                     self.recover(e)
                     again = True
-            link.pump(left)
+            wake = self.idle_wake
+            if wake and wake():
+                return again
+            link.pump(min(left, .05) if wake else left)
             try:
                 self._ack_ready()
             except Nak as e:
                 log.warning("%s; sending the whole screen again", e)
                 again = True
+            if wake and wake():
+                return again
 
     def _video_tick(self, nbytes, secs, now):
         """A video frame went out: counted, and every 2 s the CYD's busy time (PONG) for its decode time per frame."""
@@ -1732,6 +1906,9 @@ class Mirror:
         self.pending = []
         self.recoveries = getattr(self, "recoveries", 0) + 1
         ic = self.link.port.icount() if hasattr(self.link.port, "icount") else None
+        if self.stream and self.stream.transport == "p4_uart" and grove_resync(self.link):
+            log.warning("P4 UART resynchronised after %s", err)
+            return
         for _ in range(3):
             try:
                 self.link.request(PING, b"", PONG, 0.3)
@@ -1999,6 +2176,10 @@ DEFAULTS = {
     "baud": "auto",            # auto or a rate
     "codec": "auto",           # auto | zlib | jpeg
     "quality": "80",
+    "p4_stream": "auto",
+    "p4_fps": "30",
+    "app_idle": "on",
+    "screen_ui": "easy",    # shared preference for the CP0 and P4 settings pages
     "keys": "on",              # the CYD's touch keys press the CardputerZero's keys
     "board": "auto",           # which firmware to flash: auto (CAPS board, else by panel) | cyd2usb | cyd2usb-ili | cyd | p4
     "key_bar": "on",           # off: no touch-key bar drawn (firmware 0.7; the keys still work where they were)
@@ -2035,7 +2216,7 @@ DEFAULTS = {
 }
 RELINK = ("setup", "baud", "key_bar")   # changing these starts the link over
 WIFI_NET = ("wifi_ssid", "wifi_pass")   # grove_wifi over Wi-Fi: changing these goes back to Grove to hand them over
-SETUPS = ("grove", "usb", "grove_wifi", "wifi")
+SETUPS = ("grove", "usb", "grove_wifi", "wifi", "p4_uart", "p4_auto")
 GROVE_SETUPS = ("grove", "grove_wifi")   # the Grove 5V powers the CYD
 
 
@@ -2158,6 +2339,9 @@ def capabilities(setup, kind, linked, asleep, fw_why, video_why, busy):
     if setup == "wifi":
         caps["firmware"] = {"ok": False, "why": "needs a cable: plug in Grove or USB"}
         caps["sleep"]["note"] = "backlight off only: nothing could wake it"
+    if setup == "p4_uart" or setup == "p4_auto" and kind == "grove":
+        for k in ("firmware", "sleep", "monitor"):
+            caps[k] = {"ok": False, "why": "unavailable on P4 UART"}
     if video_why:
         caps["video"] = {"ok": False, "why": video_why}
     if fw_why and caps["firmware"]["ok"]:   # already on it: nothing to do is no "can't" (the install says why)
@@ -2171,6 +2355,21 @@ def capabilities(setup, kind, linked, asleep, fw_why, video_why, busy):
     if not linked:
         caps = {n: {"ok": False, "why": "no CYD link"} for n in caps}
     return caps
+
+
+JP1_GET, JP1_INFO = 0x29, 0x9A
+JP1_PINS = {7: 52, 8: 33, 9: 51, 10: 31, 11: 50, 12: 30, 13: 49, 14: 29, 19: 32, 21: 28}
+
+
+def read_jp1(link):
+    raw = link.request(JP1_GET, b"", JP1_INFO)
+    if len(raw) not in (24, 30):
+        raise LinkError("bad JP1 length")
+    rows = tuple(struct.iter_unpack("BBB", raw))
+    expected = tuple(j for j in JP1_PINS if len(rows) == 10 or j not in (10, 12))
+    if tuple(j for j, _, _ in rows) != expected or any(JP1_PINS[j] != p or v > 1 for j, p, v in rows):
+        raise LinkError("bad JP1 pin map")
+    return rows
 
 
 def connected_text(kind, baud, wifi):
@@ -2188,6 +2387,8 @@ def connected_text(kind, baud, wifi):
 
 def powered(setup, grove_5v_on):
     """Who powers the CYD; a Grove 5V left on says so even on a Wi-Fi setup."""
+    if setup in P4_SETUPS:
+        return {"by": "own", "text": "separate P4 supply"}
     if setup in ("grove", "grove_wifi") or grove_5v_on:
         return {"by": "cp0_grove", "text": "by cp0 through Grove"}
     if setup == "usb":
@@ -2655,6 +2856,8 @@ class Service:
 
     def on_touch(self, x, y, down):   # the last one goes out with the status; a video's tap bar, or the top screen
         self.status.update(touch_x=x, touch_y=y, touch_down=int(down))
+        if getattr(self, "kind", None) == "grove" and self.cfg.get("setup") in P4_SETUPS and self.live:
+            self.live.touch_pending = True
         if self.ctl and self.ctl.vsrc is not None or self.mode == "apps":
             self.key_at = time.monotonic()   # a touch is activity for the sleep rule
             self.taps += ((x, y, down),)
@@ -2662,9 +2865,11 @@ class Service:
     def bar_tick(self, m, now):
         """The tap bar over a video: a tap shows it for BAR_HIDE_S; a button acts when let go on it (a repeat of the
         same one within 0.1 s is a bounce). Here on the loop, not in on_touch: that runs inside the link's waits."""
-        taps, self.taps = self.taps, ()
         ctl = self.ctl
         v = ctl.vsrc
+        # A touch arriving during top_tick belongs to the next Apps pass.
+        if v is not None or self.mode != "apps":
+            taps, self.taps = self.taps, ()
         if v is None:
             self.bar_hide_at, self.bar_press, self.touching = 0.0, None, False   # set_source() took the bar down
             return
@@ -2710,8 +2915,16 @@ class Service:
         taps, self.taps = self.taps, ()
         self.top.home.fill = self.cfg.get("fill")   # before tick: the virtual screen's mode follows it
         to = self.top.tick(taps, now, m)
+        if any(not down for _, _, down in taps):
+            m.redraw_after_input = True
         if to:
             self.top.label(self.scale(to), now)
+        home = self.top.home
+        if (isinstance(home, cydbig.BigSource) and home.has_gpio and home.view == "custom"
+                and home.advanced and home.section == "GPIO" and now >= getattr(self, "jp1_next", 0)):
+            self.jp1_next = now + .2
+            m.flush()
+            home.jp1 = read_jp1(m.link)
         self.cyd_stats(m, now)
         self.picture(m)
         if (self.top.error or "") != self.status.get("top_error"):
@@ -2779,7 +2992,7 @@ class Service:
     def wifi_fallback(self):
         """The USB setup with a board that has radio switches (the P4): with its Wi-Fi radio on and a network set, the
         board joins it, and the link falls back to Wi-Fi while USB is gone."""
-        return (self.cfg.get("setup") == "usb" and bool(self.cfg.get("radio_board")) and self.cfg.on("wifi_radio")
+        return (self.cfg.get("setup") in ("usb", "p4_auto") and bool(self.cfg.get("radio_board")) and self.cfg.on("wifi_radio")
                 and bool(self.cfg.get("wifi_ssid")))
 
     def check_radio_board(self, info, kind):
@@ -2789,7 +3002,7 @@ class Service:
         caps = info.get("caps") or {}
         ident = "%s:%s" % (caps.get("board"), caps.get("name")) if supports(info, "radio") and supports(
             info, "wifi_link") else ""
-        if kind == "wifi" and self.cfg.get("setup") == "usb" and (not ident or ident != self.cfg.get("radio_board")):
+        if kind == "wifi" and self.cfg.get("setup") in ("usb", "p4_auto") and (not ident or ident != self.cfg.get("radio_board")):
             self.remember(radio_board="")
             raise LinkError("a different board answered on the Wi-Fi fallback")
         if ident != self.cfg.get("radio_board"):
@@ -3333,6 +3546,14 @@ class Service:
     def status_fields(self):
         """The status file: the loop's own fields plus the summary as flat lines for the C app."""
         f = dict(self.status)
+        info = getattr(self, "info", None) or {}
+        if f.get("state") in ("linked", "asleep") and info.get("w") and info.get("h"):
+            f.update(screen_w=info["w"], screen_h=info["h"], screen_board=(info.get("caps") or {}).get("board", ""),
+                     screen_radio=int(supports(info, "radio")), screen_video=int(supports(info, "jpeg_hw") and supports(info, "view_fit")))
+        stream = getattr(self.live, "stream", None)
+        if stream:
+            f.update(p4_stream=stream.mode, p4_fps=stream.fps, p4_size="%dx%d" % stream.size if stream.size else "native",
+                     p4_hw_frames=stream.frames, p4_hw_failed=int(stream.failed))
         if getattr(self, "ctl", None):
             s = self.summary()
             c = s["caps"]
@@ -3356,7 +3577,10 @@ class Service:
         now = time.monotonic()
         if self.top:
             self.top.linked(now)   # the CYD is there (not lost)
-        if self.cfg.load():
+        from_screen = self.top and getattr(self.top, "display_changed", False) is True
+        if self.cfg.load() or from_screen:
+            if self.top:
+                self.top.display_changed = False
             log.info("settings changed")
             if any(self.cfg.get(k) != self.linked_with.get(k) for k in RELINK):
                 raise Relink()
@@ -3372,7 +3596,13 @@ class Service:
             m.quality = self.cfg.num("quality", 30, 95)
             if self.top:
                 self.top.set_screen(m.info["w"], m.info["h"], self.cfg.get("layout"))
+                if not from_screen and self.top.home.view == "custom":
+                    self.top.refresh_home()
             self.picture(m)
+        if getattr(m, "stream", None):
+            m.configure_stream(m.stream.transport, self.cfg.get("p4_stream"))
+            if self.ctl.vsrc is None:
+                m.stream.fps = p4stream.rate(self.cfg.get("p4_fps"))
         mode = self.cfg.get("mode")
         if mode != "apps" and self.top and self.top.wanted:   # the slot runs on while unlinked or asleep (mode None)
             app = self.top.app()
@@ -3385,6 +3615,8 @@ class Service:
                 mode = "apps"
         if mode != self.mode:
             self.apply_mode(m, mode)
+            if getattr(self.ctl, "reconnect", None):
+                self.ctl.check_reconnect(m)
         playing = self.ctl.video_playing()
         if mode == "swap":   # the CYD is the screen: keep the CardputerZero's LCD dark, unless a video plays on it
             self.lcd(None if self.ctl.vsrc is not None else 0)   # lit while a video is on the CYD, paused too
@@ -3437,6 +3669,9 @@ class Service:
             log.info("dark %d s, %s: the CYD sleeps", now - self.dark_since,
                      "no control command yet" if asked < 0 else "no control command for %.0f s" % (now - asked))
             raise CydSleep(keep_wifi=True)
+        if (setup == "p4_auto" and not casting and self.ctl.busy() in ("none", "video")
+                and self.p4_upgrade(now)):
+            raise Relink()
         self.radio_tick(m)
         self.cast_tick(m)
         self.sd_tick(m)
@@ -3444,7 +3679,7 @@ class Service:
         self.scan_tick(m, now)
         if self.mode == "apps" and self.ctl.vsrc is None:
             self.top_tick(m, now)
-        self.frame_cap(m)
+        self.frame_cap(m, now)
         m.note = "Keyboard: here" if self.mode == "apps" and self.top and self.top.keys.holder == "cyd" else ""
         self.bar_tick(m, now)
         self.ctl.tick(m)   # the control socket's link work, here on the screen loop
@@ -3468,16 +3703,37 @@ class Service:
             if m.frames < f:
                 self.stats = (now, 0, 0)
 
-    def frame_cap(self, m):
-        """On battery (cp0's HUD: a battery, not charging) mode Apps' big screens (BigSource) and apps at most 5 fps; a
-        video, the maze and a CYD keep their own rate."""
+    def frame_cap(self, m, now=None):
+        """Slow quiet Apps screens. Input wakes the link pump without waiting for the next redraw."""
         if not hasattr(m, "periods"):
-            m.periods = (m.period, m.fast_period)   # uncapped
-        hud = self.top.home.hud or {} if self.top else {}
-        cap = (self.mode == "apps" and self.ctl.vsrc is None and isinstance(self.top.home, cydbig.BigSource)
-               and self.top.home.view != "maze"
-               and hud.get("battery") is not None and hud.get("charging") is False)
-        m.period, m.fast_period = (max(p, 0.2) if cap else p for p in m.periods)
+            m.periods = (m.period, m.fast_period)
+        m.period, m.fast_period = m.periods
+        m.idle_wake = None
+        if self.mode != "apps" or self.ctl.vsrc is not None or not self.top or self.top.home.view == "maze":
+            m.app_view = None
+            return
+        home = self.top.home
+        hud = home.hud or {}
+        # A full, plugged-in CP0 may say "Not charging". Use the same fuel-gauge
+        # sample as brightness and sleep, never infer discharge from the icon.
+        bat = getattr(self, "bat", None)
+        battery = isinstance(home, cydbig.BigSource) and (bat[1] if bat else hud.get("discharging", False))
+        floor = .2 if battery else 0
+        now = time.monotonic() if now is None else now
+        view = (home.view, id(m.src))
+        if getattr(m, "app_view", None) != view or m.reset:
+            m.app_view, m.app_motion = view, now
+        # A HUD update once a second is not motion. Two consecutive changes wake moving apps.
+        if m.recent[-2:] == [True, True]:
+            m.app_motion = now
+        last_input = max(self.key_at, self.top.keys.at)
+        quiet = now - max(last_input, m.app_motion)
+        if self.cfg.on("app_idle") and quiet >= 2:
+            floor = .5 if quiet >= 8 else .2
+        # A touch can arrive during a send or while the loop is already active.
+        # Keep handling input at every cap, including the 5 Hz battery limit.
+        m.idle_wake = lambda: bool(self.taps) or max(self.key_at, self.top.keys.at) > last_input
+        m.period, m.fast_period = (max(p, floor) for p in m.periods)
 
     def hello_flags(self):
         """HELLO's: no key bar when the setting hides it, and in mode Apps (its own buttons are there)."""
@@ -3525,7 +3781,13 @@ class Service:
             self.top = self.top or cydtop.Top(dash=Dashboard(320, cydhome.BAR_Y), cfg=self.cfg)
             self.top.scan, self.top.ble_scan = self.request_scan, self.request_ble
             self.top.cast = self.cast_request
+            self.top.has_radios = supports(m.info, "radio")
             self.top.set_screen(m.info["w"], m.info["h"], self.cfg.get("layout"))
+            if isinstance(self.top.home, cydtop.cydbig.BigSource):
+                self.top.home.has_gpio = supports(m.info, "io")
+                self.top.home.jp1 = ()
+                self.top.home.connection = {"wifi": "Wi-Fi", "usb": "USB", "grove": "Grove"}.get(self.kind, "")
+                self.top.refresh_home()
             self.top_keys = self.top_keys or SlotKeys(self.top.slot)
             self.top.keys.watch()   # cp0's keyboard: watched for the chords, grabbed while the CYD has it
             self.top.start()   # off the loop; top_tick puts its error into the status
@@ -3559,10 +3821,69 @@ class Service:
             return
 
     # ---- the link ----
+    p4_seen = False
+    p4_quiet_until = 0.0
+    p4_retry = 0.0
+    p4_probe_at = 0.0
+    p4_ceiling = 2500000
+    p4_actual = P4_UART_BAUD
+
+    def p4_handshake(self, link, flags):
+        # Discover at the recovery speed before changing baud. Old CN2 firmware
+        # ignores baud requests, so never switch the host on those versions.
+        base = P4_UART_BAUD
+        def discover():
+            return handshake(link, base, bauds=(base,), initial=base,
+                             flags=flags, first_wait=.25, try_wait=.13)
+        try:
+            info, baud = discover()
+        except LinkError:
+            if not self.p4_seen or self.p4_actual != base or not grove_resync(link):
+                raise
+            info, baud = discover()
+        if (info.get("caps") or {}).get("board") != "p4":
+            raise LinkError("P4 UART requires a P4 receiver")
+        value = self.cfg.get("baud")
+        target = self.p4_ceiling if value == "auto" else int(value) if value.isdigit() else base
+        if fw_at_least(info, 1, 3, 4) and target in P4_RATES and target != base:
+            self.p4_actual = target
+            info, baud = handshake(link, target, bauds=(target,), initial=base,
+                                   flags=flags, first_wait=.25, try_wait=.15)
+        self.p4_actual = baud
+        self.p4_seen = True
+        return info, baud
+
+    def p4_upgrade(self, now):
+        # CAPS does not take ownership of the picture. Only probe the side
+        # UART while on Wi-Fi, and never cycle the Grove power output.
+        if self.kind == "usb" or now < self.p4_probe_at or now < self.p4_retry:
+            return False
+        self.p4_probe_at = now + 3
+        if any(usb_ports(("303a:82aa",))):
+            return True
+        if self.kind != "wifi":
+            return False
+        try:
+            port = Serial(GROVE_PORT)
+            try:
+                port.set_baud(P4_UART_BAUD)
+                reply = Link(port).request(CAPS, b"", CAPS_R, .035)
+                return parse_caps(reply)["board"] == "p4"
+            finally:
+                port.close()
+        except (OSError, LinkError):
+            return False
+
     def candidates(self):
-        """(port, kind) to try for the setup: one wire or Wi-Fi, never a fallback to another. grove_wifi links over
-        Grove until the CYD reports it joined (wifi_ready), then over Wi-Fi."""
+        """Ordered transport candidates. Only P4 Auto probes both cables."""
         setup = self.cfg.get("setup")
+        if setup == "p4_auto":
+            choices = [(p, "usb") for p, _ in usb_ports(("303a:82aa",))][:1]
+            choices.append((GROVE_PORT, "grove"))
+            ip = self.cfg.get("cyd_ip")
+            if ip and self.wifi_fallback():
+                choices.append(("wifi:" + ip, "wifi"))
+            return choices
         if setup == "usb":
             ports = [(p, "usb") for p, _ in usb_ports()][:1]
             ip = self.cfg.get("cyd_ip")   # the radio board's own, from its WIFI_GET (check_radio_board guards it)
@@ -3584,7 +3905,7 @@ class Service:
             return None
         ssid, password = cfg.get("wifi_ssid"), cfg.get("wifi_pass")
         setup = setup or cfg.get("setup")
-        fallback = setup == "usb" and self.wifi_fallback()   # the P4 on USB joins with its radio on
+        fallback = setup in ("usb", "p4_auto") and self.wifi_fallback()   # the P4 on USB joins with its radio on
         if fallback and self.c6_state == C6_FAILED:
             return w   # its radio didn't start: nothing to join with
         keep = setup in ("grove", "usb") and supports(self.info, "keep_off") and bool(ssid) and not fallback
@@ -3639,6 +3960,8 @@ class Service:
         every 10 s on the Wi-Fi setups ask how its Wi-Fi is and keep its address."""
         if self.restart_at is not None:   # the CYD restarts into its other memory profile: link again
             raise Relink()
+        if self.cfg.get("setup") == "p4_uart" or (self.cfg.get("setup") == "p4_auto" and not self.wifi_fallback()):
+            return  # keep the saved wireless network available for recovery
         if not supports(self.info, "wifi_link") or self.joining and self.kind != "wifi":
             return   # joining: check_join drives the CYD's Wi-Fi meanwhile (also across a restart)
         cfg = self.cfg
@@ -3666,6 +3989,10 @@ class Service:
         poll = (wifi_setup or fallback) and now - self.wifi_at >= (
             WIFI_RETRY_S if waiting else 1 if handing and wifi_setup else 10)
         if self.kind == "wifi":   # a new network takes effect over a wire: WIFI_SET here would drop this link
+            # An active stream already proves connectivity. Keep radio RPCs and
+            # monitoring traffic out of the JPEG pipeline, especially on older P4 firmware.
+            if getattr(m, "stream", None) and m.video_q is not None:
+                return
             w = parse_wifi_info(m.link.request(WIFI_GET, b"", WIFI_INFO)) if poll else None
         elif net != self.wifi_net or poll:
             self.wifi_net = net
@@ -3718,11 +4045,12 @@ class Service:
         self.cfg.load()
         self.set_status(state="searching")
         self.ctl.start()
+        self.fast_join_until = time.monotonic() + 35
         try:
             while True:
                 if not self.link_once():
                     self.set_status(state="searching", link="", port="")
-                time.sleep(1)
+                time.sleep(.25 if self.quick_join() else 1)
         finally:
             self.ctl.video_close("service stopped")
             if self.top:
@@ -3738,16 +4066,31 @@ class Service:
     def link_once(self):
         """One pass: a session on each candidate (Grove when the last Relink asked for it); False if none."""
         self.cfg.load()
+        self.ctl.check_reconnect()
         self.stored_check(time.time())
+        if self.cfg.get("setup") in P4_SETUPS and self.grove_powered:
+            self.grove_release("P4 data only")
         if self.cfg.get("setup") != self.last_setup:   # a new setup starts its own way (grove_wifi: Grove first)
+            self.p4_retry = self.p4_probe_at = 0.0
             self.last_setup, self.wifi_ready, self.wifi_unreachable = self.cfg.get("setup"), False, None
         to, self.relink_to = self.relink_to, None
         cands = [(GROVE_PORT, "grove")] if to == "grove" else self.candidates()
         for port, kind in cands:
             if kind == "grove":
+                # A failed speed change needs a silent interval. Repeated
+                # wrong-baud probes would keep the receiver from timing out.
+                if self.last_setup in P4_SETUPS and time.monotonic() < self.p4_quiet_until:
+                    continue
                 self.grove_setup()
-            self.session(port, kind)
+            if self.session(port, kind) or self.cfg.get("setup") != self.last_setup:
+                break  # planned change or sleep: discard the old candidates
         return bool(cands)
+
+    def quick_join(self):
+        # JumpBox local AP: the known peer will be on-link as soon as it associates.
+        return ((self.cfg.get("setup") == "p4_auto" or
+                 self.cfg.get("setup") == "wifi" and self.cfg.get("cyd_ip").startswith("10.77.0."))
+                and time.monotonic() < getattr(self, "fast_join_until", 0))
 
     def open_wifi(self, port):
         """TcpPort to the CYD at wifi:<ip>; if that address doesn't answer, its mDNS name is looked up (avahi) and
@@ -3758,6 +4101,9 @@ class Service:
             token = b""
         if len(token) != TOKEN_LEN:
             raise OSError("no Wi-Fi token yet")
+        if self.quick_join():
+            # Don't block each retry on mDNS while the hotspot is starting.
+            return TcpPort(port[5:], token, timeout=1.2)
         try:
             return TcpPort(port[5:], token)
         except OSError:
@@ -3788,11 +4134,15 @@ class Service:
             if kind == "wifi":   # no baud rate: HELLO's is ignored; a phone hotspot: ~1 s to connect, RTTs to 0.3 s
                 info, baud = handshake(link, BASE_BAUD, first_wait=WIFI_HELLO_S, bauds=(BASE_BAUD,), flags=flags,
                                        try_wait=WIFI_HELLO_TRY_S)
+            elif kind == "grove" and self.cfg.get("setup") in P4_SETUPS:
+                info, baud = self.p4_handshake(link, flags)
             else:
                 b = self.cfg.get("baud")
-                top = int(b) if b.isdigit() else USB_TOP_BAUD if kind == "usb" else (
+                top = USB_TOP_BAUD if kind == "usb" else int(b) if b.isdigit() else (
                     PL011_TOP_BAUD if "ttyAMA" in os.path.realpath(port) else GROVE_TOP_BAUD)
                 info, baud = handshake(link, top, first_wait=3.0, flags=flags)
+            if self.cfg.get("setup") == "p4_auto" and (info.get("caps") or {}).get("board") != "p4":
+                raise LinkError("P4 Auto requires a P4 receiver")
             self.info, self.radio_sent, self.c6_state, self.fallback_sent = info, None, None, False
             self.sd = self.sd_mode_sent = self.sd_blocked = None
             self.cast_asked = False   # a cast may be on already (the board's own, across cp0's relinks): asked again
@@ -3821,11 +4171,21 @@ class Service:
                             fps="0", kbs="0", errors=0)
             m = Mirror(link, self.fb or self.blank, info, follow_backlight=False, window=picture_window(info, kind),
                        codec=self.cfg.get("codec"), quality=self.cfg.num("quality", 30, 95))
+            m.configure_stream("p4_uart" if kind == "grove" and self.cfg.get("setup") in P4_SETUPS else kind,
+                               self.cfg.get("p4_stream"))
             m.limit = min(m.limit, picture_limit(info, kind))
+            if getattr(m, "stream", None) and m.stream.transport == "p4_uart":
+                m.stream.baud = baud
+                m.limit = min(m.limit, 24576)
+            m.preserve = self.cfg.get("setup") in P4_SETUPS
             m.raw = use_raw(m.info, self.kind)
             self.mode, self.bl_sent, self.dark_since = None, None, None
             self.live, linked = m, True
-            m.run(hook=self.hook)
+            try:
+                m.run(hook=self.hook)
+            finally:
+                if getattr(m, "stream", None):
+                    m.stream.close()
         except CydSleep as e:
             self.live = None
             if self.cast_busy():   # the board ends it before it sleeps (SLEEP): the keyboard comes back now
@@ -3835,10 +4195,24 @@ class Service:
                 self.top.asleep = True   # asleep isn't lost: the top screen runs on
             self.sleep(s, link, kind, e.keep_wifi)
             self.woken(time.monotonic())
+            return True
         except Relink as e:
+            if linked and self.cfg.get("setup") == "p4_auto" and getattr(m, "stream", None):
+                self.ctl.hold_video(m)
             self.relink_to = e.to
             log.info("relinking%s", " over Grove for the %s" % self.want_grove_for if e.to else "")
+            return True
         except LinkError as e:
+            if self.cfg.get("setup") in P4_SETUPS:
+                self.p4_retry = time.monotonic() + 8
+                if kind == "grove":
+                    self.p4_quiet_until = time.monotonic() + 2.7
+                if kind == "grove" and self.cfg.get("baud") == "auto" and self.p4_actual > P4_UART_BAUD:
+                    self.p4_ceiling = P4_RATES[P4_RATES.index(self.p4_actual) - 1]
+                    self.p4_actual = P4_UART_BAUD
+            if linked and (kind == "wifi" or self.cfg.get("setup") in P4_SETUPS) and getattr(m, "stream", None):
+                self.fast_join_until = time.monotonic() + 8
+                self.ctl.hold_video(m)
             log.info("%s: %s", port, e)
             self.set_status(state="searching", link="", port="")
             if not linked:
@@ -3934,7 +4308,7 @@ PICTURE_MODES = ("mirror", "swap", "apps")   # the Picture (fill) and Status lin
 
 
 # ---- the control socket: jbweb (another user, can't read our home) drives every CYD control through it ----
-VERSION = "0.27.0"   # this package's version (app-builder.json)
+VERSION = "0.33.1"   # this package's version (app-builder.json)
 APP_SOCK = "/run/cydscreen/app.sock"   # the directory: tmpfiles.d, 0750 pi:cydnet
 JOIN_S = 20.0   # a Wi-Fi join (check_join, grove_wifi's handover) gets this long
 WIFI_HELLO_S, WIFI_HELLO_TRY_S = 6.0, 1.5   # HELLO over Wi-Fi: how long in all, and each try (a phone hotspot)
@@ -3955,14 +4329,16 @@ def _choice(label, vals, names, group):
 # group: the section jbweb's CYD page shows it in (GROUPS order); this dict's order is the order within a section.
 GROUPS = ("Connection", "Picture", "Display", "Touch", "Power")
 SCHEMA = {
-    "setup": dict(_choice("Setup", SETUPS, ("Grove", "USB", "Grove power + Wi-Fi picture", "Own power + Wi-Fi"),
+    "setup": dict(_choice("Setup", SETUPS, ("Grove", "USB", "Grove power + Wi-Fi picture", "Own power + Wi-Fi", "P4 CN2 data only", "P4 Auto"),
                           "Connection"), help=[
         "cp0 powers the CYD and sends the picture through the Grove cable. Fastest and most reliable.",
         "cp0 powers the CYD and sends the picture through USB. Slower (about 50 KB/s).",
         "cp0 powers the CYD through Grove; the picture goes over Wi-Fi. Grove is used for updates, scans and monitor.",
-        "The CYD runs on its own charger or power bank; everything goes over Wi-Fi. No firmware updates without a cable."]),
-    "baud": _choice("Grove speed", ("auto", "1500000", "2000000", "2500000"),
-                    ("Auto", "1.5 Mbaud", "2 Mbaud", "2.5 Mbaud"), "Connection"),
+        "The CYD runs on its own charger or power bank; everything goes over Wi-Fi. No firmware updates without a cable.",
+        "CN2 data only. P4 1.3.3 stays at 1.5 Mbaud. Isolate Grove 5V and CN2 VIN.",
+        "P4 Auto tries USB, CN2 data only, then saved Wi-Fi. Keep both power wires isolated."]),
+    "baud": _choice("Grove speed", ("auto", "1500000", "2000000", "2500000", "3000000"),
+                    ("Auto", "1.5 Mbaud", "2 Mbaud", "2.5 Mbaud", "3 Mbaud"), "Connection"),
     "wifi_ssid": {"type": "str", "min": 0, "max": 32, "label": "Wi-Fi network name (SSID)", "group": "Connection"},
     "wifi_pass": {"type": "str", "min": 0, "max": 64, "label": "Wi-Fi password", "group": "Connection"},
     "wifi_radio": dict(_choice("Wi-Fi radio", ("on", "off"), ("On", "Off"), "Connection"), help=[
@@ -3982,6 +4358,8 @@ SCHEMA = {
     "layout": _choice("Layout", ("auto", "big", "classic"), ("Auto", "Big screen", "Classic"), "Picture"),
     "codec": _choice("Encoding", ("auto", "zlib", "jpeg"), ("Auto", "Lossless", "JPEG"), "Picture"),
     "quality": _choice("JPEG quality", ("60", "70", "80", "90"), ("60", "70", "80", "90"), "Picture"),
+    "p4_fps": _choice("P4 video FPS", p4stream.RATES, p4stream.RATES, "Picture"),
+    "p4_stream": _choice("P4 video", tuple(p4stream.MODES), tuple(p4stream.MODES.values()), "Picture"),
     "board": _choice("CYD board", ("auto", "cyd2usb", "cyd2usb-ili", "cyd", "p4"),
                      ("Auto", "2-USB ST7789", "2-USB ILI9341", "Original", "ESP32-P4 4.3in"), "Picture"),
     "brightness": _choice("Brightness", ("25", "40", "60", "80", "100"), ("25%", "40%", "60%", "80%", "100%"),
@@ -4051,6 +4429,7 @@ class Control:
         self.vnc_scans, self.last_vnc = 0, (0, [])   # Cast scans finished; the last one's (unix time, sources)
         self.fw = {"state": "idle", "pct": 0, "msg": ""}
         self.server = None
+        self.reconnect = None
         self.vsrc, self.vstop = None, False   # the VideoSource playing; Stop asked
         self.video = {"state": "idle", "source": "", "msg": "", "fps": 0.0, "dropped": 0, "frames": 0}
         self.sound_at, self.sound_thread = 0.0, None   # apply_sound runs on its own thread, at most once a second
@@ -4180,9 +4559,36 @@ class Control:
                 log.exception("control socket job")
                 job.finish(_err("internal error: %s" % e))
 
+    def hold_video(self, m):
+        # Keep the same player clock for a short interruption. No replay of old frames.
+        if (self.reconnect is None and self.video_playing() and not self.vstop and
+                self.svc.cfg.get("setup") in ("wifi", "p4_auto", "p4_uart") and m.src is self.vsrc):
+            self.reconnect = (time.monotonic() + 35, self.svc.mode, self.svc.cfg.get("cyd_ip"),
+                              m.video_q, m.half, m.stream.fps)
+            log.info("P4 link interrupted, holding video for up to 35 s")
+
+    def check_reconnect(self, m=None):
+        if self.reconnect is None:
+            return
+        deadline, mode, ip, quality, half, fps = self.reconnect
+        cfg = self.svc.cfg
+        if self.vstop or not self.video_playing():
+            self.video_close()
+        elif (time.monotonic() >= deadline or cfg.get("mode") != mode or cfg.get("setup") not in ("wifi", "p4_auto", "p4_uart")
+              or (cfg.get("setup") == "wifi" and cfg.get("cyd_ip") != ip) or (m is not None and not getattr(m, "stream", None))):
+            self.video_close("P4 reconnect expired or settings changed")
+        elif m is not None:
+            self.reconnect = None
+            m.stream.fps = fps
+            m.set_source(self.vsrc, quality, half)
+            log.info("P4 link restored, continuing video")
+
     def drain(self, why):
-        """The link went: the video stops and the jobs waiting fail."""
-        self.video_close(why)
+        """Fail outstanding jobs. Only an interrupted wireless P4 player can wait."""
+        if self.reconnect is None:
+            self.video_close(why)
+        else:
+            self.check_reconnect()
         while True:
             try:
                 job = self.jobs.get_nowait()
@@ -4255,6 +4661,11 @@ class Control:
         meanwhile). None, or why not."""
         svc, cfg = self.svc, self.svc.cfg
         ssid = cfg.get("wifi_ssid")
+        # A setup command wakes a sleeping cable session. Allow HELLO to finish before WIFI_SET.
+        if svc.live is None and svc.status.get("state") == "asleep" and svc.kind in ("usb", "grove"):
+            deadline = time.monotonic() + min(6.0, timeout)
+            while svc.live is None and time.monotonic() < deadline:
+                time.sleep(.1)
         if svc.live is None or svc.kind not in ("grove", "usb"):
             return "plug the CYD in by Grove or USB to give it the network first"
         if not ssid:
@@ -4650,6 +5061,8 @@ class Control:
             why = "no CYD link"
         elif svc.kind == "wifi" and svc.cfg.get("setup") != "grove_wifi":   # grove_wifi borrows Grove for it
             why = "the CYD is linked over Wi-Fi: updates need a cable"
+        elif svc.kind == "grove" and svc.cfg.get("setup") in P4_SETUPS:
+            why = "P4 updates require USB"
         elif not supports(info, "ota"):
             why = "the CYD runs firmware %s, too old to update over its link: use the CYD Screen app" % info["fw"]
         elif sd_ota_why(info):
@@ -4744,12 +5157,12 @@ class Control:
     def video_close(self, why=None, m=None):
         """Ends the video: ffmpeg and yt-dlp killed, the result kept for video-state, the mirror back on its own
         source (m, on the screen loop). why: it ended in an error."""
+        self.reconnect = None
         v = self.vsrc
         if v is None:
             return
         state, msg = v.state, v.msg
         stats = dict(v.stats(), **self._mirror_video())
-        v.close()
         if why:
             state, msg = "error", why
         elif state in ("playing", "idle"):
@@ -4757,7 +5170,9 @@ class Control:
         self.video.update(stats, state=state, msg=msg)
         if state == "error":   # 0.15.10: a failed link (yt-dlp, ffmpeg) is in the log too, not only video-state
             log.warning("video ended: %s", msg or "error")
-        self.vsrc, self.vstop = None, False   # after the result is kept: video-state never sees "playing" again
+        self.vsrc, self.vstop = None, False
+        # Detach before close changes the state to idle, so tick cannot overwrite a link error.
+        v.close()
         if m is not None:
             self.svc.apply_mode(m, self.svc.mode)   # the framebuffer (or the mode's own picture) again, sent whole
         if self.op == "video":
@@ -4790,7 +5205,30 @@ class Control:
             half = picture == "half" and supports(svc.info, "zoom")
             w, h = svc.info["w"], svc.info["bar_y"]
             try:
-                v = start_video(source, w // 2 if half else w, h // 2 if half else h, sink, seconds=seconds)
+                stream = getattr(m, "stream", None)
+                fps = p4stream.rate(svc.cfg.get("p4_fps")) if stream else 30
+                if stream and getattr(stream, "transport", None) == "p4_uart" and svc.cfg.get("p4_stream") == "auto":
+                    fps = min(20, fps)
+                direct = adaptive = None
+                if stream and not half and (w,h) == (800,480) and m.codec in ("auto", "jpeg"):
+                    mode = svc.cfg.get("p4_stream")
+                    if mode in p4stream.SIZES:
+                        direct = mode
+                        w,h = p4stream.SIZES[mode]
+                    elif mode == "auto":
+                        try:
+                            adaptive = p4stream.AdaptiveVideo(fps)
+                            direct = "auto"
+                        except (OSError, AttributeError):
+                            log.warning("FFmpeg scaler unavailable, using full-size player")
+                v = start_video(source, w // 2 if half else w, h // 2 if half else h, sink,
+                                seconds=seconds, fps=fps, adaptive=adaptive,
+                                pattern_size=(800, 480) if direct else None)
+                v.direct_mode = direct
+                if source == "pattern" and stream:
+                    v.pattern_hud = p4stream.PatternHUD()
+                if stream:
+                    stream.fps = fps
             except ValueError as e:
                 return _err(str(e))
             if self.vsrc is not None:   # never leave a second ffmpeg behind
@@ -4814,6 +5252,8 @@ class Control:
         if v is not None:
             st.update(v.stats(), state=v.state, msg=v.msg, paused=v.paused, muted=v.muted, volume=v.volume,
                       position_s=round(v.position_s(), 1), length_s=v.length_s, sound=bool(v.sound), **self._mirror_video())
+        if self.reconnect:
+            st.update(msg="Reconnecting to P4", reconnecting=True)
         st["errors"] = getattr(self.svc.live, "recoveries", 0)
         ff, yt = video_why("pattern"), video_why("url:")
         st["sources"] = {"pattern": {"ok": not ff}, "file": {"ok": not ff}, "url": {"ok": not (ff or yt)}}
@@ -4946,6 +5386,13 @@ class Control:
     def cmd_sinks(self, r):
         return dict(audio_sinks(), ok=True)
 
+    def cmd_jp1(self, r):
+        def ask(m):
+            if not supports(m.info, "io"):
+                return _err("JP1 inputs unavailable")
+            return {"ok": True, "inputs": read_jp1(m.link)}
+        return self.run(ask, 5.0)
+
     def cmd_diag(self, r):
         def ask(m):
             if not supports(self.svc.info, "diag"):
@@ -4956,7 +5403,7 @@ class Control:
                 return _err(str(e))
         return self.run(ask, 5.0)
 
-    COMMANDS = {"status": cmd_status, "settings": cmd_settings, "set": cmd_set, "scan": cmd_scan,
+    COMMANDS = {"jp1": cmd_jp1, "status": cmd_status, "settings": cmd_settings, "set": cmd_set, "scan": cmd_scan,
                 "ble-scan": cmd_ble_scan, "sd": cmd_sd,
                 "cast-scan": cmd_cast_scan, "cast-start": cmd_cast_start, "cast-stop": cmd_cast_stop,
                 "cast-resume": cmd_cast_resume, "cast-accept": cmd_cast_accept, "cast-approve": cmd_cast_approve,

@@ -2,6 +2,7 @@
 
 Imported by cydscreen.py; installed next to it. No shell anywhere: every value that reaches a command line is checked."""
 import json
+import p4stream
 import os
 import re
 import signal
@@ -43,13 +44,16 @@ def audio_sinks(run=subprocess.run):
 class VideoSource:
     """A source for Mirror: read() the newest frame. state: playing, done, error, idle (stopped)."""
 
-    def __init__(self, w, h, steps, run=subprocess.Popen, seconds=0):
+    def __init__(self, w, h, steps, run=subprocess.Popen, seconds=0, adaptive=None):
         """steps: how to build the ffmpeg command line once its input is known (see start_video)."""
         self.w, self.h, self.run, self.seconds = w, h, run, seconds
         self.state, self.msg = "playing", ""
         self.made = self.shown = 0     # frames ffmpeg made, frames the mirror took
         self.t0, self.t1 = time.monotonic(), None
-        self.black = bytes(2 * w * h)
+        self.adaptive, self.last_scaled = adaptive, None
+        self.target = (480, 288) if adaptive and adaptive.policy.fps > 30 else (640, 384)
+        self.direct_mode = None
+        self.rendered = self.black = bytes(2 * w * h)
         self.latest, self.fresh = None, False
         self.procs, self.lock = [], threading.Lock()
         self.stopped = False
@@ -67,6 +71,17 @@ class VideoSource:
 
     # ---- the mirror's side ----
     def read(self):
+        if self.adaptive:
+            f = self.latest
+            if self.paused or f is None or f is self.last_scaled:
+                return self.rendered
+            self.fresh = False
+            # Let the reader prepare the next frame while the encoder and Wi-Fi send this one.
+            self.target = self.adaptive.policy.choose(time.monotonic(), True)
+            (self.w, self.h), self.rendered = f
+            self.last_scaled = f
+            self.shown += 1
+            return self.rendered
         if self.paused:
             return self.hold or self.black
         f = self.latest
@@ -204,11 +219,27 @@ class VideoSource:
                     if self.paused:   # paused while it was being found or restarted
                         self.hold = self.latest
                         self._freeze(p)
-                n = 2 * self.w * self.h
+                if self.adaptive:
+                    header = p.stdout.readline(512)
+                    if header:
+                        geometry = p4stream.yuv_header(header)
+                        w,h = geometry[:2]
+                        n = w*h + 2*((w+1)//2)*((h+1)//2)
+                else:
+                    n = 2 * self.w * self.h
                 while not self.stopped:
+                    if self.adaptive:
+                        marker = p.stdout.readline(512)
+                        if not marker:
+                            break
+                        if not marker.startswith(b"FRAME") or not marker.endswith(b"\n"):
+                            raise ValueError("invalid video frame header")
                     buf = p.stdout.read(n)
                     if len(buf) < n:
                         break
+                    if self.adaptive:
+                        target = self.target
+                        buf = (target, self.adaptive.convert((geometry, buf), target))
                     self.latest, self.fresh = buf, True
                     self.made += 1
                     if self.made == 1 and self.msg.endswith("…"):   # a progress message ("starting…"): it has started
@@ -232,6 +263,8 @@ class VideoSource:
         except (OSError, ValueError, subprocess.SubprocessError) as e:
             self._fail(str(e) or "could not start")
         finally:
+            if self.adaptive:
+                self.adaptive.close()
             self.t1 = time.monotonic()
 
 
@@ -290,17 +323,25 @@ def _file_length(path):
         return None
 
 
-def start_video(source, w, h, sink=None, run=subprocess.Popen, seconds=0):
+def start_video(source, w, h, sink=None, run=subprocess.Popen, seconds=0, fps=30, adaptive=None, pattern_size=None):
     """A VideoSource playing source ("pattern", "file:<name>" in VIDEOS, "url:<link>") at w x h; the sound goes to
     sink (a PipeWire sink name) when given. ValueError says what is wrong with the arguments."""
     if sink is not None and not SINK_RE.fullmatch(sink):
         raise ValueError("sink: not an audio output name")
     W, H = int(w), int(h)
     vf = "scale=%d:%d:force_original_aspect_ratio=decrease,pad=%d:%d:(ow-iw)/2:(oh-ih)/2" % (W, H, W, H)
+    if pattern_size and pattern_size != (W, H):
+        vf = vf.replace(",pad=", ":flags=fast_bilinear,pad=")
     t = ["-t", str(int(seconds))] if seconds else []   # on each output: the tone and the sound end with the picture
     head = ["ffmpeg", "-nostdin", "-loglevel", "error"]
-    # the picture, at most 30 fps, the whole picture inside the CYD's area (black bars, not stretched)
-    video = ["-map", "0:v:0"] + t + ["-vf", vf, "-r", "30", "-f", "rawvideo", "-pix_fmt", "rgb565le", "pipe:1"]
+    if fps not in (20, 30, 45, 60):
+        raise ValueError("fps: choose 20, 30, 45 or 60")
+    # the picture, the whole picture inside the CYD's area (black bars, not stretched)
+    video = ["-map", "0:v:0"] + t + ["-vf", vf, "-r", str(fps), "-f", "rawvideo", "-pix_fmt", "rgb565le", "pipe:1"]
+
+    if adaptive:
+        # Leave geometry untouched until the mirror knows the size needed for this frame.
+        video = ["-map", "0:v:0"] + t + ["-r", str(fps), "-pix_fmt", "yuv420p", "-f", "yuv4mpegpipe", "pipe:1"]
 
     def audio(n):   # the sound to the sink only, a second output: only for a source that has sound
         return ["-map", "%d:a:0" % n] + t + ["-f", "pulse", "-device", sink, "cydscreen video test"] if sink else []
@@ -316,7 +357,7 @@ def start_video(source, w, h, sink=None, run=subprocess.Popen, seconds=0):
     if source == "pattern":
         def steps(v, at=0.0):   # a test tone with the picture, when there is somewhere to play it
             v.sound = bool(sink)
-            ins = ["-re", "-f", "lavfi", "-i", "testsrc2=size=%dx%d:rate=30" % (W, H)]
+            ins = ["-re", "-f", "lavfi", "-i", "testsrc2=size=%dx%d:rate=%d" % (*(pattern_size or (W, H)), fps)]
             if sink:
                 ins += ["-re", "-f", "lavfi", "-i", "sine=frequency=440"]
             return head + ins + video + audio(1)
@@ -359,4 +400,4 @@ def start_video(source, w, h, sink=None, run=subprocess.Popen, seconds=0):
             return head + ins + video + (audio(len(urls) - 1) if sink and sound else [])
     else:
         raise ValueError("source: pattern, file:<name> or url:<link>")
-    return VideoSource(w, h, steps, run, seconds)
+    return VideoSource(w, h, steps, run, seconds, adaptive)

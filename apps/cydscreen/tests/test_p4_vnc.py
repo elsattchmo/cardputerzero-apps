@@ -144,7 +144,7 @@ class P4Vnc(test_p4_firmware.P4Firmware):
         bits = struct.unpack_from("<I", self.link.request(cz.CAPS, b"", cz.CAPS_R), 16)[0]
         self.assertTrue(bits >> 28 & 1)
         self.assertTrue(cz.supports(self.info, "vnc"))
-        self.assertEqual(self.info["fw"], "1.2.4")
+        self.assertEqual(self.info["fw"], "1.3.4")
 
     def test_start_with_wifi_off_unset_or_unjoined_fails_with_why(self):
         for why, code in (("1", 1), ("2", 2), ("3", 3)):

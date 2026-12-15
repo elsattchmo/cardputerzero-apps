@@ -34,7 +34,7 @@ Community notes with schematic sheets: [ultramcu/guition-jc4880p443c-i-w](https:
 | ESP32-C6 (SDIO slot 1, esp_hosted) | CLK **18**, CMD **19**, D0-D3 **14/15/16/17**, C6 reset **GPIO54** (active high) |
 | USB-C (full speed) | P4 USB-Serial/JTAG (303A:1001), GPIO24/25: flashing and console |
 | USB-C (high speed) | USB OTG (host/device), no console |
-| UART0 (CN2) | GPIO37 / GPIO38 (which one is TX is not documented (?)) |
+| UART0 (CN2) | GPIO37 TX (CN2-2) / GPIO38 RX (CN2-3), see [data cable](DOCK.md#cn2-data-cable) |
 | UART1 (J5) and RS485 (J4, MAX485) | GPIO26 / GPIO27. RS485 is powered only from USB/VIN, so it doesn't work on battery |
 | Battery (IP5306 charger, CN4) | sense **GPIO53** (ADC2_CH4), divider x1.68; reads ~4.2 V even with no cell fitted |
 | Buttons | BOOT **GPIO35** (active low, strap), SW2 reset, SW3 power |
@@ -76,7 +76,7 @@ The board draws about **1.6 W** at normal brightness (5 V, ~320 mA), mostly the
 backlight. Everything on the CardputerZero's USB, Grove and EXT shares **under
 3 W** on average (`docs/HARDWARE.md`). Pick one:
 
-1. **Fit a LiPo** on the board's CN4 (IP5306 charger). The USB cable then only tops it up, and the board survives unplugging, which Wi-Fi fallback needs.
+1. **Leave CN4 empty** and use a protected 5 V power bank with Wi-Fi for independent operation. See [Battery](docs/GUIDE.md#battery).
 2. **Dim the backlight** (`czscreen --backlight 40`). Auto-dim after 60 s is built in.
 3. **Power the board separately**, for example a Cap with its own 5 V input feeding the board and the CardputerZero.
 

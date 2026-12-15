@@ -57,7 +57,7 @@ The P4 board does the same job with much more of everything:
 | **GUITION JC4880P443** | `JC4880P443C_I_W` is the **open** version (the bare board, glass 114.4 x 66.8 mm). `JC4880P443C_I_W_Y` comes with Guition's **back shell** (117.01 x 69.41 mm, 13.8 mm deep, 4 x 2 mm holes). The electronics are the same |
 | **USB-A to USB-C data cable** | Short, and able to carry data (some cheap cables are charge-only). This is the easiest link |
 | microSD card (optional) | Formatted **FAT32** if the board itself should read it (see [microSD card](#microsd-card)) |
-| 1S Li-ion/LiPo cell (optional) | With a protection circuit, for CN4. Read [Battery](#battery) first: small cells need care |
+| Optional extra runtime | A protected 5 V power bank with a suitable continuous output rating. See [Battery](#battery). |
 | A PC with esptool 5.x (first flash only) | Or esptool 5.x in a Python venv on cp0. See [First start](#first-start) |
 
 3D models of both versions, for designing a case: [mech/README.md](../mech/README.md).
@@ -115,41 +115,21 @@ The board draws about **1.6 W** at normal brightness (5 V, about 320 mA), mostly
 USB, Grove and EXT ports shares **under 3 W** on average. Ways to stay within it:
 
 1. Keep the default **Brightness** (60%) and the **On battery** cap (40%); see [Settings reference](#settings-reference).
-2. Fit a battery on the board's CN4, so the board carries its own load (read [Battery](#battery) first).
-3. Power the board separately (any 5 V on its other USB-C or CN2 pin 1) and use cp0's cable for data.
+2. For independent power use a rated 5 V power bank and Wi-Fi. Leave CN4 empty.
+3. For a wired setup use one power source per board. Verify VBUS isolation and device detection before using a separately powered USB link.
 
 Without any of these, expect brown-outs at full brightness, especially with Ethernet or other USB devices on cp0.
 
 ## Battery
 
-The board has an **IP5306** charger and a battery connector, **CN4** (pin 1 BAT+, pin 2 BAT−). With a 1S Li-ion or
-LiPo cell (3.7 V, with a protection circuit) the board runs from its own battery, rides through cable pulls (which
-the [Wi-Fi fallback](#wi-fi-and-bluetooth) needs), and cp0's battery lasts longer.
+Leave CN4 empty for this build. The fitted IP5306 is reported to lack I2C charge control.
+[Injoinic's IP5306 data sheet](https://www.injoinic.com/api/static/uploads/20250528/20250528180813_6836e08d3eb50.pdf)
+lists up to 2.1 A charging and 2.4 A boost output. Actual cell current depends on the board and supply.
+Neither capacity alone nor a protection circuit establishes that a cell can accept that charge current.
+A second charger in parallel leaves the onboard charger connected.
 
-**Check before you plug in:**
-
-- **Polarity.** Red and black on these small plugs are often swapped between suppliers. Match + and − to the marks at
-  CN4 with a meter. A reversed cell can destroy the charger.
-- **Charge current.** This is the plain IP5306, without the I2C control version: the firmware can't set its charge
-  current. It charges as fast as the chip allows (it handles about 2.4 A in total), which suits a large cell, not a
-  small one.
-- **Small cells (for example a BL-5C phone battery, or anything under about 1000 mAh) shouldn't sit on CN4.** Charge
-  them with a **separate charger module** whose current you set, such as a **TP4056** module with its programming
-  resistor (Rprog) changed to about 0.5C of the cell. Common TP4056 values:
-
-  | Rprog | Charge current |
-  |---|---|
-  | 10 kΩ | 130 mA |
-  | 5 kΩ | 250 mA |
-  | 3 kΩ | 400 mA |
-  | 2 kΩ | 580 mA |
-  | 1.2 kΩ | 1000 mA (the module's default) |
-
-- **cp0's port.** With a flat battery the IP5306 may pull more than cp0's port should give. Check with an inline USB
-  meter; if it is high, give the board its own 5 V and use cp0's cable for data only.
-- The board's port toward cp0 only takes power in: the board's battery can't charge cp0.
-- The battery sense pin (GPIO53) reads about 4.2 V even with no cell fitted, so don't trust it as a "battery
-  present" check.
+Use a complete protected power bank through a supported 5 V input. Keep the two batteries electrically separate.
+Disconnect the external supply before attaching a powered flash cable. GPIO53 can read about 4.2 V with no cell fitted.
 
 ## First start
 
@@ -345,9 +325,9 @@ Your home Wi-Fi works, and so does cp0's own hotspot.
 
 With **Setup: USB**, the **Wi-Fi radio** on and a network set, the board joins that network in the background. Then:
 
-1. Pull the USB cable: the picture **carries on over Wi-Fi** (the board needs power from somewhere: a battery on CN4
-   or another 5 V supply).
-2. Plug it back in: the picture goes back to the **USB** link.
+1. With a verified independent power path, disconnect USB data. The picture should continue over Wi-Fi.
+   Otherwise power down, disconnect USB and boot on the independent supply.
+2. To restore USB, remove independent power first unless the link has verified power isolation.
 
 This also works after a restart with the cable out: cydscreen remembers the board and finds it again by its mDNS name
 if its address changed. Wi-Fi is much slower than USB (TCP about 2-4 MB/s), so the picture uses JPEG there.

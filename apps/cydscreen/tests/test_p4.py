@@ -607,6 +607,9 @@ class UsbBulk(unittest.TestCase):
         ports = []
 
         class OneShot:
+            def configure_stream(self, kind, mode):
+                self.transport, self.profile = kind, mode
+
             def __init__(self, link, src, info, **kw):
                 self.link, self.info, self.limit = link, info, 1 << 30
                 ports.append(link.port)
@@ -1187,6 +1190,9 @@ class FallbackAfterRestart(unittest.TestCase):
         ports = []
 
         class OneShot:
+            def configure_stream(self, kind, mode):
+                self.transport, self.profile = kind, mode
+
             def __init__(self, link, src, info, **kw):
                 self.link, self.info, self.limit = link, info, 1 << 30
                 ports.append(link.port)
@@ -1254,6 +1260,9 @@ class SleepOverBulk(unittest.TestCase):
         svc.keys = types.SimpleNamespace(key=lambda k, d: self.keys.append((k, d)), release_all=lambda: None)
 
         class Picture:
+            def configure_stream(self, kind, mode):
+                self.transport, self.profile = kind, mode
+
             raise_ = cz.CydSleep   # the hook's low-battery guard, then (second session) the end of the test
 
             def __init__(self, link, src, info, **kw):

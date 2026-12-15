@@ -31,6 +31,7 @@ int cyd_views_editing(const cyd_views_t *v);     /* typing the video link: every
  * typing); the selected row. A host selects with Up/Down, then sends Enter */
 int cyd_views_row_at(const cyd_views_t *v, int x, int y, int w, int h, int px, int py);
 int cyd_views_sel(const cyd_views_t *v);
+void cyd_views_screen(cyd_views_t *v, int p4);
 void cyd_views_set_row_h(cyd_views_t *v, int h); /* touch: rows this tall (draw and row_at); 0: the views' own */
 void cyd_views_demo(cyd_views_t *v);             /* screenshots: a running service, a link playing, Notes on the CYD */
 extern void (*cyd_views_redraw)(void);           /* the host draws and shows its screen now (before a long ask) */

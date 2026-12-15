@@ -7,6 +7,7 @@ import time
 
 import cydbar
 import cydhome
+import p4stream
 
 try:
     import cairo
@@ -212,11 +213,68 @@ RADIOS = {"wifi_radio": "Wi-Fi radio", "bt_radio": "Bluetooth radio"}   # Settin
 SD_MODES = {"board": "Board", "cp0": "cp0 drive", "off": "Off"}   # Settings' microSD row (boards with the slot)
 
 
-def custom_layout():
-    lay = {"order": (84, 60, 348, 92), "wifi_radio": (84, 162, 348, 92), "bt_radio": (84, 264, 348, 92),
-           "sd_mode": (84, 366, 348, 92)}
-    # no Stat rows: big Home's tiles are fixed
-    lay.update(("ca%d" % i, (444, 60 + 102 * i, 348, 92)) for i in range(4))
+# Labels, persisted values, display names and defaults shared by drawing and touch.
+def _switch(label, default="on"):
+    return label, {"off": "Off", "on": "On"}, default
+
+
+def _levels(label, numbers, default):
+    return label, {str(n): ("%d%%" % n if n else "Never") for n in numbers}, default
+
+
+_TIMES = {"0": "Never", "30": "30 sec", "60": "1 min", "300": "5 min", "900": "15 min"}
+CONTROLS = {
+    "p4_stream": ("Video profile", p4stream.MODES, "auto"),
+    "p4_fps": ("Frame cap", {n: n + " FPS" for n in p4stream.RATES}, "30"),
+    "brightness": _levels("Brightness", (25, 40, 60, 80, 100), "60"),
+    "battery_brightness": _levels("Battery brightness", (20, 30, 40, 60), "40"),
+    "battery_low": _levels("Low battery sleep", (0, 10, 15, 25), "15"),
+    "follow_backlight": _switch("Follow CP0 light"),
+    "wake_touch": _switch("Wake on touch"),
+    "fill": ("Picture fit", {"off": "1:1", "on": "Stretch", "zoom": "Zoom", "full": "Full screen"}, "off"),
+    "codec": ("Encoding", {"auto": "Auto", "zlib": "Lossless", "jpeg": "JPEG"}, "auto"),
+    "quality": ("Mirror JPEG quality", {s: s for s in ("60", "70", "80", "90")}, "80"),
+    "sleep_after": ("Sleep on power", _TIMES, "60"),
+    "battery_sleep_after": ("Sleep on battery", _TIMES, "30"),
+    "app_idle": _switch("Slow idle apps"),
+    "keys": _switch("Touch keys"),
+    "key_bar": _switch("Key bar"),
+    "status_line": _switch("Status line"),
+    "touch": _switch("Touch to CP0", "off"),
+    "screensaver": ("Screensaver", {"off": "Off", "maze": "Maze"}, "off"),
+}
+DIALS = {"brightness", "battery_brightness", "battery_low", "quality", "p4_fps"}
+QUICK = ("p4_stream", "p4_fps", "brightness", "fill", "sleep_after", "wake_touch")
+SECTIONS = {
+    "Video": ("p4_stream", "p4_fps", "codec", "quality", "fill", "status_line"),
+    "Power": ("brightness", "battery_brightness", "sleep_after", "battery_sleep_after", "battery_low", "follow_backlight"),
+    "Touch": ("keys", "touch", "wake_touch", "key_bar", "screensaver", "more"),
+    "Device": ("app_idle", "more", "wifi_radio", "bt_radio", "sd_mode"),
+    "Home": ("order", "ca0", "ca1", "ca2", "ca3"),
+}
+PROFILE_HINT = {"auto": "Adaptive resolution", "sharp": "800 x 480 locked", "balanced": "640 x 384 locked",
+                "smooth": "480 x 288 locked", "performance": "400 x 240 locked"}
+
+
+def custom_layout(section="Quick", advanced=False, sd=False, radio=True, gpio=False):
+    tabs = tuple(SECTIONS) + (("GPIO",) if gpio else ()) if advanced else ("Quick", "Home")
+    if section not in tabs:
+        section = tabs[0]
+    lay = {"ui_easy": (84, 58, 97, 48), "ui_advanced": (181, 58, 121, 48)}
+    for i, tab in enumerate(tabs):
+        x = 316 + 476*i//len(tabs)
+        lay["tab_" + tab] = (x, 58, 316 + 476*(i+1)//len(tabs) - x, 48)
+    if section == "GPIO":
+        return lay
+    keys = QUICK if section == "Quick" else SECTIONS[section]
+    visible = [k for k in keys if (k != "sd_mode" or sd) and (k not in RADIOS or radio)]
+    for i, k in enumerate(visible):
+        x, y = 84 + 360*(i%2), 118 + 108*(i//2)
+        if k in DIALS:
+            lay["dec_" + k] = (x, y, 64, 98)
+            lay[k] = (x+64, y, 284, 98)
+        else:
+            lay[k] = (x, y, 348, 98)
     return lay
 
 
@@ -280,10 +338,16 @@ class BigSource:
         self._keys, self._scene, self._out = {}, None, None
         self._net, self._rates_seen = collections.deque(maxlen=24), None   # (rx, tx) totals, one per HUD tick
         self._icons = {}
-        self.radios = {}  # the Settings page's radio rows: wifi_radio, bt_radio as the settings say (Top.refresh_home)
+        self.radios = {k: "on" for k in RADIOS}  # the Settings page's radio rows: wifi_radio, bt_radio as the settings say (Top.refresh_home)
         self.ble = None   # the Bluetooth page: None scanning, a reason it failed, or the devices strongest first
         self.sd = ""      # the board's microSD card in a few words (boards with CAPS sd): Tools' title shows it
         self.sd_mode = "board"   # the Settings page's microSD row (shown once the board reported a card slot)
+        self.p4_stream = "auto"
+        self.p4_fps = "30"
+        self.advanced, self.section = False, "Quick"
+        self.has_gpio, self.jp1 = False, ()
+        self.values = {k: default for k, (_, _, default) in CONTROLS.items()}
+        self.connection = ""
         # the Cast page (Top fills it): rows None while scanning, [((host, port), title, sub)]; last (host, port);
         # accept: Accept casts on or off (None: the board can't); allowed: its devices allowed always [(addr, name)]
         self.cast = {"network": "", "rows": None, "msg": "", "wifi_off": False, "last": None, "accept": None,
@@ -323,7 +387,7 @@ class BigSource:
         elif self.view == "tools":
             lay.update((k, TOOL_BOX[i]) for i, (k, _, _) in enumerate(TOOLS))
         elif self.view == "custom":
-            lay.update((k, b) for k, b in custom_layout().items() if k != "sd_mode" or self.sd)
+            lay.update(self._settings_layout())
         elif self.view == "cast":
             n = min(len(self.cast["rows"] or ()), self._cast_nrows())
             lay.update(("cast_row%d" % i, (84, 60 + 52 * i, 708, 46)) for i in range(n))
@@ -361,7 +425,8 @@ class BigSource:
             if self.rates:
                 self._net.append(tuple(sum(v[i] for v in self.rates.values()) for i in (0, 1)))
         small = self.view in DELEGATED or self.menu
-        scene = (self.view, bool(self.confirm), small)
+        scene = (self.view, bool(self.confirm), small,
+                 (self.advanced, self.section, bool(self.sd), bool(self.radios), self.has_gpio, len(self.jp1)) if self.view == "custom" else None)
         if scene != self._scene:
             self._scene, self._keys = scene, {}
             ctx = cairo.Context(self._surf)
@@ -521,19 +586,110 @@ class BigSource:
                 (CAST_ADD["cast_cancel"], pk == "cast_cancel", lambda c: self._big_button(
                     c, CAST_ADD["cast_cancel"], "Cancel  (Esc)", None, pk == "cast_cancel", centre=True))]
 
+    def _settings_layout(self):
+        return custom_layout(self.section, self.advanced, bool(self.sd), bool(self.radios), self.has_gpio)
+
     def _custom_parts(self, hud, pk):
-        lay = custom_layout()
-        rows = [("cs%d" % i, "Stat %d" % (i + 1), cydhome.STAT_NAMES.get(k, k)) for i, k in enumerate(self.stats)]
-        rows.append(("order", "App order", "Recent first" if self.order == "recent" else "A–Z"))
-        rows += [(k, name, "On" if self.radios.get(k) == "on" else "Off") for k, name in RADIOS.items()]
-        if self.sd:
-            rows.append(("sd_mode", "microSD card", SD_MODES.get(self.sd_mode, "Board")))
-        rows += [("ca%d" % i, "Quick action %d" % (i + 1), cydhome.action_name(a, self.installed))
-                 for i, a in enumerate(self.actions)]
-        return [(HEAD, (), lambda c: self._head(c, "Settings", "Home screen"))] + [
-            (lay[k], (sub, val, pk == k), lambda c, k=k, sub=sub, val=val: self._big_button(c, lay[k], val, sub,
-                                                                                          pk == k, sub_above=True))
-            for k, sub, val in rows if k in lay]
+        lay = self._settings_layout()
+        link = hud.get("cyd_link") or self.connection
+        section = self.section
+        if "tab_" + section not in lay:
+            section = "Video" if self.advanced else "Quick"
+        meta = "P4   /   800 x 480   /   " + (link or "Display")
+        parts = [(HEAD, (meta,), lambda c: self._head(c, "CYD Screen", meta))]
+        for k, box in lay.items():
+            if k.startswith("dec_"):
+                continue
+            if k.startswith(("tab_", "ui_")):
+                title = k[4:] if k.startswith("tab_") else k[3:].title()
+                selected = k == "tab_" + section or k == ("ui_advanced" if self.advanced else "ui_easy")
+                parts.append((box, (title, selected, pk == k), lambda c, b=box, t=title, s=selected, down=pk == k:
+                              self._option(c, b, t, s, down)))
+                continue
+            if k in DIALS:
+                x,y,_,_ = lay["dec_" + k]
+                box = (x,y,348,98)
+            if k in CONTROLS:
+                label, choices, default = CONTROLS[k]
+                raw = self.values.get(k, default)
+                value = choices.get(raw, raw)
+            elif k in RADIOS:
+                label, value = RADIOS[k], "On" if self.radios.get(k) == "on" else "Off"
+            elif k == "sd_mode":
+                label, value = "microSD card", SD_MODES.get(self.sd_mode, "Board")
+            elif k == "order":
+                label, value = "App order", "Recent first" if self.order == "recent" else "A to Z"
+            elif k == "more":
+                label, value = "Keyboard app", "All controls"
+            else:
+                i = int(k[2:])
+                label, value = "Quick action %d" % (i+1), cydhome.action_name(self.actions[i], self.installed)
+            down = pk in (k, "dec_" + k)
+            parts.append((box, (k, label, value, down), lambda c, b=box, k=k, l=label, v=value, d=down:
+                          self._control(c, b, k, l, v, d)))
+        if section == "GPIO":
+            for i, (contact, pin, level) in enumerate(self.jp1):
+                box = (84 + (i % 2)*360, 116 + (i // 2)*65, 348, 58)
+                parts.append((box, (contact, pin, level),
+                              lambda c, b=box, j=contact, p=pin, v=level: self._input(c, b, j, p, v)))
+            note = ("JP1   /   Digital inputs with pull-ups   /   GPIO30 and 31 reserved for UART"
+                    if len(self.jp1) == 8 else "JP1   /   10 digital inputs with pull-ups" if self.jp1 else "Waiting for JP1 inputs")
+            parts.append(((84, 444, 708, 36), (note,), lambda c: text(c, 90, 467, note, 15, "dim")))
+            return parts
+        notes = {"Power": "Brightness follows the lower limit while the CP0 is on battery.",
+                 "Touch": "Key bar and touch routing apply when mirroring the CP0.",
+                 "Device": self.sd or "Use All controls for connections, tools and firmware.",
+                 "Home": "Tap a slot to cycle through the available shortcuts."}
+        hint = notes.get(section, PROFILE_HINT.get(self.p4_stream, "") + "    /    Full video    /    Restart playback to apply")
+        if self.values.get("codec") == "zlib" and section in ("Quick", "Video"):
+            hint = "Lossless encoding is selected. Video profiles need Auto or JPEG."
+        parts.append(((84, 444, 708, 36), (hint,), lambda c: text(c, 90, 467, fit(c, hint, 15, 692), 15, "dim")))
+        return parts
+
+    def _input(self, ctx, box, contact, pin, level):
+        x, y, w, h = box
+        card(ctx, *box, r=10)
+        text(ctx, x+16, y+36, "JP1-%02d" % contact, 16, "dim", True)
+        text(ctx, x+108, y+37, "GPIO %d" % pin, 20, "fg", True)
+        text(ctx, x+288, y+37, "HIGH" if level else "LOW", 19, "green" if level else "accent", True, "centre")
+
+    def _option(self, ctx, box, title, selected, down):
+        x,y,w,h = box
+        _fill(ctx, (x+1,y+1,w-2,h-2), "fg" if down else "accent" if selected else "panel", 8)
+        text(ctx, x+w/2, y+30, title, 16, "bg" if selected or down else "fg", True, "centre")
+
+    def _control(self, ctx, box, k, label, value, down):
+        x,y,w,h = box
+        if down:
+            _fill(ctx, box, "edge")
+        else:
+            card(ctx, *box, r=12)
+        if k in DIALS:
+            for xx, sign in ((x+32,"-"),(x+w-32,"+")):
+                _fill(ctx, (xx-22,y+21,44,56), "edge" if not down else "panel", 9)
+                text(ctx, xx, y+58, sign, 28, "fg", True, "centre")
+            text(ctx, x+w/2, y+25, label, 16, "dim", True, "centre")
+            text(ctx, x+w/2, y+64, value, 29, "fg", True, "centre")
+            choices = tuple(CONTROLS[k][1].values())
+            for i, option in enumerate(choices):
+                n = 172/len(choices)
+                _fill(ctx, (x+88+i*n,y+78,n-4,5), "accent" if option == value else "edge", 2)
+            return
+        text(ctx, x+20, y+31, label, 17, "dim", True)
+        text(ctx, x+20, y+70, fit(ctx, value, 24, 246, True), 24, "fg", True)
+        if value in ("On", "Off"):
+            on = value == "On"
+            _fill(ctx, (x+w-80,y+34,60,32), "green" if on else "edge", 16)
+            _rgb(ctx,"fg")
+            ctx.arc(x+w-(36 if on else 64), y+50, 12, 0, 2*math.pi)
+            ctx.fill()
+        else:
+            _rgb(ctx, "accent")
+            ctx.set_line_width(3)
+            ctx.move_to(x+w-36, y+41)
+            ctx.rel_line_to(8,8)
+            ctx.rel_line_to(-8,8)
+            ctx.stroke()
 
     # ---- drawing ----
     def _rail(self, ctx, pk):
@@ -776,8 +932,8 @@ class BigSource:
         if centre:
             text(ctx, x + w / 2, y + h / 2 + 6, title, 16, col, True, "centre")
         elif sub_above:
-            text(ctx, x + 18, y + 32, sub, 13, dim)
-            text(ctx, x + 18, y + 64, fit(ctx, title, 20, w - 36, True), 20, col, True)
+            text(ctx, x + 18, y + h/2 - 14, sub, 13, dim)
+            text(ctx, x + 18, y + h/2 + 18, fit(ctx, title, 20, w - 36, True), 20, col, True)
         else:
             text(ctx, x + 24, y + h / 2 - 4, title, 24, col, True)
             if sub:

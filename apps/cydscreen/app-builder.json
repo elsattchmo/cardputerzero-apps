@@ -2,7 +2,7 @@
   "app_name": "CYD Screen",
   "package_name": "cydscreen",
   "bin_name": "cydscreen-app",
-  "version": "0.27.0",
+  "version": "0.33.1",
   "description": "A Cheap Yellow Display (ESP32-2432S028) as a second screen: mirror, extend or swap, touch keys, sleep",
 
   "store": {

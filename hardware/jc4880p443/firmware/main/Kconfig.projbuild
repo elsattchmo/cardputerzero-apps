@@ -1,0 +1,22 @@
+menu "P4 bench diagnostics"
+    config P4_SPI_VIDEO
+        bool "Experimental SPI2 display link on JP1 GPIO28-32"
+        default n
+    config P4_GROVE_UART
+        bool "Side Grove UART display link"
+        depends on !P4_SPI_VIDEO
+        default n
+    config P4_GROVE_CN2
+        bool "Route Grove to CN2 UART0 (GPIO37 TX, GPIO38 RX)"
+        depends on P4_GROVE_UART
+        default y
+        help
+            Use the dedicated four-pin socket. Leave VIN disconnected.
+            Disable this option for the original JP1 UART2 bench cable.
+    config P4_JP1_INPUTS
+        bool "Log JP1 digital inputs with weak pull-ups"
+        depends on !P4_SPI_VIDEO
+        default n
+        help
+            Bench only. Disconnect accessories before boot. Never drives outputs.
+endmenu

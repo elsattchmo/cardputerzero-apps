@@ -114,7 +114,9 @@ class Packaging(unittest.TestCase):
 
     def test_version_matches(self):
         v = re.search(r'"version": *"([^"]+)"', read("app-builder.json")).group(1)
-        self.assertEqual(v, "0.27.0")
+        self.assertEqual(v, "0.33.1")
+        self.assertIn("host/p4stream.py", self.deb)
+        self.assertIn("host/p4jpeg.c", self.deb)
         self.assertIn('VERSION = "%s"' % v, read("host", "cydscreen.py"))
 
     def test_p4_bulk_udev_rule(self):   # 0.25.0: the service opens the P4 board's bulk interface without root

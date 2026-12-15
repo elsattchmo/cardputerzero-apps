@@ -58,7 +58,8 @@ class Setup(unittest.TestCase):
 
     def test_schema_setup_has_help_for_each_option(self):
         s = cz.SCHEMA["setup"]
-        self.assertEqual(len(s["help"]), 4)
+        self.assertIn("p4_auto", s["choices"])
+        self.assertIn("p4_uart", s["choices"])
         self.assertEqual(s["group"], "Connection")
         self.assertEqual(len(s["help"]), len(s["choices"]))
         for k in ("wifi_radio", "bt_radio"):   # 0.26.0: a CYD ignores them; the help says so

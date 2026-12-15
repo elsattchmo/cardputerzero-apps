@@ -41,3 +41,21 @@ static inline uint32_t ulTaskNotifyTake(int clear, uint32_t ms)
     pthread_mutex_unlock(&s->m);
     return n;
 }
+
+/* The display worker ORs band and whole-frame bits and consumes them together. */
+enum { eSetBits = 1 };
+static inline int xTaskNotify(TaskHandle_t h, uint32_t bits, int action)
+{
+    (void)action;
+    pthread_mutex_lock(&h->m);
+    h->note |= bits;
+    pthread_cond_signal(&h->c);
+    pthread_mutex_unlock(&h->m);
+    return pdPASS;
+}
+static inline int xTaskNotifyWait(uint32_t entry, uint32_t exit_bits, uint32_t *bits, uint32_t ms)
+{
+    (void)entry; (void)exit_bits; /* used with 0, UINT32_MAX */
+    *bits = ulTaskNotifyTake(pdTRUE, ms);
+    return *bits != 0;
+}

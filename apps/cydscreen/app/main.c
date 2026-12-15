@@ -55,8 +55,8 @@ static const opt_t OPTS[] = {
     {"mode", "Mode", {"mirror", "extend", "swap", "apps", "off"}, {"Mirror", "Extend", "Swap", "Apps", "Off"}},
     {"codec", "Encoding", {"auto", "zlib", "jpeg"}, {"Auto", "Lossless", "JPEG"}},
     {"quality", "JPEG quality", {"60", "70", "80", "90"}, {"60", "70", "80", "90"}},
-    {"setup", "Setup", {"grove", "usb", "grove_wifi", "wifi"}, {"Grove", "USB", "Grove power + Wi-Fi picture", "Own power + Wi-Fi"}},
-    {"baud", "Grove speed", {"auto", "1500000", "2000000", "2500000"}, {"Auto", "1.5 Mbaud", "2 Mbaud", "2.5 Mbaud"}},
+    {"setup", "Setup", {"grove", "usb", "grove_wifi", "wifi", "p4_uart", "p4_auto"}, {"Grove", "USB", "Grove power + Wi-Fi picture", "Own power + Wi-Fi", "P4 CN2 data only", "P4 Auto"}},
+    {"baud", "Grove speed", {"auto", "1500000", "2000000", "2500000", "3000000"}, {"Auto", "1.5 Mbaud", "2 Mbaud", "2.5 Mbaud", "3 Mbaud"}},
     {"keys", "Touch keys", {"on", "off"}, {"On", "Off"}},
     {"key_bar", "Key bar", {"on", "off"}, {"Shown", "Hidden"}},
     {"status_line", "Status line", {"on", "off"}, {"Shown", "Hidden"}},
@@ -75,6 +75,8 @@ static const opt_t OPTS[] = {
     {"wifi_radio", "Wi-Fi radio", {"on", "off"}, {"On", "Off"}},          /* boards with radio switches (the P4) */
     {"bt_radio", "Bluetooth radio", {"on", "off"}, {"On", "Off"}},
     {"sd_mode", "SD card", {"board", "cp0", "off"}, {"Board", "cp0 drive", "Off"}}, /* boards with a microSD slot (the P4) */
+    {"p4_stream", "P4 video", {"auto", "sharp", "balanced", "smooth", "performance"}, {"Auto", "Sharp", "Balanced", "Smooth", "Performance"}},
+    {"p4_fps", "P4 video FPS", {"20", "30", "45", "60"}, {"20", "30", "45", "60"}},
 };
 #define NOPTS (int)(sizeof OPTS / sizeof OPTS[0])
 #define ROW_MODE 0  /* OPTS indexes of "mode" and "fill": the views draw and change them, through the service */
@@ -83,14 +85,16 @@ static const opt_t OPTS[] = {
 #define ROW_WIFI_RADIO 20 /* OPTS indexes of the radio switches: shown only when the board has them */
 #define ROW_BT_RADIO 21
 #define ROW_SD_MODE 22 /* shown only when the linked board has a microSD slot */
+#define ROW_P4_STREAM 23
+#define ROW_P4_FPS 24
 
 static const char *DEFAULT_VAL[NOPTS] = {"mirror", "auto", "80", "grove", "auto", "on", "on", "on", "on",
                                          "60",     "60",   "on",    "40",  "15", "auto", "off", "off", "off", "30",
-                                         "auto",   "on",   "on",   "board"};
+                                         "auto",   "on",   "on",   "board", "auto", "30"};
 /* OPTS indexes: keep PAGE_OPTS in step when a row is added */
 _Static_assert(sizeof DEFAULT_VAL / sizeof DEFAULT_VAL[0] == NOPTS, "a default for every option");
 
-#define MAXKV 48
+#define MAXKV 96
 typedef struct {
     char k[MAXKV][32], v[MAXKV][256]; /* a WPA key is up to 64 characters; the status file's cant= is long */
     int n;
@@ -182,12 +186,13 @@ static void svc_state(int *active, int *enabled) {
 }
 
 /* ---- the app ---- */
-enum { P_STATUS, P_PICTURE, P_CONNECTION, P_TOUCH, P_POWER, P_TOOLS, P_VIDEO, P_SCREENS, NPAGES };
-static const char *PAGE_NAMES[NPAGES] = {"Status", "Picture", "Connection", "Touch", "Power", "Tools", "Video", "Screens"};
-static const char *TAB_NAMES[NPAGES] = {"Status", "Pic", "Conn", "Touch", "Power", "Tools", "Video", "Screen"}; /* 8 tabs: 313 of 316 px */
+enum { P_STATUS, P_PICTURE, P_CONNECTION, P_TOUCH, P_POWER, P_TOOLS, P_VIDEO, P_SCREENS, P_DIAG, NPAGES };
+static const char *PAGE_NAMES[NPAGES] = {"Status", "Picture", "Connection", "Touch", "Power", "Tools", "Video", "Screens", "Diagnostics"};
+#define ROW_UI 107
+#define ROW_IDLE 108
 #define MAXROWS 9
-static const int PAGE_OPTS[NPAGES][8] = {
-    {-1}, {0, 15, 19, 6, 7, 1, 2, -1}, {3, 4, 14, 20, 21, 22, -1}, {5, 16, -1}, {8, 9, 12, 10, 18, 17, 13, 11}, {-1}, {-1}, {-1}};
+static const int PAGE_OPTS[NPAGES][MAXROWS] = {
+    {-1}, {0, 15, ROW_P4_STREAM, ROW_P4_FPS, 1, 2, 19, 6, 7}, {3, 4, 14, 20, 21, 22, -1}, {5, 16, -1}, {8, 9, 12, 10, 18, 17, 13, 11, -1}, {-1}, {-1}, {-1}, {-1}};
 #define ROW_SERVICE 100 /* Status page actions */
 #define ROW_BOOT 101
 #define ROW_FIRMWARE 102
@@ -231,9 +236,30 @@ static long now_ms(void) {
     return t.tv_sec * 1000L + t.tv_nsec / 1000000;
 }
 
+static int advanced(const app_t *a) {
+    return !strcmp(kv_get(&a->set, "screen_ui", "easy"), "advanced");
+}
+
+static int visible(const app_t *a, int page) {
+    return advanced(a) || (page != P_TOUCH && page != P_TOOLS && page != P_DIAG);
+}
+
+static int present(const app_t *a) {
+    const char *state = kv_get(&a->st, "state", "");
+    return a->active && time(NULL) - atol(kv_get(&a->st, "updated", "0")) < 10 &&
+           (!strcmp(state, "linked") || !strcmp(state, "asleep"));
+}
+
+static int p4(const app_t *a) {
+    return present(a) && (!strcmp(kv_get(&a->st, "screen_board", ""), "p4") ||
+        !strcmp(kv_get(&a->st, "panel", ""), "JC4880P443") ||
+        (!strcmp(kv_get(&a->st, "screen_w", ""), "800") && !strcmp(kv_get(&a->st, "screen_h", ""), "480")));
+}
+
 static int page_rows(const app_t *a, int page, int *rows) {
     int n = 0;
     if (page == P_STATUS) {
+        rows[n++] = ROW_UI;
         rows[n++] = ROW_SERVICE;
         rows[n++] = ROW_BOOT;
         return n;
@@ -242,17 +268,25 @@ static int page_rows(const app_t *a, int page, int *rows) {
         rows[n++] = ROW_FIRMWARE;
         rows[n++] = ROW_BENCH;
         rows[n++] = ROW_SCAN;
-        rows[n++] = ROW_MONITOR;
+        if (!p4(a)) rows[n++] = ROW_MONITOR;
         return n;
     }
-    for (int i = 0; i < 8 && PAGE_OPTS[page][i] >= 0; i++) {
+    for (int i = 0; i < MAXROWS && PAGE_OPTS[page][i] >= 0; i++) {
         int o = PAGE_OPTS[page][i];
-        if ((o == ROW_WIFI_RADIO || o == ROW_BT_RADIO) && strcmp(kv_get(&a->st, "radio", "0"), "1"))
+        if (!advanced(a) && o != ROW_MODE && o != ROW_FILL && o != ROW_P4_STREAM && o != ROW_P4_FPS &&
+            o != ROW_SETUP && o != 9 && o != 10 && o != 12 && o != 18)
+            continue;
+        if (o == 4 && p4(a) && strncmp(kv_get(&a->set, "setup", ""), "p4_", 3))
+            continue;
+        if ((o == ROW_P4_STREAM || o == ROW_P4_FPS) && (!p4(a) || !strcmp(kv_get(&a->st, "screen_video", "1"), "0")))
+            continue;
+        if ((o == ROW_WIFI_RADIO || o == ROW_BT_RADIO) && (!present(a) || strcmp(kv_get(&a->st, "screen_radio", "0"), "1")))
             continue; /* only for a board with radio switches (the service says) */
-        if (o == ROW_SD_MODE && strcmp(kv_get(&a->st, "sd", "0"), "1"))
+        if (o == ROW_SD_MODE && (!present(a) || strcmp(kv_get(&a->st, "sd", "0"), "1")))
             continue; /* only for a board with a microSD slot */
         rows[n++] = o;
     }
+    if (page == P_POWER && advanced(a)) rows[n++] = ROW_IDLE;
     if (page == P_CONNECTION)
         rows[n++] = ROW_WIFI_NET;
     return n;
@@ -281,6 +315,13 @@ static void refresh(app_t *a, int force) {
     a->st_at = t;
     kv_load(&a->st, status_path);
     svc_state(&a->active, &a->enabled);
+    kv_load(&a->set, settings_path);
+    if (!visible(a, a->page)) a->page = P_STATUS;
+    if (present(a)) cyd_views_screen(a->views, p4(a));
+    for (int page = 0; page < NPAGES; page++) {
+        int rows[MAXROWS], n = page_rows(a, page, rows);
+        if (a->sel[page] >= n) a->sel[page] = 0;
+    }
     mon_load(a);
     if (a->fw_watch)
         fw_follow(a);
@@ -576,6 +617,22 @@ static void setup_tick(app_t *a) {
 
 static void change(app_t *a, int row, int step) {
     char why[96], m[128];
+    if (row == ROW_IDLE || row == ROW_UI) {
+        kv_load(&a->set, settings_path);
+        if (row == ROW_IDLE)
+            kv_set(&a->set, "app_idle", !strcmp(kv_get(&a->set, "app_idle", "on"), "on") ? "off" : "on");
+        else
+            kv_set(&a->set, "screen_ui", advanced(a) ? "easy" : "advanced");
+        if (kv_save(&a->set, settings_path)) {
+            kv_load(&a->set, settings_path);
+            toast(a, "Cannot save controls");
+            return;
+        }
+        if (row == ROW_IDLE) return;
+        memset(a->sel, 0, sizeof a->sel);
+        if (!visible(a, a->page)) a->page = P_STATUS;
+        return;
+    }
     const char *cap = row == ROW_MONITOR ? "monitor" : row == ROW_SCAN ? "scan" : row == ROW_BENCH ? "bench"
                       : row == ROW_FIRMWARE ? "firmware" : NULL;
     if (cap && step > 0 && !(row == ROW_MONITOR && a->mon_running) && !cap_ok(a, cap, why, sizeof why)) {
@@ -641,6 +698,9 @@ static void change(app_t *a, int row, int step) {
     kv_load(&a->set, settings_path); /* what the service saved meanwhile (its Wi-Fi token, the CYD's address) stays */
     if (row == ROW_SETUP) {
         int i = ((a->setup_pick ? a->setup_pick - 1 : opt_index(o, kv_get(&a->set, o->key, DEFAULT_VAL[row]))) + step + n) % n;
+        int is_p4 = p4(a) || !strncmp(kv_get(&a->set, "setup", ""), "p4_", 3);
+        while ((is_p4 && (i == 0 || i == 2)) || (!is_p4 && i >= 4))
+            i = (i + step + n) % n;
         char m[64];
         a->setup_pick = i + 1;
         a->setup_at = now_ms() + SETUP_REST_MS;
@@ -705,14 +765,19 @@ static void app_key(app_t *a, const key_t_ *k) {
         cyd_views_key(a->views, k);
     } else if (k->kind == KEY_QUIT || k->kind == KEY_BACK) {
         a->quit = 1;
+    } else if (c == 'm' || c == 'M') {
+        change(a, ROW_UI, 1);
+        cyd_views_page(a->views, views_page(a->page));
     } else if (k->kind == KEY_NEXT || c == '/' || c == 'c') {
-        a->page = (a->page + 1) % NPAGES;
+        do { a->page = (a->page + 1) % NPAGES; } while (!visible(a, a->page));
         cyd_views_page(a->views, views_page(a->page));
     } else if (k->kind == KEY_PREV || c == ',' || c == 'z') {
-        a->page = (a->page + NPAGES - 1) % NPAGES;
+        do { a->page = (a->page + NPAGES - 1) % NPAGES; } while (!visible(a, a->page));
         cyd_views_page(a->views, views_page(a->page));
     } else if (a->page == P_VIDEO || a->page == P_SCREENS) {
         cyd_views_key(a->views, k);
+    } else if (!n) {
+        return;
     } else if (k->kind == KEY_UP_ || c == ';' || c == 'f') {
         *sel = (*sel + n - 1) % n;
     } else if (k->kind == KEY_DOWN_ || c == '.' || c == 'x') {
@@ -747,7 +812,7 @@ static void draw_scan(const app_t *a, int y) {
         gfx_text(FONT_SMALL, 12, y, "No networks.", C_DIM, GFX_W - 24);
         return;
     }
-    for (int i = 0; i < 4 && a->scan[i][0][0]; i++, y += fh + 2)
+    for (int i = 0; i < 4 && y + fh <= GFX_H - 16 && a->scan[i][0][0]; i++, y += fh + 2)
         draw_row(y, a->scan[i][0], a->scan[i][1], C_GREEN, 0);
 }
 
@@ -779,7 +844,7 @@ static void draw_line(int y, const char *label, const char *value, uint16_t vc) 
 }
 
 /* Status: the service's four lines (connected, powered, can, can't) and what it is doing now */
-static void draw_status(const app_t *a, int y) {
+static void draw_diagnostics(const app_t *a, int y) {
     const kv_t *s = &a->st;
     const char *state = kv_get(s, "state", ""), *busy = kv_get(s, "busy", "none");
     char v[256];
@@ -856,31 +921,53 @@ static void tool_row(const app_t *a, int y, const char *label, const char *cap, 
 static void app_draw(const app_t *a) {
     fh = gfx_font_h(FONT_SMALL);
     gfx_clear(C_BG);
-    /* header: title and page tabs */
-    gfx_rect(0, 0, GFX_W, 18, C_PANEL);
-    int x = GFX_W - 4; /* seven tabs fill the header: no title */
-    for (int p = NPAGES - 1; p >= 0; p--) {
-        int w = (int)strlen(TAB_NAMES[p]) * gfx_font_w(FONT_SMALL) + 5;
-        x -= w;
-        if (p == a->page)
-            gfx_rect(x, 1, w - 2, 16, C_ACCENT);
-        gfx_text(FONT_SMALL, x + 2, 3, TAB_NAMES[p], p == a->page ? C_BG : C_DIM, w);
+    gfx_rect(0, 0, GFX_W, 24, C_PANEL);
+    gfx_text(FONT_MID, 8, 4, PAGE_NAMES[a->page], C_TEXT, 108);
+    const char *link = kv_get(&a->st, "link", "");
+    char info[96];
+    snprintf(info, sizeof info, "%s  %s", p4(a) ? "P4" : "CYD",
+             !strcmp(link,"wifi") ? "Wi-Fi" : !strcmp(link,"usb") ? "USB" : link);
+    gfx_text_r(FONT_SMALL, 214, 5, present(a) ? info : "Offline", present(a) ? C_GREEN : C_AMBER);
+    gfx_rect(225, 3, 90, 18, C_ACCENT);
+    gfx_text(FONT_SMALL, 231, 5, advanced(a) ? "M  Advanced" : "M  Easy", C_BG, 83);
+    int pages = 0;
+    for (int p = 0; p < NPAGES; p++) pages += visible(a, p);
+    for (int p = 0, j = 0; p < NPAGES; p++) {
+        if (!visible(a, p)) continue;
+        gfx_rect(j++ * GFX_W / pages, 24, GFX_W / pages - 2, 2, p == a->page ? C_ACCENT : C_LINE);
     }
-    int rows[MAXROWS], n = page_rows(a, a->page, rows), y = 26;
+    int rows[MAXROWS], n = page_rows(a, a->page, rows), y = 33;
+    int step = a->page == P_TOOLS ? 18 : 24;
+    if (a->page == P_DIAG) draw_diagnostics(a, y);
     if (a->page == P_STATUS) {
-        y = 22;
-        draw_status(a, y);
-        y += 5 * (fh + 2) + 6;
-        gfx_rect(8, y - 4, GFX_W - 16, 1, C_LINE);
+        gfx_rect(5, 31, GFX_W - 10, 52, C_PANEL);
+        snprintf(info, sizeof info, "%s x %s", kv_get(&a->st,"screen_w",p4(a) ? "800" : "320"),
+                 kv_get(&a->st,"screen_h",p4(a) ? "480" : "240"));
+        gfx_text(FONT_BIG, 13, 35, present(a) ? info : a->active ? "Searching" : "Stopped", C_TEXT, 148);
+        if (present(a)) {
+            snprintf(info, sizeof info, "FW %.14s", kv_get(&a->st,"fw","-"));
+            gfx_text_r(FONT_SMALL, 304, 40, info, C_DIM);
+            snprintf(info, sizeof info, "%.14s    %.6s FPS    %.5s errors", kv_get(&a->st,"panel","CYD"),
+                     kv_get(&a->st,"fps","-"), kv_get(&a->st,"errors","-"));
+        } else snprintf(info, sizeof info, "%s", a->active ? "Check power and Connection" : "Start the service below");
+        gfx_text(FONT_SMALL, 13, 62, info, C_DIM, GFX_W - 24);
+        y = 90;
+        step = 22;
     }
-    int step = a->page == P_TOOLS ? fh + 4 : fh + 8; /* Tools: room for the results below */
-    if (y + n * step > GFX_H - 18) /* six rows: closer together */
-        step = (GFX_H - 18 - y) / n;
-    for (int i = 0; i < n; i++) {
+    int sel = a->sel[a->page], first = sel >= 5 ? sel - 4 : 0;
+    if (n > 5) {
+        gfx_rect(GFX_W - 4, 31, 3, 118, C_LINE);
+        gfx_rect(GFX_W - 4, 31 + first * 118 / n, 3, 5 * 118 / n, C_ACCENT);
+    }
+    for (int i = first; i < n && i < first + 5; i++) {
         int r = rows[i];
         const char *val;
         uint16_t vc = C_ACCENT;
-        if (r == ROW_SERVICE) {
+        if (r == ROW_IDLE) {
+            draw_row(y, "Slow idle apps", !strcmp(kv_get(&a->set, "app_idle", "on"), "on") ? "On" : "Off", C_ACCENT, sel == i);
+        } else if (r == ROW_UI) {
+            draw_row(y, "Controls", advanced(a) ? "Advanced" : "Easy", C_ACCENT, sel == i);
+        } else if (r == ROW_SERVICE) {
             val = a->active ? "Running" : "Stopped";
             vc = a->active ? C_GREEN : C_RED;
             draw_row(y, "Service", val, vc, a->sel[a->page] == i);
@@ -941,7 +1028,7 @@ static void app_draw(const app_t *a) {
             draw_bench(a, y + 4);
     }
     if (a->page == P_VIDEO || a->page == P_SCREENS) /* the body between the tabs and the footer */
-        cyd_views_draw(a->views, 0, 18, GFX_W, GFX_H - 34);
+        cyd_views_draw(a->views, 0, 28, GFX_W, GFX_H - 44);
     if (a->edit) { /* typing: a box over the page */
         char t[80];
         int bx = 10, by = 50, bw = GFX_W - 20;
@@ -952,6 +1039,7 @@ static void app_draw(const app_t *a) {
         gfx_rect(bx + 6, by + fh + 12, bw - 12, fh + 6, C_BG);
         size_t len = strlen(a->text), fit = (size_t)((bw - 24) / gfx_font_w(FONT_SMALL)) - 1;
         snprintf(t, sizeof t, "%s_", len > fit ? a->text + len - fit : a->text); /* the end shows as it grows */
+        if (a->edit == 2) memset(t, '*', strlen(t) - 1);
         gfx_text(FONT_SMALL, bx + 10, by + fh + 15, t, C_TEXT, bw - 20);
         gfx_text(FONT_SMALL, bx + 8, by + 2 * fh + 22, a->edit == 1 ? "Empty: no network" : "Empty: an open network",
                  C_DIM, bw - 16);
@@ -967,7 +1055,7 @@ static void app_draw(const app_t *a) {
     else if (said)
         gfx_text(FONT_SMALL, 6, GFX_H - 14, said, C_YELLOW, GFX_W - 12);
     else
-        gfx_text(FONT_SMALL, 6, GFX_H - 14, "<>page ^v row Enter change Esc exit", C_DIM, GFX_W - 66);
+        gfx_text(FONT_SMALL, 6, GFX_H - 14, "<>page ^v row Enter+ Bksp- Esc quit", C_DIM, GFX_W - 66);
     if (!typing && !said)
         gfx_text_r(FONT_SMALL, GFX_W - 6, GFX_H - 14, "v" APP_VERSION, C_DIM);
 }
@@ -1057,6 +1145,18 @@ static int screenshots(const char *dir) {
     if (!a.views)
         return 1;
     cyd_views_demo(a.views);
+    kv_set(&a.set, "screen_ui", getenv("SHOT_ADV") ? "advanced" : "easy");
+    if (getenv("SHOT_P4")) {
+        kv_set(&a.st, "link", "wifi");
+        kv_set(&a.st, "panel", "JC4880P443");
+        kv_set(&a.st, "fw", "1.3.0");
+        kv_set(&a.st, "screen_radio", "1");
+        kv_set(&a.st, "sd", "1");
+        kv_set(&a.set, "setup", "wifi");
+        cyd_views_screen(a.views, 1);
+        if (getenv("SHOT_SCROLL")) a.sel[P_PICTURE] = 8;
+    }
+    cyd_views_set_row_h(a.views, 20);
     for (int p = 0; p < NPAGES; p++) {
         char path[512];
         a.page = p;
@@ -1100,6 +1200,7 @@ int main(int argc, char **argv) {
     a.views = cyd_views_new();
     if (!a.views)
         return 1;
+    cyd_views_set_row_h(a.views, 20);
     shown = &a;
     cyd_views_redraw = redraw_now;
     kv_load(&a.set, settings_path);

@@ -206,9 +206,8 @@ class AppSock(unittest.TestCase):
         self.assertIn(r'\"to\":\"toggle\"', src)
         self.assertIn("Press again: unsaved work is lost", src)
         self.assertIn('"Screens"', src)
-        tabs = re.search(r'TAB_NAMES\[NPAGES\] = \{([^}]*)\}', src).group(1)
-        self.assertEqual(len(re.findall(r'"(\w+)"', tabs)), 8)
-        self.assertLessEqual(sum(len(t) * 7 + 5 for t in re.findall(r'"(\w+)"', tabs)), 316)   # one line, 7 px a letter
+        self.assertIn("PAGE_NAMES[a->page]", src)
+        self.assertIn("i < first + 5", src)
 
     def test_views(self):
         """views.c (the pages the CYD app and JumpBox's CYD tab share) against a fake socket: the screens parser on
@@ -246,10 +245,12 @@ class AppSock(unittest.TestCase):
         block = src[src.index("static const opt_t OPTS[] = {"):]
         block = block[:block.index("\n};")]
         opts = re.findall(r'\{"(\w+)", "([^"]+)", \{([^}]*)\}, \{([^}]*)\}\}', block)
-        self.assertEqual(len(opts), 23)
+        self.assertEqual(len(opts), 25)
+        self.assertIn("p4_stream", cz.SCHEMA)
+        self.assertEqual(tuple(cz.SCHEMA["p4_fps"]["choices"]), ("20", "30", "45", "60"))
         self.assertIn(("layout", "Layout", '"auto", "big", "classic"', '"Auto", "Big screen", "Classic"'), opts)
         pages = re.search(r'PAGE_NAMES\[NPAGES\] = \{([^}]*)\}', src).group(1)
-        self.assertEqual(re.findall(r'"(\w+)"', pages), ["Status", "Picture", "Connection", "Touch", "Power", "Tools", "Video", "Screens"])
+        self.assertEqual(re.findall(r'"(\w+)"', pages), ["Status", "Picture", "Connection", "Touch", "Power", "Tools", "Video", "Screens", "Diagnostics"])
         for key, label, vals, names in opts:
             s = cz.SCHEMA[key]
             self.assertEqual((s["type"], s["label"], s["choices"], s["names"]),
