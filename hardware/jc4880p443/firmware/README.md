@@ -2,7 +2,19 @@
 
 The board is a **cydscreen device**: the CardputerZero's cydscreen service drives it exactly as it drives a CYD
 (protocol: `apps/cydscreen/firmware/src/cydproto.h`, shared), and its CAPS reply says what more it can do. ESP-IDF
-**5.5** project, firmware line **1.1.x** (`CYD_FW_VERSION` in `main/cyd.h`).
+**5.5** project. The source version is `CYD_FW_VERSION` in `main/cyd.h`.
+
+## P4 firmware status
+
+| CYD firmware | Status | Application SHA-256 |
+| --- | --- | --- |
+| 1.3.3 CN2 | Last hardware-tested version. Included in the 0.33.1 arm64 package build. | `19eecb7ec9b3d9ee0c294093b96b1b994c91f567e92fb4ef41828a822008c2c0` |
+| 1.3.4 CN2 | Experimental source and application build. USB transfer stalled before commit. Higher UART speeds remain unverified. | `e587c3eb6f9c70843ea06e7943f97f11efd831b1372ae04795dadac4a88bc34c` |
+
+The checksums identify these particular ESP-IDF 5.5.4 application builds for P4 v3.1 and later.
+See [the bench results](../DOCK.md#cn2-data-cable) for tested links and limits.
+An application-only `firmware.bin` belongs in an app slot. Never write it at address zero.
+The existing [microSD passthrough](../docs/GUIDE.md#microsd-card) works on 1.3.3.
 
 ## Ports
 
@@ -79,8 +91,8 @@ from `c6/` into the slave folder, then `idf.py -B build -DIDF_TARGET=esp32c6
 `apps/cydscreen/tests/test_p4_firmware.py` runs cydscreen's real code against it: handshake, CAPS, an 800x430 picture
 (pixel-exact), NAKs, key bar, raw touch, wake touch, backlight, OTA with its MD5 check.
 
-Untested until the board is here: the panel init and timing (60 Hz at 34 MHz), touch orientation, USB enumeration on
-the high-speed port, Wi-Fi through the C6, JPEG colour order.
+Panel, touch, high-speed USB, C6 Wi-Fi and JPEG streaming have run on the JC4880P443.
+These observations apply to earlier hardware tests. They do not establish that 1.3.4 boots.
 
 | File | |
 |---|---|
