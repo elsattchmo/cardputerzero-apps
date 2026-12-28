@@ -36,9 +36,13 @@ static void test_psk_rules(void)
     CHECK(set("psk", "goodpass") == 0 && !strcmp(s.psk, "goodpass"));
     /* netctl's word charset only: an argv word, no space or shell-ish chars */
     CHECK(set("psk", "has space1") == -1);
-    CHECK(set("psk", "bang!word") == -1);
+    CHECK(set("psk", "bang!word") == 0 && set("psk", "a#b=c;\"\\$(x)") == 0 && !strcmp(s.psk, "a#b=c;\"\\$(x)"));
     CHECK(set("psk", "A.b_c/d:e=f-9") == 0);
     CHECK(set("psk", "-leading1") == -1);
+    CHECK(!s.web_name[0] && set("web_name", "Van-2.local") == 0 && !strcmp(s.web_name, "van-2"));
+    CHECK(set("web_name", "a b") == -1 && set("web_name", "-a") == -1 && set("web_name", "a-") == -1 && set("web_name", "a.b") == -1);
+    CHECK(set("web_name", "a/b") == -1 && set("web_name", "localhost") == -1 && set("web_name", "a12345678901234567890123456789012") == -1);
+    CHECK(!strcmp(s.web_name, "van-2") && set("web_name", "") == 0 && !s.web_name[0]);
 }
 
 /* 172.b.0.0/p from numbers: the leak check passes only the whole block (172.16.0.0/12) written out, and the 172 range

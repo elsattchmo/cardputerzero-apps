@@ -6,7 +6,7 @@ reads another. Both are in the cache directory of the user the service runs as (
 
 | File | Who writes it | What |
 |---|---|---|
-| `~/.cache/cydscreen/scan.request` | jbweb (or the CYD Screen app) | touching it (create, or set its mtime to now) asks for a scan |
+| `~/.cache/cydscreen/scan.request` | jbweb (or the CYD+ app) | touching it (create, or set its mtime to now) asks for a scan |
 | `~/.cache/cydscreen/scan.json` | the service | the last result, replaced atomically (written to `scan.json.tmp`, then renamed) |
 
 `$XDG_CACHE_HOME/cydscreen/` if the service has `XDG_CACHE_HOME` set (it normally doesn't).
@@ -49,7 +49,7 @@ when asked through a file, writes a pcap, and keeps a live summary in another fi
 
 | File | Who writes it | What |
 |---|---|---|
-| `~/.cache/cydscreen/monitor.request` | jbweb (or the CYD Screen app) | JSON: `{"hop": true, "seconds": 60}` or `{"channel": 6, "seconds": 60}`, optional `"full": true` (payloads up to 256 bytes; default headers only). The service takes it (reads and deletes it). While a capture runs, any new request ends it: write `{"stop": true}`. Write it to a `.tmp` and rename it, so the service never reads half of it |
+| `~/.cache/cydscreen/monitor.request` | jbweb (or the CYD+ app) | JSON: `{"hop": true, "seconds": 60}` or `{"channel": 6, "seconds": 60}`, optional `"full": true` (payloads up to 256 bytes; default headers only). The service takes it (reads and deletes it). While a capture runs, any new request ends it: write `{"stop": true}`. Write it to a `.tmp` and rename it, so the service never reads half of it |
 | `~/.cache/cydscreen/monitor.json` | the service | the capture's summary, replaced atomically every 2 s while it runs, and once more at the end; mode 0600 |
 | `~/captures/cyd-YYYYmmdd-HHMMSS.pcap` | the service | the frames (radiotap + 802.11), directory 0700, files 0600 |
 

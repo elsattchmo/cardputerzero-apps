@@ -13,7 +13,7 @@ static int ifname_ok(const char *s)
                                                           "0123456789._-") == n;
 }
 
-/* one argv word (SSID, PSK, path): netctl's charset, no space (it would split into extra arguments) */
+/* one argv word (SSID, path): netctl's charset, no space (it would split into extra arguments) */
 static int word_ok(const char *s)
 {
     size_t n = strlen(s);
@@ -48,10 +48,8 @@ int jb_plan_ap_on(const jb_settings_t *s, const char *wlan, int channel, nc_step
     char gw[24];
     nc_step_t *iw, *add, *up;
     if (!channel) channel = 6;   /* station not connected */
-    /* shortcut: SSID limited to netctl's charset (no spaces, no !#...); widen netctl if users need them.
-     * The PSK rule in settings matches word_ok (WPA2: 8-63). */
-    size_t pl = strlen(s->psk);
-    if (!ifname_ok(wlan) || channel < 1 || channel > 14 || !word_ok(s->ssid) || !word_ok(s->psk) || pl < 8 || pl > 63 ||
+    /* shortcut: SSID limited to netctl's charset (no spaces, no !#...); widen netctl if users need them */
+    if (!ifname_ok(wlan) || channel < 1 || channel > 14 || !word_ok(s->ssid) || !jb_psk_ok(s->psk) ||
         gateway(s->subnet, gw, sizeof gw) ||
         !(iw = next(out, &n, max)) || !(add = next(out, &n, max)) || !(up = next(out, &n, max)))
         return -1;

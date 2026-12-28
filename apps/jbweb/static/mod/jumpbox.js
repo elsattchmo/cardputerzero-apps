@@ -297,7 +297,7 @@ jbw.page("jumpbox", (root) => {
   drawAdd();
 
   // ---- the CardputerZero screen's tabs: order and show/hide (jumpboxd's "tabs"); Connect first, Settings always shown ----
-  const TABS = { conn: "Connect", status: "Status", ports: "Ports", wifi: "Wi-Fi", ts: "Tailscale", join: "Join", vlans: "VLANs", cyd: "CYD", settings: "Settings", mesh: "Mesh" };
+  const TABS = { conn: "Connect", status: "Status", ports: "Ports", wifi: "Wi-Fi", ts: "Tailscale", join: "Join", vlans: "VLANs", cyd: "CYD+", settings: "Settings" };
   const tList = h("div", { class: "list" }, h("p", { class: "muted", text: "Loading…" }));
   let tabs = [];   // [{id, on}], conn first
   function drawTabs() {
@@ -318,7 +318,7 @@ jbw.page("jumpbox", (root) => {
   function setTabs(saved) {
     const m = jbw.modules().find((x) => x.id === "cyd");
     // cyd: as the screen app has it, cydscreen installed (/run/cydscreen, made at boot), running or not
-    const here = (id) => (id === "mesh" ? jbw.edition === "private" : id === "cyd" ? !!(m && m.status && (m.status.running || m.status.installed)) : true);
+    const here = (id) => (id === "cyd" ? !!(m && m.status && (m.status.running || m.status.installed)) : true);
     const all = Object.keys(TABS).filter(here);
     saved = saved.filter((id) => TABS[id]);   // [] (jumpboxd's "-", unset): every tab here, in the default order
     tabs = !saved.length ? all.map((id) => ({ id, on: true }))

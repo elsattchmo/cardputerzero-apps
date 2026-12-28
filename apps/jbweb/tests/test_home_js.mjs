@@ -361,7 +361,7 @@ test("Home's Connections with jumpboxd down: every big —, the first tile says 
 const CYD = { running: true, link: "grove", busy: "none", state: "linked", mode: "apps", connected: "Grove, 2.5 Mbaud", fps: 1,
   powered: "USB from cp0", on_battery: false, touch: { x: 3, y: 4, down: false }, screen: { w: 320, h: 240 } };
 const DIAG = { uptime_s: 3725.5, boots: 12, reset: "panic", wifi_drops: 2, wifi_reason: "beacon timeout" };
-const cydHome = (status) => home({ "/api/modules": MODS.concat([{ id: "cyd", title: "CYD screen", enabled: true, status }]) });
+const cydHome = (status) => home({ "/api/modules": MODS.concat([{ id: "cyd", title: "CYD+", enabled: true, status }]) });
 const cydCard = (p) => page(p).find((e) => e.tagName === "SECTION" && text(e).startsWith("CYD"));
 const cydTiles = (p) => Object.fromEntries(cydCard(p).all((e) => /\btile\b/.test(e.className) && !e.hidden)
   .map((e) => [text(e.find((x) => x.className === "k")), text(e).slice(text(e.find((x) => x.className === "k")).length)]));
@@ -441,7 +441,7 @@ const cydEnd = (p) => cydLine(p).getAttribute("d").match(/(\S+) (\S+)$/).slice(1
 
 test("the drawing: a CYD on USB-A and you on Ethernet: the two lines share no vertical", async () => {
   const p = await home({ "/api/status": Object.assign({}, STATUS, { you: { zone: "eth", name: "Ethernet", addr: "198.51.100.9" } }),
-    "/api/modules": MODS.concat([{ id: "cyd", title: "CYD screen", enabled: true, status: Object.assign({}, CYD, { link: "usb", port: "/dev/ttyUSB0", connected: "USB" }) }]) });
+    "/api/modules": MODS.concat([{ id: "cyd", title: "CYD+", enabled: true, status: Object.assign({}, CYD, { link: "usb", port: "/dev/ttyUSB0", connected: "USB" }) }]) });
   const usba = svgPort(p, "USB-A").find((e) => e.tagName === "RECT" && /\bring\b/.test(e.getAttribute("class")));
   assert.deepEqual(cydEnd(p), [+usba.getAttribute("x"), +usba.getAttribute("y") + 19], "ends at USB-A's edge");
   const a = verticalXs(cydLine(p).getAttribute("d")), b = verticalXs(youRoute(p).getAttribute("d"));
@@ -455,7 +455,7 @@ test("the drawing: a USB CYD on no known socket, or on Wi-Fi with cp0's Wi-Fi do
   assert.equal(cydEnd(p)[1], body(p), "USB, socket unknown: the top edge");
   const down = Object.assign({}, STATUS, { ap: 0, you: { zone: "eth", name: "Ethernet", addr: "198.51.100.9" },
     net: Object.assign({}, STATUS.net, { wifi: { state: "down" } }) });
-  const wifiCyd = { id: "cyd", title: "CYD screen", enabled: true, status: Object.assign({}, CYD, { link: "wifi", connected: "Wi-Fi" }) };
+  const wifiCyd = { id: "cyd", title: "CYD+", enabled: true, status: Object.assign({}, CYD, { link: "wifi", connected: "Wi-Fi" }) };
   p = await home({ "/api/status": down, "/api/modules": MODS.concat([wifiCyd]) });
   assert.equal(cydEnd(p)[1], body(p), "Wi-Fi down: the top edge");
   p = await home({ "/api/modules": MODS.concat([wifiCyd]) });

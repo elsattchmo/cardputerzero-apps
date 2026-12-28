@@ -21,7 +21,7 @@ class Setup(unittest.TestCase):
         self.assertEqual(cz.migrate({"link": "auto"}, True), {"setup": "usb"})
 
     def test_migrate_auto_with_wifi_on_is_grove_and_keeps_network(self):
-        v = {"link": "auto", "wifi": "on", "wifi_ssid": "The Wifi", "wifi_pass": "x"}
+        v = {"link": "auto", "wifi": "on", "wifi_ssid": "home", "wifi_pass": "x"}
         self.assertEqual(cz.migrate(v, False), {"setup": "grove"})
 
     def test_no_migration_once_set(self):
@@ -58,7 +58,8 @@ class Setup(unittest.TestCase):
 
     def test_schema_setup_has_help_for_each_option(self):
         s = cz.SCHEMA["setup"]
-        self.assertEqual(len(s["help"]), 4)
+        self.assertIn("p4_auto", s["choices"])
+        self.assertIn("p4_uart", s["choices"])
         self.assertEqual(s["group"], "Connection")
         self.assertEqual(len(s["help"]), len(s["choices"]))
         for k in ("wifi_radio", "bt_radio"):   # 0.26.0: a CYD ignores them; the help says so
@@ -434,7 +435,7 @@ class GroveWifi(unittest.TestCase):
         svc.link_once()
         self.assertFalse(svc.wifi_ready)
 
-    # ---- the CYD Screen app's request files on grove_wifi: over Grove, as the socket's ops ----
+    # ---- the CYD+ app's request files on grove_wifi: over Grove, as the socket's ops ----
     def back_on_wifi(self):
         self.stop_when = lambda: self.opened().count("wifi") >= 2 and self.svc.kind == "wifi"
         self.start()
@@ -450,7 +451,7 @@ class GroveWifi(unittest.TestCase):
         on = []
         cz.monitor = lambda link, *a, **kw: (on.append(self.svc.kind), ([], {}))[1]
         self.back_on_wifi()
-        with open(cz.MONITOR_REQUEST, "w") as f:   # as the CYD Screen app asks
+        with open(cz.MONITOR_REQUEST, "w") as f:   # as the CYD+ app asks
             f.write('{"hop": true, "seconds": 10}\n')
         self.finish()
         self.assertEqual(on, ["grove"])

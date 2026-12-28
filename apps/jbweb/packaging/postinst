@@ -34,7 +34,7 @@ R=""   # restarts: now on first install, after dpkg on an upgrade
 getent passwd jbweb >/dev/null || adduser --system --group --no-create-home --home /var/lib/jbweb --shell /usr/sbin/nologin jbweb
 # group jumpbox: the jumpboxd ctl socket
 id -nG jbweb | tr ' ' '\n' | grep -qx jumpbox || adduser jbweb jumpbox
-# group cydnet: the CYD screen's app socket (/run/cydscreen/app.sock), only if cydscreen made the group. Not in the
+# group cydnet: the CYD+'s app socket (/run/cydscreen/app.sock), only if cydscreen made the group. Not in the
 # unit's SupplementaryGroups: a missing group there would stop jbwebd from starting; this membership is enough.
 if getent group cydnet >/dev/null 2>&1; then id -nG jbweb | tr ' ' '\n' | grep -qx cydnet || adduser jbweb cydnet; fi
 

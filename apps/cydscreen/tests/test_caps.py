@@ -10,7 +10,7 @@ NAMES = {"firmware", "scan", "monitor", "sleep", "bench", "video"}
 
 
 def caps(setup, kind=None, linked=True, asleep=False, fw_why=None, video_why=None, busy="none"):
-    kind = kind or {"grove": "grove", "usb": "usb", "grove_wifi": "grove", "wifi": "wifi"}[setup]
+    kind = kind or {"grove": "grove", "usb": "usb", "grove_wifi": "grove", "wifi": "wifi", "p4_uart": "grove", "p4_auto": "usb"}[setup]
     return cz.capabilities(setup, kind, linked, asleep, fw_why, video_why, busy)
 
 

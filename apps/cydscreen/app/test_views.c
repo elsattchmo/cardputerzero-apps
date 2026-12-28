@@ -251,7 +251,7 @@ int main(void) {
     key(v, KEY_OK);
     CHECK(strstr(asked, "{\"cmd\":\"screens-open\",\"id\":\"01iii"));
 
-    /* Settings: off by default (the CYD Screen app has its own pages for these): Video stays the last page */
+    /* Settings: off by default (the CYD+ app has its own pages for these): Video stays the last page */
     show(v, CYD_V_VIDEO);
     CHECK(key(v, KEY_NEXT) == 0);
     cyd_views_page(v, CYD_V_SETTINGS);
@@ -286,10 +286,10 @@ int main(void) {
     key(v, KEY_OK);
     CHECK(!strstr(asked, "set"));
     draw(v); /* a row with no choices: the bottom line says where it is set, not the keys */
-    CHECK(strstr(drawn, "Set in the CYD Screen app or jbweb") && !strstr(drawn, "Enter: next"));
+    CHECK(strstr(drawn, "Set in the CYD+ app or jbweb") && !strstr(drawn, "Enter: next"));
     key(v, KEY_DOWN_);
     draw(v);
-    CHECK(strstr(drawn, "Enter: next") && !strstr(drawn, "Set in the CYD Screen app"));
+    CHECK(strstr(drawn, "Enter: next") && !strstr(drawn, "Set in the CYD+ app"));
     /* a settings poll that fails (slow) while the service answers: the rows and the selection stay */
     settings_slow = 1;
     now += 2, cyd_views_tick(v, now), draw(v);

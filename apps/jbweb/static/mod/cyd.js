@@ -1,5 +1,5 @@
 "use strict";
-// CYD screen page: the cydscreen service's controls over its app socket (module cyd). Status and firmware, every screen
+// CYD+ page: the cydscreen service's controls over its app socket (module cyd). Status and firmware, every screen
 // setting from cydscreen's own schema (the screen link's Wi-Fi too), the CYD radio's Wi-Fi scan, a board's Bluetooth scan, Cast (a board's VNC viewer), the listen-only monitor with its captures, and the benchmark. Reads every 2 s while visible.
 // Screens: Apps mode on/off, what each screen runs, the keyboard, open and close. With no cydscreen the page says so and shows nothing else.
 jbw.page("cyd", (root) => {
@@ -17,7 +17,7 @@ jbw.page("cyd", (root) => {
   const why = (c) => { const x = st && st.caps && st.caps[c]; return x && !x.ok ? x.why || "Not available now" : ""; };
   const gate = (btn, c, note, extra) => { const w = why(c); btn.disabled = !!(w || extra); btn.title = w; note.textContent = w; note.hidden = !w; };
 
-  const head = ui.head({ title: "CYD screen", sub: "The CYD display, its firmware and its Wi-Fi radio" });
+  const head = ui.head({ title: "CYD+", sub: "The CYD display, its firmware and its Wi-Fi radio" });
   const downP = h("p", { text: "…" });
   const downCard = ui.card("", downP);
   const body = h("div", { class: "sect", hidden: "" });
@@ -84,7 +84,7 @@ jbw.page("cyd", (root) => {
     const groups = {};
     for (const k of keys) (groups[schema[k].group || "Other"] = groups[schema[k].group || "Other"] || []).push(k);
     const kids = [];
-    if (!keys.length) kids.push(h("p", { class: "muted", text: "CYD Screen has no settings to show." }));
+    if (!keys.length) kids.push(h("p", { class: "muted", text: "CYD+ has no settings to show." }));
     for (const g of Object.keys(groups)) {
       kids.push(h("h3", { text: g }));
       for (const k of groups[g]) {
@@ -529,11 +529,11 @@ jbw.page("cyd", (root) => {
       const up = r.ok && r.j.running;
       downCard.hidden = up;
       body.hidden = !up;
-      downP.textContent = r.ok ? r.j.msg || "CYD Screen isn't running (or isn't installed)" : ui.errText(r);
+      downP.textContent = r.ok ? r.j.msg || "CYD+ isn't running (or isn't installed)" : ui.errText(r);
       if (up) {
         st = r.j;
         try { renderStatus(st); } catch (e) { console.error(e); }
-        head.sub.textContent = "CYD Screen " + (st.version || "") + (st.board ? " · " + st.board : "");
+        head.sub.textContent = "CYD+ " + (st.version || "") + (st.board ? " · " + st.board : "");
         const fs = (st.firmware || {}).state;
         if (!wasUp) { loadFw(); loadSettings(); loadCaps(); loadSinks(); loadVideos(); }
         else {

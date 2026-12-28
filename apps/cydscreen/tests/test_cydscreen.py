@@ -6,6 +6,7 @@ import os
 import random
 import struct
 import sys
+import tempfile
 import time
 import types
 import unittest
@@ -1136,6 +1137,33 @@ class WifiService(unittest.TestCase):
             self.assertEqual(self.svc.candidates(), want, setup)
         v.update(setup="wifi", cyd_ip="")
         self.assertEqual(self.svc.candidates(), [])   # no address learned yet: nothing to try
+
+    def test_p4_screen_on_usb_goes_first(self):
+        # the P4 board's Screen app as a USB network card: it answers there or on its Wi-Fi, whichever is chosen on it
+        v = self.svc.cfg.values
+        v.update(setup="wifi", cyd_ip="10.0.0.5", cyd_name="p4")
+        net = tempfile.mkdtemp()
+        for name, mac in (("eth0", "02:11:22:33:44:55"), ("usb0", "02:50:34:00:00:02")):
+            os.mkdir(os.path.join(net, name))
+            with open(os.path.join(net, name, "address"), "w") as f:
+                f.write(mac + "\n")
+        with mock.patch.object(cz, "NET_DIR", net):
+            self.assertEqual(self.svc.candidates(), [("wifi:169.254.7.1", "wifi"), ("wifi:10.0.0.5", "wifi")])
+            v["cyd_ip"] = ""
+            self.assertEqual(self.svc.candidates(), [("wifi:169.254.7.1", "wifi")])
+            v["setup"] = "grove"
+            self.assertEqual(self.svc.candidates(), [(cz.GROVE_PORT, "grove")])
+        # nobody there (Wi-Fi chosen on the board): no look-up by name, which would take seconds and change cyd_ip
+        v.update(setup="wifi", cyd_ip="10.0.0.5", wifi_token="00" * 16)
+        with mock.patch.object(cz, "TcpPort", side_effect=OSError("refused")) as tcp, \
+                mock.patch.object(cz, "avahi_resolve", return_value="10.0.0.9") as look:
+            with self.assertRaises(OSError):
+                self.svc.open_wifi("wifi:169.254.7.1")
+            self.assertEqual((tcp.call_count, look.call_count, v["cyd_ip"]), (1, 0, "10.0.0.5"))
+
+    def test_p4_screen_on_usb_is_called_usb(self):
+        self.assertEqual(cz.connected_text("wifi", "", {"ip": "169.254.7.1"}), "USB")
+        self.assertIn("10.0.0.5", cz.connected_text("wifi", "", {"ip": "10.0.0.5"}))
 
     def wired(self, setup="grove", fw="0.12.0"):
         cyd = FakeCYD(fw=fw)

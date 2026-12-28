@@ -607,6 +607,9 @@ class UsbBulk(unittest.TestCase):
         ports = []
 
         class OneShot:
+            def configure_stream(self, kind, mode):
+                self.transport, self.profile = kind, mode
+
             def __init__(self, link, src, info, **kw):
                 self.link, self.info, self.limit = link, info, 1 << 30
                 ports.append(link.port)
@@ -1080,27 +1083,27 @@ class Radios(unittest.TestCase):
 class Mdns(unittest.TestCase):
     """cp0 without avahi-utils: our own mDNS A query for the board's name."""
     QUERY = (b"\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00"
-             b"\x0acyd-d8f9fc\x05local\x00\x00\x01\x00\x01")
+             b"\x0acyd-abcdef\x05local\x00\x00\x01\x00\x01")
     # a responder's answer: no question, one A record (cache-flush class), then an NSEC with a pointer to the name
     ANSWER = (b"\x00\x00\x84\x00\x00\x00\x00\x01\x00\x00\x00\x01"
-              b"\x0aCYD-d8f9fc\x05local\x00\x00\x01\x80\x01\x00\x00\x00\x78\x00\x04\x0a\x4d\x00\x9f"
+              b"\x0aCYD-abcdef\x05local\x00\x00\x01\x80\x01\x00\x00\x00\x78\x00\x04\x0a\x4d\x00\x9f"
               b"\xc0\x0c\x00\x2f\x80\x01\x00\x00\x00\x78\x00\x05\xc0\x0c\x00\x01\x40")
 
     def test_query_bytes(self):
-        self.assertEqual(cz.mdns_query("cyd-d8f9fc.local"), self.QUERY)
+        self.assertEqual(cz.mdns_query("cyd-abcdef.local"), self.QUERY)
 
     def test_answer_parsed(self):
-        self.assertEqual(cz.mdns_answer(self.ANSWER, "cyd-d8f9fc.local"), "10.77.0.159")   # case-insensitive
+        self.assertEqual(cz.mdns_answer(self.ANSWER, "cyd-abcdef.local"), "10.77.0.159")   # case-insensitive
         self.assertIsNone(cz.mdns_answer(self.ANSWER, "cyd-000000.local"))   # another name
-        self.assertIsNone(cz.mdns_answer(self.QUERY, "cyd-d8f9fc.local"))    # a query, not an answer
+        self.assertIsNone(cz.mdns_answer(self.QUERY, "cyd-abcdef.local"))    # a query, not an answer
         for cut in (5, 20, 40, len(self.ANSWER) - 1):
-            cz.mdns_answer(self.ANSWER[:cut], "cyd-d8f9fc.local")   # cut short: None or the address, never a crash
+            cz.mdns_answer(self.ANSWER[:cut], "cyd-abcdef.local")   # cut short: None or the address, never a crash
         loop = self.ANSWER[:12] + b"\xc0\x0c"   # a pointer to itself
-        self.assertIsNone(cz.mdns_answer(loop, "cyd-d8f9fc.local"))
+        self.assertIsNone(cz.mdns_answer(loop, "cyd-abcdef.local"))
         # with the question echoed (a legacy unicast answer) and the name a pointer to it
         echoed = (b"\x00\x00\x84\x00\x00\x01\x00\x01\x00\x00\x00\x00" + self.QUERY[12:] +
                   b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x0a\x00\x04\xc0\x00\x02\x07")
-        self.assertEqual(cz.mdns_answer(echoed, "cyd-d8f9fc.local"), "192.0.2.7")
+        self.assertEqual(cz.mdns_answer(echoed, "cyd-abcdef.local"), "192.0.2.7")
 
     def test_resolve_asks_on_each_interface_and_takes_the_answer(self):
         test = self
@@ -1126,7 +1129,7 @@ class Mdns(unittest.TestCase):
             def close(self):
                 Sock.closed = True
         s = Sock()
-        self.assertEqual(cz.mdns_resolve("cyd-d8f9fc", sock=s, addrs=["10.77.0.1", "192.0.2.20"]), "10.77.0.159")
+        self.assertEqual(cz.mdns_resolve("cyd-abcdef", sock=s, addrs=["10.77.0.1", "192.0.2.20"]), "10.77.0.159")
         self.assertEqual(s.sent, [(self.QUERY, cz.MDNS)] * 2)
         self.assertTrue(Sock.closed)
 
@@ -1146,14 +1149,14 @@ class Mdns(unittest.TestCase):
 
             def close(self):
                 pass
-        self.assertIsNone(cz.mdns_resolve("cyd-d8f9fc", sock=Sock(), addrs=[]))
+        self.assertIsNone(cz.mdns_resolve("cyd-abcdef", sock=Sock(), addrs=[]))
 
     def test_without_avahi_tools_our_query_is_used(self):
         saved = (cz.shutil.which, cz.mdns_resolve)
         cz.shutil.which = lambda name: None
-        cz.mdns_resolve = lambda name: "10.77.0.159" if name == "cyd-d8f9fc" else None
+        cz.mdns_resolve = lambda name: "10.77.0.159" if name == "cyd-abcdef" else None
         try:
-            self.assertEqual(cz.avahi_resolve("cyd-d8f9fc"), "10.77.0.159")
+            self.assertEqual(cz.avahi_resolve("cyd-abcdef"), "10.77.0.159")
             self.assertIsNone(cz.avahi_resolve(""))
         finally:
             cz.shutil.which, cz.mdns_resolve = saved
@@ -1166,8 +1169,8 @@ class FallbackAfterRestart(unittest.TestCase):
 
     def test_starts_on_wifi_then_back_to_usb_bulk(self):
         svc = self.service()
-        svc.cfg.values.update(setup="usb", wifi_ssid="JumpBox-B1B8", wifi_pass="pw", wifi_token="ab" * 16,
-                              cyd_ip="10.77.0.159", cyd_name="cyd-d8f9fc", radio_board="p4:JC4880P443")
+        svc.cfg.values.update(setup="usb", wifi_ssid="Fixture-WiFi", wifi_pass="pw", wifi_token="ab" * 16,
+                              cyd_ip="10.77.0.159", cyd_name="cyd-abcdef", radio_board="p4:JC4880P443")
         saved = (cz.usb_ports, cz.TcpPort, cz.avahi_resolve)
         self.addCleanup(lambda: setattr(cz, "usb_ports", saved[0]) or setattr(cz, "TcpPort", saved[1]) or
                         setattr(cz, "avahi_resolve", saved[2]))
@@ -1183,10 +1186,13 @@ class FallbackAfterRestart(unittest.TestCase):
                 raise OSError("no route to host")
             self.assertEqual(token, bytes.fromhex("ab" * 16))
             return FakePort(wifi)
-        cz.TcpPort, cz.avahi_resolve = tcp, lambda name: "10.77.0.42" if name == "cyd-d8f9fc" else None
+        cz.TcpPort, cz.avahi_resolve = tcp, lambda name: "10.77.0.42" if name == "cyd-abcdef" else None
         ports = []
 
         class OneShot:
+            def configure_stream(self, kind, mode):
+                self.transport, self.profile = kind, mode
+
             def __init__(self, link, src, info, **kw):
                 self.link, self.info, self.limit = link, info, 1 << 30
                 ports.append(link.port)
@@ -1211,7 +1217,7 @@ class FallbackAfterRestart(unittest.TestCase):
 
     def test_a_cyd_at_the_saved_address_is_refused(self):
         svc = self.service()
-        svc.cfg.values.update(setup="usb", wifi_ssid="JumpBox-B1B8", wifi_token="ab" * 16, cyd_ip="10.77.0.159",
+        svc.cfg.values.update(setup="usb", wifi_ssid="Fixture-WiFi", wifi_token="ab" * 16, cyd_ip="10.77.0.159",
                               radio_board="p4:JC4880P443")
         saved = (cz.usb_ports, cz.TcpPort, cz.Mirror)
         self.addCleanup(lambda: setattr(cz, "usb_ports", saved[0]) or setattr(cz, "TcpPort", saved[1]) or
@@ -1254,6 +1260,9 @@ class SleepOverBulk(unittest.TestCase):
         svc.keys = types.SimpleNamespace(key=lambda k, d: self.keys.append((k, d)), release_all=lambda: None)
 
         class Picture:
+            def configure_stream(self, kind, mode):
+                self.transport, self.profile = kind, mode
+
             raise_ = cz.CydSleep   # the hook's low-battery guard, then (second session) the end of the test
 
             def __init__(self, link, src, info, **kw):

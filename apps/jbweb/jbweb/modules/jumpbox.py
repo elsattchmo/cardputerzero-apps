@@ -162,6 +162,7 @@ class JumpBox(Module):
         "ssid": Setting("str", "", label="Wi-Fi name (SSID)"),
         "psk": Setting("str", "", label="Wi-Fi password"),
         "subnet": Setting("str", "10.77.0.0/24", label="Hotspot subnet"),
+        "web_name": Setting("str", "", label="Web address: <name>.local (empty: the device's own name)", zero_ok=True),
         "internet_passthrough": Setting("bool", True, label="Share internet"),
         # no "uplink" (where hotspot clients' internet comes from): the setup module's uplink order replaces it
         "idle_off_min": Setting("int", 0, min=5, max=240, zero_ok=True, label="Idle off, minutes (0 = never)"),
@@ -336,11 +337,11 @@ class JumpBox(Module):
         for k in self.settings:
             ok, v = self.hub.ctl.cmd("get " + k)
             if ok:
-                out[k] = v
+                out[k] = "" if k == "web_name" and v == "-" else v   # "-": unset
         return out
 
     def put_setting(self, key, value):
-        self.ctl("set %s %s" % (key, self.settings[key].wire(value)))
+        self.ctl("set %s %s" % (key, "-" if key == "web_name" and value == "" else self.settings[key].wire(value)))
         self.refresh()
 
 

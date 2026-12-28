@@ -67,6 +67,13 @@ int main(void)
     assert(key(KEY_MINUS, 0) == -1 && act == KEYS_FONT_SMALLER);
     mod(KEY_RIGHTCTRL, 0);
 
+    is(key(0x1000 | '#', 0), "#");   /* PLAT_RAW_CHAR: the built-in keyboard's Sym layer */
+    is(key(0x1000 | '|', 0), "|");
+    mod(KEY_LEFTCTRL, 1);
+    assert(key(0x1000 | '=', 0) == -1 && act == KEYS_FONT_BIGGER);
+    assert(key(0x1000 | '-', 0) == -1 && act == KEYS_FONT_SMALLER);
+    mod(KEY_LEFTCTRL, 0);
+
     assert(keys_translate(&ks, KEY_A, 0, 0, out, &act) == 0);
     assert(keys_translate(&ks, KEY_A, 2, 0, out, &act) == 1);
     printf("test_keys: PASS\n");

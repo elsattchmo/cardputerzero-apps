@@ -66,11 +66,17 @@ if [ -d /run/systemd/system ]; then
     fi
     if systemctl is-enabled --quiet jumpboxd; then systemctl restart jumpboxd || true; fi
     if [ "$SSHD_OK" = 1 ] && systemctl is-active --quiet ssh; then systemctl reload ssh || true; fi
+    # the web address's name (new in 0.10.0)
+    if [ -z "$2" ] || dpkg --compare-versions "$2" lt 0.10.0; then systemctl enable jumpbox-names.service jumpbox-names.path || true; fi
+    systemctl restart jumpbox-names.path jumpbox-names.service || true
     if systemctl is-enabled --quiet cp0-sftp; then systemctl restart cp0-sftp || true; fi
 else
     if [ -z "$2" ]; then systemctl enable jumpboxd >/dev/null 2>&1 || true; fi
     if [ -z "$2" ] || dpkg --compare-versions "$2" lt 0.3.6; then
         systemctl enable cp0-guard cp0-sftp >/dev/null 2>&1 || true
+    fi
+    if [ -z "$2" ] || dpkg --compare-versions "$2" lt 0.10.0; then
+        systemctl enable jumpbox-names.service jumpbox-names.path >/dev/null 2>&1 || true
     fi
 fi
 

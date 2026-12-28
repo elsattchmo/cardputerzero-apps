@@ -15,7 +15,9 @@ Group=jbweb
 # input: the remote keys are written into the built-in keyboard's device (root:input 0660), which the launcher reads
 SupplementaryGroups=jumpbox video dialout spi input
 NoNewPrivileges=yes
-CapabilityBoundingSet=
+# port 80, for http://cp0.local without a port: nothing else needs a capability
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 # /run/jbweb: the password socket inside is 0660 group jumpbox; user pi (group jumpbox, not jbweb) must traverse the directory
 RuntimeDirectory=jbweb
 RuntimeDirectoryMode=0755

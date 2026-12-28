@@ -15,7 +15,7 @@ def read(*p):
 class PublicDocs(unittest.TestCase):
     def test_version(self):
         from jbweb import __version__
-        self.assertEqual(__version__, "0.16.0")
+        self.assertEqual(__version__, "0.17.0")
         self.assertEqual(json.loads(read("app-builder.json"))["version"], __version__)
 
     def test_store_credits(self):
@@ -44,7 +44,7 @@ class PublicDocs(unittest.TestCase):
         self.assertNotRegex(r, r"\]\(docs/")
         self.assertNotIn("/tmp/", r)   # debs are staged in ~/debs
         self.assertIn("~/debs", r)
-        self.assertIn("jbweb_0.16.0_all.deb", r)
+        self.assertIn("jbweb_0.17.0_all.deb", r)
 
     def test_readme_jumpbox_deb_is_the_depends_floor(self):
         floor = re.search(r"jumpbox \(>= ([\d.]+)\)", read("packaging", "build-deb.sh")).group(1)

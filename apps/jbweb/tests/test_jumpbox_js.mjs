@@ -240,7 +240,7 @@ async function tabsPage({ saved = "", cyd = false, installed = cyd, edition = "p
   let cur = saved ? saved.split(",") : [];
   const r = await open({
     "/api/status": { service: "up", host: "cp0", edition },
-    "/api/modules": [{ id: "jumpbox", title: "JumpBox", enabled: true, status: {} }, { id: "cyd", title: "CYD screen", enabled: true, status: cyd ? { running: true } : { running: false, installed } }],
+    "/api/modules": [{ id: "jumpbox", title: "JumpBox", enabled: true, status: {} }, { id: "cyd", title: "CYD+", enabled: true, status: cyd ? { running: true } : { running: false, installed } }],
     "POST /api/m/jumpbox/tabs": (b) => { posts.push(b); if (b.tabs) cur = b.tabs; return { tabs: cur }; } });
   const card = r.page.find((e) => e.tagName === "SECTION" && e.find((x) => x.tagName === "H2" && text(x) === "Screen tabs"));
   const row = (label) => card.find((e) => /\bli\b/.test(e.attributes.class || "") && e.find((x) => x.tagName === "SPAN" && x.attributes.class === "t" && text(x) === label));
@@ -249,12 +249,12 @@ async function tabsPage({ saved = "", cyd = false, installed = cyd, edition = "p
   return Object.assign(r, { tcard: card, row, box, labels, tposts: posts });
 }
 
-test("Screen tabs: the saved order with show/hide; Connect and Settings fixed; CYD and Mesh only when present", async () => {
+test("Screen tabs: the saved order with show/hide; Connect and Settings fixed; CYD+ only when present", async () => {
   const t = await tabsPage({ saved: "conn,wifi,status,settings" });
   assert.deepEqual(t.labels(), ["Connect", "Wi-Fi", "Status", "Settings", "Ports", "Tailscale", "Join", "VLANs"]);
   assert.deepEqual(["Connect", "Settings"].map((l) => [t.box(l).checked, t.box(l).disabled]), [[true, true], [true, true]]);
   assert.equal(t.box("Ports").checked, false);
-  assert.ok(!t.labels().includes("CYD") && !t.labels().includes("Mesh"));
+  assert.ok(!t.labels().includes("CYD+") && !t.labels().includes("Mesh"));
   t.box("Ports").checked = true;
   await t.box("Ports").dispatch("change");
   t.box("Status").checked = false;
@@ -266,25 +266,23 @@ test("Screen tabs: the saved order with show/hide; Connect and Settings fixed; C
   assert.deepEqual(t.tposts.pop(), { tabs: ["conn", "wifi", "ports", "settings"] });
 });
 
-test("Screen tabs: unset shows every tab here, CYD when it runs and Mesh with the add-on; saved ids stay", async () => {
+test("Screen tabs: unset shows every tab here, CYD+ when it runs; a saved Mesh tab is dropped", async () => {
   let t = await tabsPage({ cyd: true, edition: "private" });
-  assert.deepEqual(t.labels(), ["Connect", "Status", "Ports", "Wi-Fi", "Tailscale", "Join", "VLANs", "CYD", "Settings", "Mesh"]);
+  assert.deepEqual(t.labels(), ["Connect", "Status", "Ports", "Wi-Fi", "Tailscale", "Join", "VLANs", "CYD+", "Settings"]);
   assert.ok(t.labels().every((l) => t.box(l).checked));
-  // hiding only CYD and Mesh sends the 8 built-ins, exact (jumpboxd keeps that list, the screen shows just those)
-  t.box("CYD").checked = false;
-  t.box("Mesh").checked = false;
-  await t.box("CYD").dispatch("change");
-  await t.box("Mesh").dispatch("change");
+  // hiding only CYD+ sends the 8 built-ins, exact (jumpboxd keeps that list, the screen shows just those)
+  t.box("CYD+").checked = false;
+  await t.box("CYD+").dispatch("change");
   await byText(t.tcard, "button", "Save tabs").click();
   await settle();
   assert.deepEqual(t.tposts.pop(), { tabs: ["conn", "status", "ports", "wifi", "ts", "join", "vlans", "settings"] });
-  assert.deepEqual([t.box("CYD").checked, t.box("Mesh").checked, t.box("Settings").checked], [false, false, true]);
+  assert.deepEqual([t.box("CYD+").checked, t.box("Settings").checked], [false, true]);
   assert.doesNotMatch(text(t.tcard), /every tab/);
   t = await tabsPage({ saved: "conn,cyd,mesh,settings" });
-  assert.deepEqual(t.labels().slice(0, 4), ["Connect", "CYD", "Mesh", "Settings"]);
+  assert.deepEqual(t.labels().slice(0, 3), ["Connect", "CYD+", "Settings"]);
   // installed but not running right now (the screen's /run/cydscreen is there): CYD is listed, and an unset save keeps it
   t = await tabsPage({ installed: true });
-  assert.deepEqual(t.labels(), ["Connect", "Status", "Ports", "Wi-Fi", "Tailscale", "Join", "VLANs", "CYD", "Settings"]);
+  assert.deepEqual(t.labels(), ["Connect", "Status", "Ports", "Wi-Fi", "Tailscale", "Join", "VLANs", "CYD+", "Settings"]);
   await byText(t.tcard, "button", "Save tabs").click();
   await settle();
   assert.deepEqual(t.tposts.pop(), { tabs: ["conn", "status", "ports", "wifi", "ts", "join", "vlans", "cyd", "settings"] });

@@ -53,6 +53,7 @@ int keys_translate(keys_state *k, int code, int value, int app_cursor, char *out
         return 0;
     }
     if (value == 0) return 0;
+    char sym = code & KEYS_SYM ? (char)(code & 0x7f) : 0;   /* the built-in keyboard's Sym layer */
     sh = k->mods & MOD_SHIFT;
     ctrl = k->mods & MOD_CTRL;
 
@@ -64,8 +65,8 @@ int keys_translate(keys_state *k, int code, int value, int app_cursor, char *out
         case KEY_SLASH: code = KEY_RIGHT; break;
         }
 
-    if (ctrl && code == KEY_EQUAL) { *action = KEYS_FONT_BIGGER; return -1; }
-    if (ctrl && code == KEY_MINUS) { *action = KEYS_FONT_SMALLER; return -1; }
+    if (ctrl && (code == KEY_EQUAL || sym == '=' || sym == '+')) { *action = KEYS_FONT_BIGGER; return -1; }
+    if (ctrl && (code == KEY_MINUS || sym == '-')) { *action = KEYS_FONT_SMALLER; return -1; }
     if (sh && code == KEY_UP) { *action = KEYS_SCROLL_UP; return -1; }
     if (sh && code == KEY_DOWN) { *action = KEYS_SCROLL_DOWN; return -1; }
 
@@ -89,7 +90,7 @@ int keys_translate(keys_state *k, int code, int value, int app_cursor, char *out
     case KEY_TAB: return n + put(out + n, sh ? "\x1b[Z" : "\t");
     }
 
-    c = key_char(code, sh);
+    c = sym ? sym : key_char(code, sh);
     if (!c) return 0;
     if (ctrl) {
         if (c == ' ') c = 0;

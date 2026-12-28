@@ -640,6 +640,10 @@ class _Prefs(dict):
     """Home's settings without the service's Settings (get / save as Settings): the defaults, kept in memory."""
 
     def get(self, k):
+        if k == "screen_ui":
+            return dict.get(self, k, "easy")
+        if k in cydbig.CONTROLS:
+            return dict.get(self, k, cydbig.CONTROLS[k][2])
         return dict.get(self, k, "on" if k in cydbig.RADIOS else "board" if k == "sd_mode" else
                         "off" if k == "cast_accept" else cydhome.HOME_DEFAULTS[k])
 
@@ -722,6 +726,8 @@ class Top:
         self.sel = 0   # the grid's highlighted app (the keyboard)
         self.clock_taps = cydmaze.TapCounter() if cydmaze else None
         self.hud_at, self.hud_busy, self.hud_err = float("-inf"), False, None
+        self.display_changed = False
+        self.has_radios = True
         self.cyd = {}   # the service's CYD stats (cyd_link, cyd_fps, cyd_up), merged into the HUD
         self.touching, self.on_app, self.bar_press = False, False, None
         self.bar_until, self.label_until, self.bar_last = 0.0, 0.0, (None, 0.0)
@@ -1093,7 +1099,12 @@ class Top:
     def _open_app(self, i, now):
         self._open_id(self.home.apps[i]["id"])
 
-    def _open_id(self, id_):
+    def _open_id(self, id_, native=True):
+        if id_ == "cydscreen" and native and isinstance(self.home, cydbig.BigSource):
+            if self.home.view == "app":
+                self.home.back_app = self.last_app or "App"
+            self.show("custom")
+            return
         def go():   # the launcher's status and open: up to seconds
             why = self.open(id_)
             if why:
@@ -1117,8 +1128,14 @@ class Top:
         p = self.prefs = cydhome.home_prefs(self.cfg.get, h.installed)
         h.stats, h.actions, h.order, h.pins = p["stats"], p["actions"], p["order"], p["pins"]
         if isinstance(h, cydbig.BigSource):   # the big Settings page's radio rows
-            h.radios = {k: self.cfg.get(k) for k in cydbig.RADIOS}
+            h.radios = {k: self.cfg.get(k) for k in cydbig.RADIOS} if self.has_radios else {}
+            h.advanced = self.cfg.get("screen_ui") == "advanced"
+            if h.section not in (tuple(cydbig.SECTIONS) + (("GPIO",) if h.has_gpio else ()) if h.advanced else ("Quick", "Home")):
+                h.section = "Video" if h.advanced else "Quick"
+            h.values = {k: self.cfg.get(k) for k in cydbig.CONTROLS}
             h.sd_mode = self.cfg.get("sd_mode")
+            h.p4_stream = self.cfg.get("p4_stream")
+            h.p4_fps = self.cfg.get("p4_fps")
         if h.view == "grid":
             h.apps = cydhome.order_apps(h.installed, p)
 
@@ -1131,6 +1148,34 @@ class Top:
             slots = list(slots)
             slots[i] = choices[(choices.index(slots[i]) + 1) % len(choices)] if slots[i] in choices else choices[0]
             return ",".join(slots)
+        if isinstance(h, cydbig.BigSource):
+            if b.startswith("tab_"):
+                h.section = b[4:]
+                return
+            if b in ("ui_easy", "ui_advanced"):
+                self._keep(screen_ui=b[3:])
+                self.refresh_home()
+                return
+            if b == "more":
+                self._open_id("cydscreen", native=False)
+                return
+            key = b[4:] if b.startswith("dec_") else b
+            if key in cydbig.CONTROLS:
+                _, labels, default = cydbig.CONTROLS[key]
+                choices = tuple(labels)
+                current = self.cfg.get(key)
+                index = choices.index(current if current in choices else default)
+                step = -1 if key != b else 1
+                if key in cydbig.DIALS:
+                    index = max(0, min(len(choices)-1, index + step))
+                else:
+                    index = (index + step) % len(choices)
+                if current == choices[index]:
+                    return
+                self._keep(**{key: choices[index]})
+                self.display_changed = True
+                self.refresh_home()
+                return
         if b.startswith("cs"):
             self._keep(home_stats=step(p["stats"], int(b[2:]), cydhome.STATS))
         elif b.startswith("ca"):

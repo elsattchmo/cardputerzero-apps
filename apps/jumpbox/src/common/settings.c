@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 
 static int fail(char *err, size_t n, const char *msg)
@@ -175,11 +176,8 @@ int jb_settings_set(jb_settings_t *s, const char *key, const char *v, char *err,
             return fail(err, n, "ssid must be 1-32 characters from A-Z a-z 0-9 . _ / : = -");
         strcpy(s->ssid, v);
     } else if (!strcmp(key, "psk")) {
-        /* it becomes one netctl argv word: netctl's charset, no leading '-' */
-        size_t l = strlen(v);
-        if (l < 8 || l > 63 || v[0] == '-' ||
-            strspn(v, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._/:=-") != l)
-            return fail(err, n, "psk must be 8-63 characters from A-Z a-z 0-9 . _ / : = -");
+        /* it becomes one netctl argv word: no space, no leading '-' */
+        if (!jb_psk_ok(v)) return fail(err, n, "psk must be 8-63 characters: letters, digits, symbols; no space, no - first");
         strcpy(s->psk, v);
     } else if (!strcmp(key, "subnet")) {
         if (!private_subnet_ok(v)) return fail(err, n, "subnet must be a private IPv4 network /16-/29, e.g. 10.77.0.0/24");
@@ -258,6 +256,20 @@ int jb_settings_set(jb_settings_t *s, const char *key, const char *v, char *err,
         char u[37] = "";
         if (*v && !uuid_ok(v, u)) return fail(err, n, "phone_hotspot must be a connection uuid, or empty");
         strcpy(s->phone_hotspot, u);
+    } else if (!strcmp(key, "web_name")) {   /* one DNS label; a typed ".local" is dropped */
+        char w[40];
+        size_t l = strlen(v);
+        if (l > 6 && !strcasecmp(v + l - 6, ".local")) l -= 6;
+        if (l > 32 || (l && (v[0] == '-' || v[l - 1] == '-')))
+            return fail(err, n, "web_name must be 1-32 letters, digits or - (not first or last), or empty");
+        for (size_t i = 0; i < l; i++) {
+            w[i] = (char)tolower((unsigned char)v[i]);
+            if (!strchr("abcdefghijklmnopqrstuvwxyz0123456789-", w[i]))
+                return fail(err, n, "web_name must be 1-32 letters, digits or - (not first or last), or empty");
+        }
+        w[l] = 0;
+        if (!strcmp(w, "localhost")) return fail(err, n, "web_name cannot be localhost");
+        strcpy(s->web_name, w);
     } else
         return fail(err, n, "unknown key");
     return 0;
@@ -322,11 +334,11 @@ int jb_settings_format(const jb_settings_t *s, char *buf, size_t n)
         "ssid=%s\npsk=%s\nsubnet=%s\ninternet_passthrough=%d\nscreen_timeout=%d\nidle_off_min=%d\n"
         "start_on_boot=%d\ntailscale=%d\nuplink=%s\ncpu_governor=%s\nwlan_powersave=%d\nvia_wait=%d\n"
         "uplink_order=%s\nautofind=%d\nautofind_every=%d\nautofind_preempt=%d\nphone_bt=%s\nphone_hotspot=%s\n"
-        "setup_done=%d\ntabs=%s\nwifi_radio=%d\nbt_radio=%d\nwifi_order=%s\nwifi_autojoin=%d\nbt_pref=%s\nbt_autojoin=%d\n",
+        "setup_done=%d\ntabs=%s\nwifi_radio=%d\nbt_radio=%d\nwifi_order=%s\nwifi_autojoin=%d\nbt_pref=%s\nbt_autojoin=%d\nweb_name=%s\n",
         s->ssid, s->psk, s->subnet, s->internet_passthrough, s->screen_timeout, s->idle_off_min,
         s->start_on_boot, s->tailscale, up[s->uplink], s->cpu_governor, s->wlan_powersave, s->via_wait,
         s->uplink_order, s->autofind, s->autofind_every, s->autofind_preempt, s->phone_bt, s->phone_hotspot,
-        s->setup_done, s->tabs, s->wifi_radio, s->bt_radio, s->wifi_order, s->wifi_autojoin, s->bt_pref, s->bt_autojoin);
+        s->setup_done, s->tabs, s->wifi_radio, s->bt_radio, s->wifi_order, s->wifi_autojoin, s->bt_pref, s->bt_autojoin, s->web_name);
     return r < 0 || (size_t)r >= n ? -1 : r;
 }
 

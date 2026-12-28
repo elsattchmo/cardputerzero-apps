@@ -113,7 +113,7 @@ static int screenshots(const char *dir)
         rc = shot(&a, dir, det[i].name);
         app_key(&a, KEY_BACK, 0);
     }
-    /* + Add network > a secured one in range: its password, masked */
+    /* + Add network > a secured one in range: its password, shown as typed */
     a.tab = TAB_WIFI;
     a.sel = a.sim.n_saved;
     app_key(&a, KEY_OK, 0);
@@ -160,6 +160,13 @@ static int screenshots(const char *dir)
     a.tab = TAB_CYD;
     cyd_views_page(a.cyd, CYD_V_SETTINGS);
     rc = rc || shot(&a, dir, "46-CYD-SETTINGS");
+    a.tab = TAB_JOIN;
+    a.sel = 1;
+    rc = rc || shot(&a, dir, "47-JOIN-WEB");
+    ui_set_touch(1);
+    rc = rc || shot(&a, dir, "48-JOIN-WEB-TOUCH");
+    ui_set_touch(0);
+    a.sel = 0;
     app_cyd_dir = "/nonexistent/cydscreen";
     a.tab = TAB_SETTINGS;
     for (int tab = TAB_COUNT; tab < app_ntabs() && !rc; tab++) {   /* each add-on tab's next page (Right) */

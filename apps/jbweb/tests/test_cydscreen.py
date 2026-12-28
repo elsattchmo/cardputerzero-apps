@@ -1,4 +1,4 @@
-"""The CYD screen module (cydscreen's app socket): the client against a fake server (absent, ok, error, timeout), the
+"""The CYD+ module (cydscreen's app socket): the client against a fake server (absent, ok, error, timeout), the
 actions' checks, and the capture download streamed in capture-read pieces."""
 import asyncio
 import base64
@@ -150,7 +150,7 @@ class BorrowWaits(unittest.TestCase):
             if obj["cmd"] == "settings":
                 return {"ok": True, "schema": {"setup": {"type": "choice", "choices": ["grove", "wifi"]}}}
             if timeout < self.WORST[obj["cmd"]]:
-                raise cydsock.CydDown("CYD Screen didn't answer in time")
+                raise cydsock.CydDown("CYD+ didn't answer in time")
             return {"ok": True}
         cydsock.request = request
 
@@ -261,7 +261,7 @@ class BorrowWaits(unittest.TestCase):
 
 
 class Module(Base):
-    known = {"cyd": ("CYD screen", False)}
+    known = {"cyd": ("CYD+", False)}
 
     def loader(self, mid):
         return Cyd(path=self.sock)

@@ -76,7 +76,7 @@ jbw.page("nettools", (root) => {
     tool = id;
     for (const b of picker.children) b.setAttribute("aria-pressed", String(b.getAttribute("data-id") === id));
     if (id === "wifi") {
-      formBox.replaceChildren(h("p", { text: "Wi-Fi uses the CYD's own radio: its scan and listen-only monitor are on the CYD screen page." }),
+      formBox.replaceChildren(h("p", { text: "Wi-Fi uses the CYD's own radio: its scan and listen-only monitor are on the CYD+ page." }),
         h("a", { class: "btn", href: "#m/cyd", text: "Open the CYD page" }));
       runBtn.hidden = true;
       return;

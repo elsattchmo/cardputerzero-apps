@@ -2,7 +2,7 @@
   "app_name": "JumpBox",
   "package_name": "jumpbox",
   "bin_name": "jumpbox",
-  "version": "0.9.2",
+  "version": "0.10.0",
   "description": "Pocket Wi-Fi hotspot that routes your phone or laptop into VLANs",
 
   "store": {

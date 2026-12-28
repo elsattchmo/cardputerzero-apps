@@ -46,9 +46,9 @@ def ensure(etc, gateway=None, host=None, openssl=OPENSSL, now=time.time):
     """(crt, key) paths of a certificate for this gateway, made anew when missing or unreadable, under 30 days
     from expiry, or naming another gateway/host. gateway None (hotspot down) keeps the current one's.
     Raises OSError or subprocess.SubprocessError."""
-    host = host or socket.gethostname()
     crt, key, meta = _files(etc)
     m = _meta(etc)
+    host = host or (m and m.get("host")) or socket.gethostname()   # None (jumpboxd not up yet): the certificate stays
     gw = gateway or (m and m.get("gateway")) or DEFAULT_GATEWAY
     san = san_for(gw, host)
     if m and m.get("v") == VERSION and m.get("san") == san and m["expires"] - now() > RENEW:
@@ -73,7 +73,7 @@ def ensure(etc, gateway=None, host=None, openssl=OPENSSL, now=time.time):
         os.replace(tc, crt)
         tm = os.path.join(etc, ".tls.json.%s.tmp" % tag)
         with open(tm, "w") as f:
-            json.dump({"v": VERSION, "san": san, "gateway": gw, "expires": now() + DAYS * 86400}, f)
+            json.dump({"v": VERSION, "san": san, "gateway": gw, "host": host, "expires": now() + DAYS * 86400}, f)
         os.replace(tm, meta)
     finally:
         for t in (tk, tc):

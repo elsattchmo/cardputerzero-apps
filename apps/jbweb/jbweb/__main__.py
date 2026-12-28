@@ -4,7 +4,7 @@ import os
 import sys
 
 from . import __version__
-from .config import PORT, TLS_PORT, Config, hash_password, write_password, MAX_PASSWORD
+from .config import PORT, SHORT_PORT, TLS_PORT, Config, hash_password, write_password, MAX_PASSWORD
 
 
 def main(argv=None):
@@ -16,9 +16,10 @@ def main(argv=None):
     p.add_argument("--jumpbox-ctl", default="/run/jumpbox/ctl")
     p.add_argument("--port", type=int, default=PORT)
     p.add_argument("--tls-port", type=int, default=TLS_PORT)
+    p.add_argument("--short-port", type=int, default=SHORT_PORT)
     p.add_argument("command", choices=["serve", "passwd"])
     a = p.parse_args(argv)
-    cfg = Config(a.state, a.etc, a.run, a.jumpbox_ctl, a.port, a.tls_port)
+    cfg = Config(a.state, a.etc, a.run, a.jumpbox_ctl, a.port, a.tls_port, a.short_port)
     if a.command == "passwd":
         pw = getpass.getpass("New web password: ")
         if not 8 <= len(pw) <= MAX_PASSWORD or pw != getpass.getpass("Again: "):

@@ -1,5 +1,5 @@
 [Unit]
-Description=cydscreen: the CardputerZero's screen on a Cheap Yellow Display (settings: the CYD Screen app)
+Description=cydscreen: the CardputerZero's screen on a Cheap Yellow Display (settings: the CYD+ app)
 
 [Service]
 ExecStart=/usr/bin/python3 /usr/lib/cydscreen/cydscreen.py --service

@@ -29,14 +29,14 @@ port, with a web hub for your phone.
 
 | App | What it is | Version |
 |---|---|---|
-| [CYD Screen](apps/cydscreen/README.md) | A second screen for the CardputerZero: mirror its screen, swap apps onto the second screen, or use it as a touch desktop with an app grid and Home. Works with the classic CYD and the P4 big screen | 0.27.0 |
-| [Terminal](apps/terminal/README.md) | A terminal (your shell, or `python3`) for the CardputerZero and its CYD, with scrollback and a full-screen layout on the CYD | 0.1.1 |
-| [JumpBox](apps/jumpbox/README.md) | A Wi-Fi hotspot that routes its clients into VLANs on the Ethernet port, with a firewall, Tailscale and a screen app | 0.9.2 |
-| [jbweb](apps/jbweb/README.md) | JumpBox's phone-friendly web hub: status, the CYD's controls, the screen, a shell, files, app updates and more | 0.16.0 |
+| [CYD+](apps/cydscreen/README.md) | A second screen for the CardputerZero: mirror its screen, swap apps onto the second screen, or use it as a touch desktop with an app grid and Home. Works with the classic CYD and the P4 big screen | 0.34.1 |
+| [Terminal](apps/terminal/README.md) | A terminal (your shell, or `python3`) for the CardputerZero and its CYD, with scrollback and a full-screen layout on the CYD | 0.1.2 |
+| [JumpBox](apps/jumpbox/README.md) | A Wi-Fi hotspot that routes its clients into VLANs on the Ethernet port, with a firewall, Tailscale and a screen app | 0.10.0 |
+| [jbweb](apps/jbweb/README.md) | JumpBox's phone-friendly web hub: status, the CYD's controls, the screen, a shell, files, app updates and more | 0.17.0 |
 
 ## Two screens
 
-CYD Screen drives two kinds of board. Both get their firmware from the CYD Screen package, and both are set up
+CYD+ drives two kinds of board. Both get their firmware from the CYD+ package, and both are set up
 from the same places.
 
 | | **Classic CYD** | **P4 big screen** |
@@ -52,7 +52,7 @@ from the same places.
 
 ## Highlights
 
-**CYD Screen**
+**CYD+**
 
 - **Mirror, Extend, Swap or Apps.** Mirror cp0's screen, give the second screen its own apps, swap the app and the Menu
   between the screens, or turn it into a touch desktop with **Home** (gauges, graphs, quick actions) and an **app grid**
@@ -87,12 +87,12 @@ Planned, not built yet: a GPIO dashboard, a serial console, RS485 and Modbus too
 
 ## Install
 
-Download the .deb files from this repo's **Releases** page. Current versions: cydscreen 0.27.0, terminal 0.1.1,
-jumpbox 0.9.2, jbweb 0.16.0. On the CardputerZero run:
+Download the .deb files from this repo's **Releases** page. Current versions: cydscreen 0.34.1, terminal 0.1.2,
+jumpbox 0.10.0, jbweb 0.17.0. On the CardputerZero run:
 
 ```sh
-sudo apt install ./cydscreen_0.27.0_arm64.deb ./terminal_0.1.1_arm64.deb
-sudo apt install ./jumpbox_0.9.2_arm64.deb ./jbweb_0.16.0_all.deb
+sudo apt install ./cydscreen_0.34.1_arm64.deb ./terminal_0.1.2_arm64.deb
+sudo apt install ./jumpbox_0.10.0_arm64.deb ./jbweb_0.17.0_all.deb
 ```
 
 Install only what you want; the apps' READMEs say what each package does and what it needs first. After the first
@@ -107,7 +107,7 @@ the installed apps here and installs a deb only when its checksum matches.
 **Classic CYD**
 
 1. Plug the CYD into the CardputerZero's USB-A port (USB switch on **HUB**), or wire it to the Grove port.
-2. Open **CYD Screen** from the CardputerZero's menu. On the **Conn** page set **CYD board** to your board, then on
+2. Open **CYD+** from the CardputerZero's menu. On the **Conn** page set **CYD board** to your board, then on
    the **Tools** page use the **Firmware** row to flash it (a new CYD needs `sudo apt install esptool` once).
 3. The CYD shows cp0's screen with six touch keys under it. On the **Pic** page, **Mode: Apps** gives you Home and
    the app grid.
@@ -115,7 +115,7 @@ the installed apps here and installs a deb only when its checksum matches.
 **P4 big screen**
 
 1. For the first flash, plug the board's **full-speed** USB-C (the USB-Serial/JTAG one) into the CardputerZero. In
-   CYD Screen set **CYD board** to **ESP32-P4 4.3in** and use **Tools > Firmware** (needs `sudo apt install esptool` once).
+   CYD+ set **CYD board** to **ESP32-P4 4.3in** and use **Tools > Firmware** (needs `sudo apt install esptool` once).
 2. Then move the cable to the board's **high-speed** USB-C. The picture runs over USB bulk; later firmware updates go
    over this cable.
 3. Set **Mode: Apps** for the big-screen cockpit (Layout **Auto** picks it on an 800x480 screen). For Cast, give the
@@ -129,7 +129,7 @@ The full walk-through, with pictures: [hardware/jc4880p443/docs/GUIDE.md](hardwa
 |---|---|
 | [hardware/jc4880p443/docs/GUIDE.md](hardware/jc4880p443/docs/GUIDE.md) | The P4 big screen: setting it up, the cockpit, Cast, the SD card, the radios |
 | [apps/jumpbox/docs/GUIDE.md](apps/jumpbox/docs/GUIDE.md) | What you can do over each connection (hotspot, phone, Tailscale, USB, the CYD), with screenshots |
-| [apps/cydscreen/README.md](apps/cydscreen/README.md) | CYD Screen: modes, every setting, the control socket, firmware |
+| [apps/cydscreen/README.md](apps/cydscreen/README.md) | CYD+: modes, every setting, the control socket, firmware |
 | [apps/jbweb/README.md](apps/jbweb/README.md) | jbweb's pages, Maintenance and updates, security |
 | [apps/terminal/README.md](apps/terminal/README.md) | Terminal: keys and sizes |
 | [hardware/cp0-cyd-enclosure/README.md](hardware/cp0-cyd-enclosure/README.md) | A 3D-printable case for a CardputerZero and a CYD |
@@ -162,7 +162,7 @@ cydscreen package. To publish your own builds as a release, write their checksum
 
 | Path | What is there |
 |---|---|
-| `apps/cydscreen/` | CYD Screen: the CardputerZero app, the host service, the CYD firmware, the virtual-screen module |
+| `apps/cydscreen/` | CYD+: the CardputerZero app, the host service, the CYD firmware, the virtual-screen module |
 | `apps/terminal/` | Terminal |
 | `apps/jumpbox/` | JumpBox: the service (`jumpboxd`), the screen app, the firewall guard |
 | `apps/jbweb/` | jbweb, JumpBox's web hub |

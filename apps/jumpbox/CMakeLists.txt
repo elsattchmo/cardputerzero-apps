@@ -25,7 +25,7 @@ target_compile_definitions(jbcore PRIVATE JB_ALLOW_TAILSCALE)   # netctl may run
 
 set(APPS ${CMAKE_CURRENT_SOURCE_DIR}/..)
 include_directories(${APPS} ${LP})
-set(CYD_VIEWS ${APPS}/cydscreen/app/views.c ${APPS}/cydscreen/app/appsock.c)   # the CYD tab: the CYD Screen app's views
+set(CYD_VIEWS ${APPS}/cydscreen/app/views.c ${APPS}/cydscreen/app/appsock.c)   # the CYD tab: the CYD+ app's views
 set(SCREEN_SRC src/screen/main.c src/screen/conn.c src/screen/app.c src/screen/ui.c src/screen/align.c src/screen/sim.c src/screen/setup.c src/screen/devctl.c src/common/power.c third_party/qrcodegen.c
     ${LP}/ui/gfx.c ${CYD_VIEWS})
 if(JB_BACKEND STREQUAL "sdl")
@@ -51,7 +51,8 @@ install(TARGETS jumpbox DESTINATION share/APPLaunch/bin)
 install(TARGETS jumpboxd DESTINATION sbin)
 install(FILES packaging/jumpbox.desktop DESTINATION share/APPLaunch/applications)
 install(FILES packaging/jumpbox.png DESTINATION share/APPLaunch/share/images)
-install(FILES packaging/jumpboxd.service packaging/cp0-guard.service packaging/cp0-sftp.service DESTINATION lib/systemd/system)
+install(FILES packaging/jumpboxd.service packaging/cp0-guard.service packaging/cp0-sftp.service
+    packaging/jumpbox-names.service packaging/jumpbox-names.path DESTINATION lib/systemd/system)
 install(FILES packaging/cp0-sftp.conf DESTINATION share/jumpbox)
 install(PROGRAMS packaging/jumpbox-fw DESTINATION sbin)
 install(FILES packaging/50-jumpbox.rules DESTINATION share/polkit-1/rules.d)

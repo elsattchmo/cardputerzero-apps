@@ -283,7 +283,7 @@ jbw.page("maint", (root) => {
         h("p", { class: "muted", text: "Restore: JumpBox must be off. The file is checked before anything changes." }), restore),
       updCard,
       ui.card("App update", ui.field("Web password (asked when enabling and before each update)", pw),
-        ui.field("Allow app updates from Updates or by .deb upload (jumpbox, jbweb, lanprobe, CYD Screen or Terminal)", enabled), update),
+        ui.field("Allow app updates from Updates or by .deb upload (jumpbox, jbweb, lanprobe, CYD+ or Terminal)", enabled), update),
       ui.card("Update log", log)));
   load();
   return () => { dead = true; clearTimeout(timer); document.removeEventListener("visibilitychange", visibility); };

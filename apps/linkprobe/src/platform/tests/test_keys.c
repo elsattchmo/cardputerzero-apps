@@ -139,6 +139,31 @@ static void test_touch_slot_only(const char *dir)
     sys_root = "";
 }
 
+/* the CardputerZero's own keyboard: its Sym layer's codes are characters, the rest as on any keyboard */
+static void test_m5_symbols(void)
+{
+    static const int code[] = {26, 27, 39, 40, 41, 43, 51, 52, 53, 94, 55, 69, 70, 71, 72, 73, 74, 75, 76, 77,
+                               79, 80, 81, 82, 83, 85, 86, 89, 90, 91, 92, 93};
+    static const char want[] = "!@#$%^&*()~`_-+=[]{};:'\"<>\\|,./?";
+    int c, v;
+    CHECK(sizeof code / sizeof *code == strlen(want));
+    kb_m5 = 1;
+    for (size_t i = 0; i < strlen(want); i++) IS(code[i], KEY_CHAR, want[i]);
+    IS(KEY_A, KEY_CHAR, 'a');
+    IS(KEY_UP, KEY_UP_, 0);
+    ev(KEY_LEFTSHIFT, 1);
+    IS(KEY_A, KEY_CHAR, 'A');
+    ev(KEY_LEFTSHIFT, 0);
+    key_t_ k;
+    CHECK(plat_poll_key(&k) == 0);                /* no key left over from the releases */
+    ev(39, 1);
+    CHECK(plat_poll_raw(&c, &v) == 1 && c == (PLAT_RAW_CHAR | '#') && v == 1);
+    ev(KEY_B, 1);
+    CHECK(plat_poll_raw(&c, &v) == 1 && c == KEY_B);
+    kb_m5 = 0;
+    IS(KEY_SEMICOLON, KEY_UP_, ';');              /* another keyboard, and jbweb's: the PC layout */
+}
+
 int main(void)
 {
     int p[2];
@@ -178,6 +203,7 @@ int main(void)
     IS(KEY_ENTER, KEY_OK, 0);
     ev(KEY_LEFTSHIFT, 0);
     IS(KEY_EQUAL, KEY_CHAR, '=');
+    test_m5_symbols();
     test_remote_keys(dir);
     test_touch_events();
     test_touch_slot_only(dir);

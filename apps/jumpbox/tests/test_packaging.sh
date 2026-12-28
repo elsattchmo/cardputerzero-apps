@@ -46,6 +46,17 @@ for a in network-control settings.modify.system wifi.share.protected wifi.share.
 done
 check "polkit: only user jumpbox" "grep -qF 'subject.user == \"jumpbox\"' '$PK/50-jumpbox.rules' && [ \$(grep -c subject.user '$PK/50-jumpbox.rules') = 1 ]"
 
+# the web address's name: the setting when it is a plain label, else the hostname; a hostile jumpbox.conf changes nothing else
+N="$T/names"; mkdir -p "$N/bin" "$N/d"
+printf '#!/bin/sh\necho "$*" >>"%s/bus"; case "$*" in *GetHostName) echo "s \\"cp0\\"";; esac\n' "$N" >"$N/bin/busctl"; chmod +x "$N/bin/busctl"
+names() { rm -f "$N/bus"; printf 'psk=x\nweb_name=%s\n' "$1" >"$N/conf"; PATH="$N/bin:$PATH" NAMES_CONF="$N/conf" NAMES_DIR="$N/d" NAMES_HOST=CP0.lan sh "$PK/jumpbox-names"; }
+names ''
+check "names: unset -> the hostname, avahi left alone" "grep -qxF 'interface-name=cp0.local,ap0' '$N/d/jumpbox-names.conf' && ! grep -q SetHostName '$N/bus'"
+names van
+check "names: set -> avahi and the hotspot's DNS" "grep -qxF 'local=/van.local/' '$N/d/jumpbox-names.conf' && ! grep -q cp0 '$N/d/jumpbox-names.conf' && grep -q 'SetHostName s van\$' '$N/bus'"
+names 'a/b,eth0;x'
+check "names: a bad name -> the hostname" "grep -qxF 'interface-name=cp0.local,ap0' '$N/d/jumpbox-names.conf' && [ \$(wc -l <'$N/d/jumpbox-names.conf') = 4 ]"
+
 rm -f "$DEB" "$PDEB"
 if bash "$PK/build-deb.sh" >"$T/build.log" 2>&1; then ok "build-deb.sh"; else bad "build-deb.sh"; tail -30 "$T/build.log"; fi
 check "deb exists" "[ -f '$DEB' ]"
@@ -55,7 +66,7 @@ for p in ./usr/sbin/jumpboxd ./usr/share/APPLaunch/bin/jumpbox ./usr/lib/systemd
          ./etc/sysctl.d/90-jumpbox-zram.conf ./usr/share/APPLaunch/applications/jumpbox.desktop \
          ./usr/share/APPLaunch/share/images/jumpbox.png ./usr/lib/tmpfiles.d/jumpbox-cpufreq.conf ./usr/lib/udev/rules.d/71-jumpbox-rfkill.rules \
          ./usr/lib/systemd/system/cp0-guard.service ./usr/lib/systemd/system/cp0-sftp.service \
-         ./usr/share/jumpbox/cp0-sftp.conf ./usr/sbin/jumpbox-fw ./etc/ssh/sshd_config.d/40-cp0-harden.conf \
+         ./usr/share/jumpbox/cp0-sftp.conf ./usr/sbin/jumpbox-fw ./usr/lib/jumpbox/jumpbox-names ./usr/lib/systemd/system/jumpbox-names.service ./usr/lib/systemd/system/jumpbox-names.path ./etc/ssh/sshd_config.d/40-cp0-harden.conf \
          ./usr/share/doc/jumpbox/README.md ./usr/share/doc/jumpbox/copyright; do
     check "deb has $p" "grep -qE ' $p\$' '$T/list'"
 done
@@ -89,7 +100,7 @@ if [ -d "$HERE/src/private" ]; then
     dpkg-deb -c "$PDEB" >"$T/plist" 2>/dev/null
     dpkg-deb -e "$PDEB" "$T/pctl" 2>/dev/null
     check "private deb: add-ons in the plugin dir" "grep -qE ' ./usr/lib/jumpbox/plugins/[^/]+\.so\$' '$T/plist'"
-    check "private deb: screen add-ons in plugins/screen" "grep -qE ' ./usr/lib/jumpbox/plugins/screen/[^/]+\.so\$' '$T/plist'"
+    check "private deb: no screen add-ons (the Mesh tab is gone)" "! grep -q 'plugins/screen' '$T/plist'"
     check "private deb: nothing but the plugin dirs and its docs" "! awk '{print \$6}' '$T/plist' | grep -vxE '\./|\./usr/|\./usr/lib/|\./usr/lib/jumpbox/|\./usr/lib/jumpbox/plugins/|\./usr/lib/jumpbox/plugins/(screen/)?[^/]+\.so|\./usr/lib/jumpbox/plugins/screen/|\./usr/share/(doc/(jumpbox-private/(README\.md|copyright)?)?)?' | grep -q ."
     for p in ./usr/share/doc/jumpbox-private/README.md ./usr/share/doc/jumpbox-private/copyright; do
         check "private deb has $p" "grep -qE ' $p\$' '$T/plist'"
@@ -101,7 +112,7 @@ if [ -d "$HERE/src/private" ]; then
     check "private control: Depends jumpbox (= $VER)" "grep -qxF 'Depends: jumpbox (= $VER)' '$T/pctl/control'"
     check "private postinst and postrm executable" "[ -x '$T/pctl/postinst' ] && [ -x '$T/pctl/postrm' ]"
     dpkg-deb -x "$PDEB" "$T/proot"
-    check "add-ons are aarch64" "! file '$T/proot/usr/lib/jumpbox/plugins/'*.so '$T/proot/usr/lib/jumpbox/plugins/screen/'*.so | grep -qv aarch64"
+    check "add-ons are aarch64" "! file '$T/proot/usr/lib/jumpbox/plugins/'*.so | grep -qv aarch64"
 else
     check "public: no private deb" "[ ! -f '$PDEB' ]"
     dpkg-deb -x "$DEB" "$T/pub" && dpkg-deb -e "$DEB" "$T/pub/DEBIAN"

@@ -80,7 +80,7 @@ class P4Firmware(unittest.TestCase):
 
     def test_handshake_and_caps(self):
         i = self.info
-        self.assertEqual((i["w"], i["h"], i["bar_y"], i["fw"]), (800, 480, 430, "1.2.4"))
+        self.assertEqual((i["w"], i["h"], i["bar_y"], i["fw"]), (800, 480, 430, "1.3.4"))
         self.assertEqual((i["caps"]["board"], i["caps"]["max_payload"], i["caps"]["name"]), ("p4", 0xFFFF, "JC4880P443"))
         self.assertTrue(cz.supports(i, "zlib") and cz.supports(i, "ota") and cz.supports(i, "bar"))
         self.assertFalse(cz.supports(i, "monitor"))
@@ -512,8 +512,42 @@ class P4Firmware(unittest.TestCase):
         self.proc.wait()
         err = self.proc.stderr.read()
         self.assertIn("new firmware pending verify (ota_0)", err)
-        self.assertEqual(err.count("firmware 1.2.4 marked valid"), 1)
+        self.assertEqual(err.count("firmware 1.3.4 marked valid"), 1)
         self.assertLess(err.index("pending verify"), err.index("marked valid"))
+
+
+class GroveFirmware(unittest.TestCase):
+    """A PTY exercises the real P4 parser and UART reply route, without touching host GPIO."""
+    def test_jp1_uart(self):
+        self.check_uart("p4sim-grove", (30, 31))
+
+    def test_cn2_uart(self):
+        self.check_uart("p4sim-cn2", ())
+
+    def check_uart(self, target, reserved):
+        subprocess.run(["make", "-s", "-C", SIM_DIR, target], check=True, timeout=120)
+        with subprocess.Popen([os.path.join(SIM_DIR, target)], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
+            try:
+                port = cz.Serial(proc.stdout.readline().strip())
+                self.addCleanup(port.close)
+                touches = []
+                link = cz.Link(port, on_touch=lambda *args: touches.append(args))
+                info, baud = cz.handshake(link, cz.P4_UART_BAUD, bauds=(cz.P4_UART_BAUD,), initial=cz.P4_UART_BAUD)
+                self.assertEqual(baud, 1500000)
+                self.assertTrue(cz.supports(info, "io"))
+                self.assertFalse(cz.supports(info, "ota") or cz.supports(info, "sleep"))
+                self.assertEqual(cz.read_jp1(link), tuple((j, p, int(p == 52)) for j, p in cz.JP1_PINS.items()
+                                                         if p not in reserved))
+                link.request(cz.TOUCH_MODE, bytes([1]))
+                proc.stdin.write("touch 0 1 150 60\n")
+                proc.stdin.flush()
+                until = time.monotonic() + 1
+                while not touches and time.monotonic() < until:
+                    link.pump(.05)
+                self.assertEqual(touches, [(150, 60, True)])
+            finally:
+                proc.kill()
 
 
 if __name__ == "__main__":

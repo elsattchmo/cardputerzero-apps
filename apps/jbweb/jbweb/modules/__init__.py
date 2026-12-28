@@ -19,7 +19,7 @@ KNOWN = {"jumpbox": ("JumpBox", False), "reach": ("Reach", False),
          "camera": ("Camera", True), "intercom": ("Intercom", False), "shell": ("Shell", False), "screen": ("Screen", False),
          "serial": ("Serial", False), "usbip": ("USB passthrough", False),
          "files": ("Files", False), "backups": ("Backup server", False),
-         "subghz": ("Sub-GHz", True), "links": ("Links", False), "cyd": ("CYD screen", False),
+         "subghz": ("Sub-GHz", True), "links": ("Links", False), "cyd": ("CYD+", False),
          "nettools": ("Net tools", True),
          "tailscale": ("Tailscale", False, {"blurb": "Log in, exit node, peers, serve jbweb", "quick": True}),
          "setup": ("Set up", False, {"blurb": "Connect wizard: password, Bluetooth, Wi-Fi, Tailscale, uplink order",
@@ -47,7 +47,7 @@ class ActionError(Exception):
 class Setting:
     def __init__(self, type, default, min=None, max=None, choices=None, label="", zero_ok=False):
         self.type, self.default, self.min, self.max, self.choices, self.label = type, default, min, max, choices, label
-        self.zero_ok = zero_ok  # 0 is valid beside min..max (jumpboxd: 0 = never)
+        self.zero_ok = zero_ok  # 0 is valid beside min..max (jumpboxd: 0 = never); a str may be empty
 
     def check(self, v):
         """Validated value, typed by self.type (int, bool or str); ValueError if bad."""
@@ -59,6 +59,8 @@ class Setting:
             if isinstance(v, bool) or not isinstance(v, int) \
                     or not (self.min <= v <= self.max or (self.zero_ok and v == 0)):
                 raise ValueError("expected a whole number from %s to %s" % (self.min, self.max))
+            return v
+        if v == "" and self.zero_ok and self.type == "str":
             return v
         if not isinstance(v, str) or not _STR.fullmatch(v):
             raise ValueError("expected 1-64 characters, no spaces")

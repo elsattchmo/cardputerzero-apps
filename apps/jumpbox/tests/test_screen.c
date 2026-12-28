@@ -483,6 +483,10 @@ static void test_web_row(void)
     CHECK_STR(o, "http://10.77.0.1:8780");
     jb_web_url("10.50.0.64/26", o, sizeof o);
     CHECK_STR(o, "http://10.50.0.65:8780");
+    jb_web_name("cp0", "10.50.0.64/28", o, sizeof o);
+    CHECK_STR(o, "cp0.local or 10.50.0.65");
+    jb_web_name("my-cp0.lan", "", o, sizeof o);
+    CHECK_STR(o, "my-cp0.local or 10.77.0.1");
     jb_web_url("", o, sizeof o);
     CHECK_STR(o, "http://10.77.0.1:8780");
     jb_web_url("nonsense", o, sizeof o);
@@ -535,9 +539,26 @@ static void test_web_row(void)
     app_key(&a, KEY_PREV, 0);   /* Connections -> Settings, wrapping */
     CHECK(a.tab == TAB_SETTINGS);
     while (a.sel < SET_WEBURL) app_key(&a, KEY_DOWN_, 0);
-    app_key(&a, KEY_OK, 0);   /* read-only: a hint, no editor */
+    app_key(&a, KEY_OK, 0);   /* its name can be changed */
+    CHECK(a.ed.on && !a.ed.buf[0]);
+    type(&a, "Van.local");
+    app_key(&a, KEY_OK, 0);
     CHECK(!a.ed.on);
-    CHECK_STR(a.msg, "Open this on a phone on the hotspot");
+    app_tick(&a, 5001);
+    {
+        char v[96];
+        CHECK_STR(a.web_name, "van");
+        ui_set_value(&a, SET_WEBURL, v, sizeof v);
+        CHECK_STR(v, "van.local or 10.77.0.1");
+        app_key(&a, KEY_OK, 0);
+        CHECK_STR(a.ed.buf, "van");
+        clear(&a);
+        app_key(&a, KEY_OK, 0);   /* empty: the device's own name again */
+        app_tick(&a, 5002);
+        CHECK(!a.ed.on && !a.web_name[0]);
+        ui_set_value(&a, SET_WEBURL, v, sizeof v);
+        CHECK_STR(v, "cp0.local or 10.77.0.1");
+    }
     app_key(&a, KEY_DOWN_, 0);
     CHECK(a.sel == SET_WEBPW);
     CHECK_STR(a.web, "");   /* unknown: the row says "Enter to set" */
@@ -1596,7 +1617,7 @@ static void test_wifi_via(void)
     CHECK(a.ed.on && a.ed.spaces && !a.ed.mask);
     type(&a, "Van");
     app_key(&a, KEY_OK, 0);
-    CHECK(a.ed.on && a.ed.mask);   /* then its password: empty for an open network */
+    CHECK(a.ed.on && !a.ed.mask);   /* then its password, shown as typed: empty for an open network */
     app_key(&a, KEY_OK, 0);
     CHECK(!a.ed.on && sim_find(s, "Van") >= 0);
     a.sel = sim_find(s, "Van");
@@ -1807,7 +1828,7 @@ static void test_real_links(void)
     for (int tab = 0; tab < TAB_COUNT; tab++) { a.tab = (tab_t)tab; a.sel = 0; ui_draw(&a); }
     CHECK(a.setup.wifi_read == 1 && !a.setup.screen);   /* "wifi read" heard; Wi-Fi saved: no Set up page */
 
-    /* + Add network: the scan, then a masked password with a space; the daemon gets both quoted */
+    /* + Add network: the scan, then a password (shown as typed) with a space; the daemon gets both quoted */
     app_key(&a, KEY_CHAR, '4');
     a.sel = s->n_saved;
     app_key(&a, KEY_OK, 0);
@@ -1815,7 +1836,7 @@ static void test_real_links(void)
     ticks(&a, &t, 2);
     CHECK(s->n_scan == 1 && !strcmp(s->scan[0].name, "Cafe Guest") && s->scan[0].secure);
     app_key(&a, KEY_OK, 0);
-    CHECK(a.ed.on && a.ed.mask && a.ed.spaces);
+    CHECK(a.ed.on && !a.ed.mask && a.ed.spaces);
     type(&a, "pass word!");
     ui_draw(&a);
     app_key(&a, KEY_OK, 0);
@@ -1911,6 +1932,35 @@ static int dark_in_body(void)
 }
 
 /* Log in: ts login, then a full-tab QR of the login link once it is known */
+static void test_join_toggle(void)
+{
+    static app_t a;
+    put_bl("100\n");
+    CHECK(app_init(&a, NULL, 1, 5000) == 0);
+    app_tick(&a, 5001);
+    for (int touch = 0; touch < 2; touch++) {
+        ui_set_touch(touch);
+        a.tab = TAB_JOIN;
+        a.sel = 0;
+        ui_draw(&a);
+        app_key(&a, KEY_OK, 0);   /* Enter swaps, and back */
+        CHECK(a.sel == 1);
+        app_key(&a, KEY_OK, 0);
+        CHECK(a.sel == 0);
+        ui_draw(&a);
+        tap(&a, GFX_W - 20, FTR_Y - 8);   /* a tap picks the one tapped, also when it is already shown */
+        CHECK(a.tab == TAB_JOIN && a.sel == 1);
+        ui_draw(&a);
+        tap(&a, GFX_W - 20, FTR_Y - 8);
+        CHECK(a.sel == 1);
+        app_key(&a, KEY_CHAR, '1');   /* leaving: the Wi-Fi one again */
+        app_key(&a, KEY_CHAR, '6');
+        CHECK(a.tab == TAB_JOIN && a.sel == 0);
+    }
+    ui_set_touch(0);
+    app_shutdown(&a);
+}
+
 static void test_ts_qr(void)
 {
     static app_t a;
@@ -3240,7 +3290,7 @@ static void test_cyd_tab(void)
     CHECK(app_cmd(&a, "set tabs -", r, sizeof r) == 0);
     a.next_settings = 0;
     app_tick(&a, t += 0.5);
-    CHECK(app_shown(&a, ids) == 9 && ids[7] == TAB_CYD && ids[8] == TAB_SETTINGS && !strcmp(app_tab_name(TAB_CYD), "CYD"));
+    CHECK(app_shown(&a, ids) == 9 && ids[7] == TAB_CYD && ids[8] == TAB_SETTINGS && !strcmp(app_tab_name(TAB_CYD), "CYD+"));
     /* the editor on unset: every tab shown, in order; hiding CYD saves the 8 built-ins, exact (CYD stays hidden) */
     app_key(&a, KEY_CHAR, '9');
     CHECK(a.tab == TAB_SETTINGS);
@@ -3423,6 +3473,7 @@ int main(void)
     test_links_parse();
     test_real_links();
     test_ts_rows();
+    test_join_toggle();
     test_ts_qr();
     test_ts_exit_picker();
     test_ts_confirms();

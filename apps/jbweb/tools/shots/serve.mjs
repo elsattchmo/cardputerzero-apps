@@ -23,7 +23,7 @@ const OFFERS = [
 const MODS = [mod("jumpbox", "JumpBox", { service: "up", ap: 1 }), mod("setup", "Set up"), mod("tailscale", "Tailscale", { state: "stopped" }),
   mod("reach", "Reach"), mod("camera", "Camera", { state: "idle" }, { heavy: true }), mod("intercom", "Intercom", { state: "idle" }),
   mod("shell", "Shell", { sessions: 0 }), mod("screen", "Screen", {}), mod("serial", "Serial", { sessions: 0 }), mod("usbip", "USB passthrough", { shared: [] }),
-  mod("files", "Files", {}), mod("backups", "Backup server", {}), mod("cyd", "CYD screen", CYD_HOME), mod("nettools", "Net tools", {}, { heavy: true }),
+  mod("files", "Files", {}), mod("backups", "Backup server", {}), mod("cyd", "CYD+", CYD_HOME), mod("nettools", "Net tools", {}, { heavy: true }),
   mod("health", "Device health", {}), mod("location", "Location", {}), mod("links", "Links", {}),
   mod("maint", "Maintenance", { updates: { offers: OFFERS } })];
 
@@ -36,7 +36,7 @@ const STATUS = { service: "up", host: "cp0", version: "0.16.0", edition: "public
   clients_list: [{ mac: "02:00:00:00:00:23", ip: "10.77.0.23" }] };
 const PORTS = { ports: [
   { name: "eth", st: 0, sum: "no cable", det: ["Hub port 1 (internal)", "Link     down"] },
-  { name: "usba", st: 2, sum: "P4 screen -> ttyACM0", det: ["Device   ESP32-P4 board (CYD Screen)", "Node     /dev/ttyACM0, /dev/sda", "Hub port 2"] },
+  { name: "usba", st: 2, sum: "P4 screen -> ttyACM0", det: ["Device   ESP32-P4 board (CYD+)", "Node     /dev/ttyACM0, /dev/sda", "Hub port 2"] },
   { name: "usbc1", st: 0, sum: "empty", det: ["Hub port 3"] },
   { name: "usbc2", st: 0, sum: "not connected", det: ["Data     none (host mode: the hub is on)"] },
   { name: "console", st: 1, sum: "none", det: ["ttyAMA0  Grove/Cap UART (Grove is I2C)"] },
@@ -99,7 +99,7 @@ const cydState = () => ({ ok: true, running: true, version: "0.27.0", link: "usb
 
 const R = {
   "/api/status": () => STATUS, "/api/session": { csrf: "sample" }, "/api/ping": { via: "hotspot" }, "/api/modules": MODS, "/api/ui/tabs": { tabs: null },
-  "/api/live": { live: [{ title: "CYD screen", detail: "USB · 14 fps", href: "#m/cyd" }], idle: ["Camera", "Intercom"] },
+  "/api/live": { live: [{ title: "CYD+", detail: "USB · 14 fps", href: "#m/cyd" }], idle: ["Camera", "Intercom"] },
   "/api/log": [{ ts: NOW - 300, text: "maint: updates checked, 2 to install" }, { ts: NOW - 1800, text: "files: USB-A drive mounted read-only" }],
   "/api/system": { mem: { avail_mb: 214, total_mb: 414 }, cpu: { pct: 12, temp_c: 48.3 } },
   "/api/io": PORTS, "/api/io/cap": { cap: null, power: 0, busy: false }, "/api/firewall": FW,

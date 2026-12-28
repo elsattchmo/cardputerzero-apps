@@ -27,14 +27,14 @@ Pure Python standard library: no pip, no internet needed. jbweb does nothing use
 <table>
 <tr>
 <td><img src="./docs/shots/home.png" width="250" alt="Home: Connections card and the drawing of cp0"></td>
-<td><img src="./docs/shots/cyd-cast-ask.png" width="250" alt="CYD screen page: a cast asking to come in"></td>
+<td><img src="./docs/shots/cyd-cast-ask.png" width="250" alt="CYD+ page: a cast asking to come in"></td>
 <td><img src="./docs/shots/files-usb.png" width="250" alt="Files: a USB drive"></td>
 </tr>
 </table>
 
 ## What's new since 0.10.0
 
-0.10.0 was the last public release; this is 0.16.0 (it needs jumpbox 0.9.0). In short (each line is under Versions):
+0.10.0 was the last public release; this is 0.17.0 (it needs jumpbox 0.9.0; the web address setting needs 0.10.0). In short (each line is under Versions):
 
 - **Tailscale page**: log in with a QR code, exit node, Offer exit node, Accept routes and DNS, **Serve jbweb**, peers.
 - **Connect wizard** (More > Set up): signed in by scanning the Cardputer's QR code; password, Bluetooth, Wi-Fi and
@@ -52,10 +52,10 @@ In this README, "cp0" means the CardputerZero.
 ## What you need
 
 - A **CardputerZero** with the stock launcher and the user `pi`, and **JumpBox** installed first (jumpbox 0.8.0 or
-  later; jbweb 0.16.0 needs jumpbox 0.9.0).
+  later; jbweb 0.17.0 needs jumpbox 0.9.0).
 - A **phone or laptop** with a browser, on the JumpBox hotspot or on your tailnet (Tailscale, optional).
 - Optional hardware for some pages: the CM0 camera (`rpicam-apps`), a USB-serial adapter, M5Stack's Cap CC1101, a CYD
-  running CYD Screen, gpsd for Location.
+  running CYD+, gpsd for Location.
 
 ## Install
 
@@ -64,7 +64,7 @@ first, then jbweb:
 
 ```sh
 sudo apt install ~/debs/jumpbox_0.9.0_arm64.deb
-sudo apt install ~/debs/jbweb_0.16.0_all.deb
+sudo apt install ~/debs/jbweb_0.17.0_all.deb
 ```
 
 - The package installs the `jbwebd` service (enabled on first install, runs as user `jbweb`, member of group
@@ -109,14 +109,14 @@ jbweb is pure Python and its package is architecture `all`, so build it on any L
 repo root:
 
 ```sh
-bash apps/jbweb/packaging/build-deb.sh            # -> apps/jbweb/dist/jbweb_0.16.0_all.deb
+bash apps/jbweb/packaging/build-deb.sh            # -> apps/jbweb/dist/jbweb_0.17.0_all.deb
 ```
 
 Copy it to `~/debs` on cp0 and install it as above:
 
 ```sh
 ssh pi@<cp0-address> mkdir -p debs
-scp apps/jbweb/dist/jbweb_0.16.0_all.deb pi@<cp0-address>:debs/
+scp apps/jbweb/dist/jbweb_0.17.0_all.deb pi@<cp0-address>:debs/
 ```
 
 The version lives in one place, `__version__` in `jbweb/__init__.py` (and `app-builder.json` repeats it); the page
@@ -216,6 +216,7 @@ One line per version; the newest last.
 - 0.16.0: CYD page: a Cast card on a board with CAPS vnc (the P4, firmware 1.2.0): VNC sources the board finds, saved ones, host[:port] and password, Resume last, Stop, Turn Wi-Fi on (needs cydscreen 0.27.0). The password is sent once and never shown or logged.
 - 0.16.0 (with cydscreen 0.27.0 and P4 firmware 1.2.2): a cast asking for its VNC password shows a password field (and Save, kept on the board with Always allow) beside Allow this time / Always allow / Deny; the password goes with the answer once, then the field is cleared; empty uses what was typed on the Cardputer.
 - 0.16.0: Cast card: Accept casts on a board with CAPS vnc_listen (the P4 firmware 1.2.0; needs cydscreen 0.27.0): the switch (the PC or phone connects to the board's port 5500), a cast that is asking shown by name and address with Allow this time / Always allow / Deny, the devices allowed always with Forget and Forget all (matched by address and desktop name: a convenience, not a check of who it is). Names stay text. "Board Wi-Fi off" only when its Wi-Fi switch is off; a Cast row that needs a password puts its address in the form.
+- 0.17.0: opens at `http://cp0.local` with no port (port 80 beside 8780, on the hotspot, Bluetooth and phone links only; the unit gets CAP_NET_BIND_SERVICE for it) and accepts that name, also on https 8443; JumpBox settings > Web address changes the name (jumpbox 0.10.0). The CYD page is now called CYD+. The Screen tabs list no longer offers the Mesh tab, gone from the screen app.
 
 ## Add-ons
 

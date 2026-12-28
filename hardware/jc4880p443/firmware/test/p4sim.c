@@ -70,14 +70,29 @@ void display_fill(int x, int y, int w, int h, uint16_t c)
 }
 void display_fill_fb(int x, int y, int w, int h, uint16_t c)   /* never dst: that follows pic_begin/end under mtx */
 { for (int j = y; j < y + h && j < LH; j++) for (int i = x; i < x + w && i < LW; i++) if (i >= 0 && j >= 0) fb[j * LW + i] = c; }
-void display_blit(const czl_blit *b, const uint16_t *px)
-{ czl_blit_apply(dst, LW, LH, b, px); mark(b->x, b->y, b->x + b->w > LW ? LW - b->x : b->w, b->y + b->h > LH ? LH - b->y : b->h); }
+void display_blit(const panel_blit *b, const uint16_t *px)
+{
+    if (b->x >= LW || b->y >= LH) return;
+    int scale = b->scale ? b->scale : 1;
+    int w = b->w * scale, h = b->h * scale;
+    if (w > LW - b->x) w = LW - b->x;
+    if (h > LH - b->y) h = LH - b->y;
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x)
+            dst[(b->y + y) * LW + b->x + x] = px[(y / scale) * b->w + x / scale];
+    mark(b->x, b->y, w, h);
+}
 void display_present(void) {}
 void display_view(int vw, int vh, int zoom, int area_h)   /* sim: always 1:1; the area black, as display.c */
 { (void)vw; (void)vh; (void)zoom; display_fill(0, 0, LW, area_h, 0); dirty = 0; }
 int display_view_on(void) { return 0; }
 int display_pic_begin(void) { dst = canvas; return 1; }
-void display_pic_end(void) { dst = fb; }
+int display_pic_end(void) { dst = fb; return 0; } /* simulated JPEG validates headers only */
+void display_pic_copy(uint16_t *out, const display_pic *p)
+{
+    for (int row = 0; row < p->h; ++row)
+        memcpy(out + row*p->w, canvas + (row+p->y)*LW+p->x, 2*p->w);
+}
 int display_pic_take(int area_h, display_pic *p, int *y0, int *y1)
 {
     if (!dirty) return 0;
@@ -176,6 +191,17 @@ void power_link_tick(int linked) { (void)linked; }
 /* ---- transports and Wi-Fi ---- */
 int usb_cdc_send(const uint8_t *p, size_t n, int bulk_if)
 { (void)bulk_if; if (tx_delay_us) usleep((useconds_t)tx_delay_us); while (n) { ssize_t w = write(master, p, n); if (w <= 0) { if (w < 0) usleep(1000); continue; } p += w; n -= (size_t)w; } return 0; }
+#ifdef CONFIG_P4_GROVE_UART
+#define SIM_LINK CYD_L_UART
+void grove_uart_reply(const uint8_t *p, size_t n) { usb_cdc_send(p, n, 0); }
+void grove_uart_speed(uint32_t baud) { (void)baud; }
+#else
+#define SIM_LINK CYD_L_USB
+#endif
+#ifdef CONFIG_P4_JP1_INPUTS
+int jp1_ready(void) { return 1; }
+uint64_t jp1_levels(void) { return UINT64_C(1) << 52; }
+#endif
 int wifi_tcp_send(const uint8_t *p, size_t n) { (void)p; (void)n; return -1; }
 int wifi_cyd_set(const uint8_t *p, uint16_t len) { (void)p; return len >= 1 + 1 + 16 ? 0 : 3; }
 uint16_t wifi_cyd_info(uint8_t *a) { memset(a, 0, 8); return 8; }
@@ -335,7 +361,7 @@ int main(void)
     setvbuf(stdin, NULL, _IONBF, 0);   /* poll() sees every command line: nothing waits in a stdio buffer */
     cyd_init();
     sd_st = CYD_SD_MOUNTED;   /* the boot probe */
-    cyd_link_up(CYD_L_USB);
+    cyd_link_up(SIM_LINK);
     printf("%s\n", ptsname(master));
     pthread_t t; pthread_create(&t, NULL, ticker, NULL);
     static uint8_t buf[65536];
@@ -344,7 +370,7 @@ int main(void)
     for (;;) {
         struct pollfd pf[2] = { { master, POLLIN, 0 }, { 0, POLLIN, 0 } };
         if (poll(pf, 2, 50) <= 0) continue;
-        if (pf[0].revents & POLLIN) { ssize_t r = read(master, buf, chunk); if (r > 0) cyd_rx(CYD_L_USB, bulk, buf, (size_t)r); }
+        if (pf[0].revents & POLLIN) { ssize_t r = read(master, buf, chunk); if (r > 0) cyd_rx(SIM_LINK, bulk, buf, (size_t)r); }
         if (pf[1].revents & POLLIN) {
             if (!fgets(line, sizeof line, stdin)) return 0;
             int id, down, x, y, n; unsigned v0; char path[200];

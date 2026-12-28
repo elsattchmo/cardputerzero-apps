@@ -1,4 +1,4 @@
-"""CYD screen: the cydscreen service's controls (status, screen settings, firmware, the CYD radio's scan and listen-only
+"""CYD+: the cydscreen service's controls (status, screen settings, firmware, the CYD radio's scan and listen-only
 monitor, a board's Bluetooth scan, Cast (a board's VNC viewer), captures, benchmark) over its app socket /run/cydscreen/app.sock (cydsock.py).
 
 With no socket every action answers 503 with cydsock.DOWN and the page shows only that; nothing is logged for it.
@@ -83,7 +83,7 @@ def video_source(b):
 
 
 class Cyd(Module):
-    id, title = "cyd", "CYD screen"
+    id, title = "cyd", "CYD+"
     quiet = ("state", "settings", "monitor-state", "captures", "firmware", "video-state", "sinks", "videos", "screens", "diag")
 
     def __init__(self, path=cydsock.PATH):

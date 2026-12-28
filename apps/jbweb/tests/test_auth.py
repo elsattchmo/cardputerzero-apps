@@ -261,6 +261,13 @@ class LoginTest(AuthBase):
         from jbweb.server import host_ok
         self.assertTrue(host_ok("10.88.0.1:8780", "10.88.0.1"))
         self.assertFalse(host_ok("10.77.0.1", "10.88.0.1"))
+        from unittest import mock
+        with mock.patch("socket.gethostname", return_value="CP0.lan"):
+            for host in ("cp0.local", "CP0.local:8443", "cp0"):
+                self.assertTrue(host_ok(host), host)
+            self.assertTrue(host_ok("van.local:80", web_name="van"))
+            for host in ("van.local", "evil.cp0.local", "cp0.local.evil.com", "cp0.lan", ".local", "local"):
+                self.assertFalse(host_ok(host), host)
         self.assertTrue(host_ok("10.77.0.1"))  # fallback when status is unavailable
         self.assertTrue(host_ok("10.78.0.1:8780", "10.88.0.1"))  # the Bluetooth network's gateway (jbweb-btd's pan0)
         self.assertFalse(host_ok("10.78.0.2:8780", "10.88.0.1"))

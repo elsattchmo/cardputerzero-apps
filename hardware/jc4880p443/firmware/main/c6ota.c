@@ -233,6 +233,7 @@ static void task(void *arg)
         if (state == CYD_C6_READY) {
             int p = paused;
             wifi_cyd_hold(p); wifi_cyd_radio(w); ble_cyd_radio(bt_on);
+            if (w && !p) wifi_cyd_sample();
             if (p) ble_cyd_scan_stop();
         }
         booting = 0;

@@ -356,6 +356,13 @@ class JumpBoxTest(Base):
             self.assertEqual(st, 400, bad)
         self.assertEqual(self.lines(), [])
 
+    async def test_web_name_setting(self):
+        self.fake.got.clear()
+        for v, line in (("Van", "set web_name Van"), ("", "set web_name -")):   # empty: the device's own name
+            self.assertEqual((await jcall(self.port, "POST", "/api/m/jumpbox/settings", {"web_name": v}))[0], 200)
+            self.assertIn(line, self.lines())
+        self.assertEqual((await jcall(self.port, "POST", "/api/m/jumpbox/settings", {"ssid": ""}))[0], 400)
+
     async def test_via_wait_setting(self):
         st, s = await jcall(self.port, "GET", "/api/m/jumpbox/settings")
         d = s["defs"]["via_wait"]

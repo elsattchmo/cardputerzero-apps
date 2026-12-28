@@ -1,0 +1,8 @@
+[Unit]
+Description=Watch jumpbox.conf for a new web address name
+
+[Path]
+PathChanged=/etc/jumpbox/jumpbox.conf
+
+[Install]
+WantedBy=multi-user.target

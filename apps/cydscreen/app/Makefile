@@ -1,4 +1,4 @@
-# CYD Screen app: built natively on the CardputerZero (gcc + make, no cmake), with LinkProbe's shared gfx/plat code.
+# CYD+ app: built natively on the CardputerZero (gcc + make, no cmake), with LinkProbe's shared gfx/plat code.
 LP ?= ../../linkprobe/src
 VERSION ?= $(shell sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' ../app-builder.json | head -1)
 CFLAGS ?= -O2 -Wall -Wextra

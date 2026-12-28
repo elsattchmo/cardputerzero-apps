@@ -26,6 +26,7 @@ cmake --build "$BUILD" -j"$(nproc)"
 
 DESTDIR="$STAGE" cmake --install "$BUILD" --strip --component Unspecified   # the add-ons are component "private"
 install -D -m 0644 "$PK/dnsmasq-jumpbox.conf" "$STAGE/etc/dnsmasq.d/jumpbox.conf"
+install -D -m 0755 "$PK/jumpbox-names" "$STAGE/usr/lib/jumpbox/jumpbox-names"
 install -D -m 0644 "$PK/40-cp0-harden.conf" "$STAGE/etc/ssh/sshd_config.d/40-cp0-harden.conf"
 install -D -m 0644 "$PK/90-jumpbox-zram.conf" "$STAGE/etc/sysctl.d/90-jumpbox-zram.conf"
 install -D -m 0644 "$PK/jumpbox-cpufreq.conf" "$STAGE/usr/lib/tmpfiles.d/jumpbox-cpufreq.conf"

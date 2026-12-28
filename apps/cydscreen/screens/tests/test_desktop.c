@@ -74,7 +74,7 @@ static void test_load_sorted_and_filtered(void) {
     CHECK(mkdtemp(dir) != NULL);
     put(dir, "beamhound.desktop", BEAMHOUND);
     put(dir, "zed.desktop", "[Desktop Entry]\nName=alpha\nExec=zed\nType=Application\n");
-    put(dir, "cydscreen.desktop", "[Desktop Entry]\nName=CYD Screen\nExec=cydscreen-app\nType=Application\n");
+    put(dir, "cydscreen.desktop", "[Desktop Entry]\nName=CYD+\nExec=cydscreen-app\nType=Application\n");
     put(dir, "vim.desktop.temple", "[Desktop Entry]\nName=Vim\nExec=vim\nType=Application\n");
     struct app_entry e[8];
     int n = desktop_load(dir, e, 8);

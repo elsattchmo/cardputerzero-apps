@@ -1,13 +1,34 @@
 /* cydproto on the ESP32-P4 board: the board is a cydscreen device ("CYD XL"), driven by the CardputerZero's
  * cydscreen service exactly like a CYD, plus what its CAPS reply advertises. Protocol: apps/cydscreen/firmware/src/cydproto.h */
 #pragma once
+#ifdef ESP_PLATFORM
+#include "sdkconfig.h"
+#endif
 #include <stddef.h>
 #include <stdint.h>
 
-#define CYD_FW_VERSION "1.2.4"    /* the P4 board's own firmware line (cydscreen bundles it as p4/VERSION) */
+#define CYD_FW_VERSION "1.3.4"    /* the P4 board's own firmware line (cydscreen bundles it as p4/VERSION) */
 #define CYD_L_USB 0
 #define CYD_L_TCP 1
+#define CYD_L_SPI 2
+#ifdef CONFIG_P4_GROVE_UART
+#define CYD_L_UART 2
+#define CYD_LINKS 3
+void grove_uart_start(void);
+void grove_uart_speed(uint32_t baud);
+void grove_uart_reply(const uint8_t *p, size_t n);
+#elif defined(CONFIG_P4_SPI_VIDEO)
+#define CYD_LINKS 3
+void spi_video_start(void);
+void spi_video_reply(const uint8_t *data, size_t size);
+#else
+#define CYD_LINKS 2
+#endif
 
+#ifdef CONFIG_P4_JP1_INPUTS
+int jp1_ready(void);
+uint64_t jp1_levels(void);
+#endif
 void cyd_init(void);
 /* bytes from a transport, any chunking; bulk: USB bytes from the vendor bulk interface, not the CDC (replies go back
  * there). Returns the microseconds it waited for cyd's lock (the bulk throughput log) */
@@ -63,6 +84,7 @@ void sd_bus_unlock(void);
 
 /* Wi-Fi (through the ESP32-C6), cydproto's WIFI_SET / WIFI_GET / SCAN */
 void wifi_cyd_init(void);                                       /* loads the saved network */
+void wifi_cyd_sample(void);
 void wifi_cyd_radio(int on);                                    /* C6 task: on joins the saved network unless kept off;
                                                                  * off drops the TCP link, stops and deinits esp_wifi */
 void wifi_cyd_hold(int held);                                   /* C6 task, SLEEP: the station stopped (esp_wifi kept), then

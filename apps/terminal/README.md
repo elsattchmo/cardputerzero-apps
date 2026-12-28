@@ -1,4 +1,4 @@
-# Terminal (cpz-terminal) 0.1.1
+# Terminal (cpz-terminal) 0.1.2
 
 A VT terminal on the framebuffer for the CardputerZero (cp0) and its CYD second screen. It runs your shell (`cpz-terminal`)
 or any program (`cpz-terminal python3`) on a pty.
@@ -25,7 +25,7 @@ added to cp0's own menu, which already has CLI and Python.
 On the CardputerZero, with the .deb from the GitHub Releases page:
 
 ```sh
-sudo apt install ./terminal_0.1.1_arm64.deb
+sudo apt install ./terminal_0.1.2_arm64.deb
 ```
 
 The package depends only on libc6. It adds the **CLI** and **Python** tiles to the CYD's app grid; for those tiles you
@@ -37,11 +37,11 @@ On the CardputerZero (arm64), from the repo's `apps/terminal` directory:
 
 ```sh
 make
-bash packaging/build-deb.sh          # -> ~/terminal_0.1.1_arm64.deb
+bash packaging/build-deb.sh          # -> ~/terminal_0.1.2_arm64.deb
 ```
 
 Or from Windows, in the repo root: `apps\terminal\term.ps1 package` builds it on the device (set it up once with
-`tools\device\cz.ps1 find <ip>`) and leaves `~/debs/terminal_0.1.1_arm64.deb`.
+`tools\device\cz.ps1 find <ip>`) and leaves `~/debs/terminal_0.1.2_arm64.deb`.
 
 ## Tests
 

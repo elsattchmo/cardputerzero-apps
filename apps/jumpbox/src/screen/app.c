@@ -474,6 +474,7 @@ static void poll_settings(app_t *a)
     }
     if (!cmd(a, "get psk", r, sizeof r)) snprintf(a->psk, sizeof a->psk, "%s", r);
     if (!cmd(a, "get subnet", r, sizeof r)) snprintf(a->subnet, sizeof a->subnet, "%s", r);
+    if (!cmd(a, "get web_name", r, sizeof r)) snprintf(a->web_name, sizeof a->web_name, "%.32s", strcmp(r, "-") ? r : "");
     if (!cmd(a, "get uplink_order", r, sizeof r)) snprintf(a->order, sizeof a->order, "%s", r);
     if (!cmd(a, "get cpu_governor", r, sizeof r)) snprintf(a->gov, sizeof a->gov, "%.15s", r);
     if (!cmd(a, "get tabs", tabs, sizeof tabs) && strcmp(tabs, a->tabs)) {   /* changed: off a tab no longer shown */
@@ -871,7 +872,7 @@ int app_init(app_t *a, const char *sock_path, int demo, double now)
     a->sim.joined = -1;
     a->sim.ts_offer = a->sim.ts_routes = a->sim.ts_dns = a->sim.ts_serve = -1;   /* unknown until the first ts info */
     if (!(a->cyd = cyd_views_new())) return -1;   /* out of memory */
-    cyd_views_set_settings_page(a->cyd, 1);   /* every CYD setting here too (the CYD Screen app has its own pages) */
+    cyd_views_set_settings_page(a->cyd, 1);   /* every CYD setting here too (the CYD+ app has its own pages) */
     return demo ? demo_open(a) : 0;
 }
 
@@ -927,6 +928,14 @@ static int cycle(const int *v, int n, int cur)
     return v[0];
 }
 
+void jb_web_name(const char *host, const char *subnet, char *out, size_t n)
+{
+    char u[64];
+    jb_web_url(subnet, u, sizeof u);
+    u[strlen(u) - strlen(":8780")] = 0;
+    snprintf(out, n, "%.*s.local or %s", (int)strcspn(host, "."), host, u + strlen("http://"));
+}
+
 /* ---------------- text editor, profile form, action menu ---------------- */
 
 static void ed_open(app_t *a, const char *title, const char *hint, const char *cmd, int field, int max, const char *v)
@@ -951,12 +960,12 @@ static int wifi_run(app_t *a, const char *verb, const char *name, const char *ar
     return run(a, line);
 }
 
-/* Wi-Fi add: the password of a->wname, masked; empty for an open network */
+/* Wi-Fi add: the password of a->wname, shown as typed; empty for an open network */
 static void wifi_psk(app_t *a)
 {
     ed_open(a, "Wi-Fi password", "8-63 characters; empty for an open network. Join it from the Wi-Fi tab",
             "@wpsk", 0, 63, "");
-    a->ed.spaces = a->ed.mask = 1;
+    a->ed.spaces = 1;
 }
 
 static int wifi_add(app_t *a, const char *psk)
@@ -989,9 +998,10 @@ static void ed_key(app_t *a, int kind, char ch)
         if (!wifi_add(a, a->ed.buf)) a->ed.on = 0;   /* refused: it toasts why, the text stays */
     } else if (kind == KEY_OK) {
         char line[sizeof a->ed.cmd + sizeof a->ed.buf + 32];   /* also "Saved: <title> = <buf>" */
-        snprintf(line, sizeof line, "%s %s", a->ed.cmd, a->ed.buf);
+        snprintf(line, sizeof line, "%s %s", a->ed.cmd, l || strcmp(a->ed.cmd, "set web_name") ? a->ed.buf : "-");
         if (!(a->ed.web ? web_cmd(a, line) : run(a, line))) {   /* refused: it toasts why, the text stays */
             a->ed.on = 0;
+            if (!strcmp(a->ed.cmd, "set web_name")) a->next_settings = 0;   /* as saved: lowercase, no .local */
             if (a->ed.web) snprintf(a->web, sizeof a->web, "%s", a->ed.buf);
             snprintf(line, sizeof line, "Saved: %s = %s", a->ed.title, a->ed.buf);
             toast(a, line);
@@ -1338,7 +1348,7 @@ static void enter(app_t *a)
 {
     static const char *const ed_title[] = {"Wi-Fi name", "Wi-Fi password", "Hotspot subnet"};
     static const char *const ed_hint[] = {"1-32 chars A-Z a-z 0-9 . _ / : = -",
-                                          "8-63 chars A-Z a-z 0-9 . _ / : = - (phones must rejoin)",
+                                          "8-63 characters, any except space (phones must rejoin)",
                                           "private /16-/29, e.g. 10.77.0.0/24"};
     static const char *const ed_cmd[] = {"set ssid", "set psk", "set subnet"};
     static const int ed_max[] = {32, 63, 18};
@@ -1360,6 +1370,8 @@ static void enter(app_t *a)
     } else if (a->tab == TAB_WIFI) {
         a->wadd = 1;
         a->wadd_sel = 0;
+    } else if (a->tab == TAB_JOIN) {   /* swap the Wi-Fi and web page QR codes */
+        a->sel = !a->sel;
     } else if (a->tab == TAB_PORTS) {
         a->pdet = sim_port_at(&a->sim, a->sel) >= 0;
         if (a->pdet && !a->demo) poll_daemon(a);   /* its detail lines now, not at the next poll */
@@ -1409,7 +1421,8 @@ static void enter(app_t *a)
     } else if (a->tab == TAB_SETTINGS && a->sel == SET_SETUP) {
         setup_open(a);
     } else if (a->tab == TAB_SETTINGS && a->sel == SET_WEBURL) {
-        toast(a, "Open this on a phone on the hotspot");
+        ed_open(a, "Web address", "Letters, digits and -. The address is then <name>.local; empty: this device's own name",
+                "set web_name", 0, 32, a->web_name);
     } else if (a->tab == TAB_SETTINGS && a->sel == SET_WEBPW) {
         ed_open(a, "Web password", "8-63 characters, any except space. Logs out open web sessions.", "pw set", 0, 63, a->web);
         a->ed.web = 1;
@@ -1580,7 +1593,7 @@ int app_key(app_t *a, int kind, char ch)
         mk.kind = (key_kind_t)kind;
         if (cyd_views_key(a->cyd, &mk)) return 0;
     }
-    int rows = a->tab == TAB_STATUS ? ui_links(a, NULL) + STAT_COUNT : a->tab == TAB_VLANS ? a->n_prof + (a->st.valid == 1)
+    int rows = a->tab == TAB_JOIN ? 2 : a->tab == TAB_STATUS ? ui_links(a, NULL) + STAT_COUNT : a->tab == TAB_VLANS ? a->n_prof + (a->st.valid == 1)
              : a->tab == TAB_WIFI ? a->sim.n_saved + 1 : a->tab == TAB_SETTINGS ? SET_COUNT
              : a->tab == TAB_PORTS ? sim_port_rows(&a->sim) : a->tab == TAB_TS ? ts_rows(&a->sim, NULL) : 0;
     tab_t tab = a->tab;

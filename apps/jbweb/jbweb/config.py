@@ -6,12 +6,14 @@ import secrets
 
 PORT = 8780
 TLS_PORT = 8443
+SHORT_PORT = 80   # the same http pages on the hotspot and phone links, so http://cp0.local needs no port
 
 
 class Config:
     def __init__(self, state="/var/lib/jbweb", etc="/etc/jbweb", run="/run/jbweb",
-                 jumpbox_ctl="/run/jumpbox/ctl", port=PORT, tls_port=None):
+                 jumpbox_ctl="/run/jumpbox/ctl", port=PORT, tls_port=None, short_port=None):
         self.state, self.etc, self.run, self.jumpbox_ctl = state, etc, run, jumpbox_ctl
+        self.short_port = short_port   # None: not bound (tests); the CLI passes SHORT_PORT
         self.port, self.tls_port = port, tls_port  # tls_port None: no https (tests); the CLI passes TLS_PORT
 
     @property

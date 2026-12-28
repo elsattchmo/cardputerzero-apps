@@ -22,7 +22,7 @@ int ui_hdr_h(void);
 /* the tab numbers: the built-ins, then add-on tabs (TAB_COUNT + i). Number keys and the tab bar follow the shown list
  * (app_shown, jumpboxd's tabs setting), not these numbers.
  * TAB_CONN (Connections) is home: the app opens on it, Esc returns to it. TAB_NONE: a Status link that opens no page.
- * TAB_CYD: the CYD Screen service's pages (cydscreen/app/views.c), only where its directory app_cyd_dir exists */
+ * TAB_CYD: the CYD+ service's pages (cydscreen/app/views.c), only where its directory app_cyd_dir exists */
 typedef enum { TAB_NONE = -1, TAB_CONN = 0, TAB_STATUS, TAB_PORTS, TAB_WIFI, TAB_TS, TAB_JOIN, TAB_VLANS, TAB_CYD, TAB_SETTINGS, TAB_COUNT } tab_t;
 /* Status rows: the links present (ui_links), then these actions, run with Enter */
 enum { STAT_POWER, STAT_HOTSPOT, STAT_CALL, STAT_COUNT };
@@ -64,6 +64,8 @@ const char *jb_uplink_label(const char *uplink);   /* "Ethernet", "Wi-Fi", "phon
 int jb_profiles_parse(const char *list, jb_prof_t *p, int max);
 /* WIFI:T:WPA;S:<ssid>;P:<psk>;; with \ ; , : " escaped. -1 if it doesn't fit. */
 int jb_qr_payload(const char *ssid, const char *psk, char *out, size_t n);
+/* what to type in a phone's browser: "cp0.local or 10.77.0.1" (host: this device's name; jbweb is on port 80 there) */
+void jb_web_name(const char *host, const char *subnet, char *out, size_t n);
 /* "a.b.c.d/p" -> "http://<first host>:8780"; the stock 10.77.0.1 when the subnet is unknown or malformed */
 void jb_web_url(const char *subnet, char *out, size_t n);
 /* every "a.b.c.d/p" word of in as "a.b.c.d m.m.m.m" for the screen (full masks, never /p); the rest as it is */
@@ -146,6 +148,7 @@ typedef struct {
     const char *sock_path;
     const char *web_path;         /* jbweb's ctl socket */
     char subnet[64];              /* jumpboxd's hotspot subnet, "" unknown */
+    char web_name[33];            /* <web_name>.local opens the web pages; "" unset: this device's hostname */
     char web[64];                 /* the web password set from this screen this run; "" unknown (memory only) */
     int fd;                       /* ctl socket, -1 not connected */
     int conn_err;                 /* errno of the last link failure, 0 ok */
@@ -174,7 +177,7 @@ typedef struct {
         char cmd[16];             /* save runs "<cmd> <buf>" (e.g. "set ssid"); "" = store into form_f[field] */
         int field;
         int web;                  /* save sends the line to jbweb's socket instead of jumpboxd */
-        int spaces, mask;         /* spaces may be typed (SSIDs, passwords); mask: shown as '*' */
+        int spaces, mask;         /* spaces may be typed (SSIDs, passwords); mask: shown as '*' (the screen PIN) */
     } ed;
     int menu, menu_sel;           /* VLANs / Wi-Fi: the action menu for prof[sel] / sim.saved[sel] */
     int wadd, wadd_sel;           /* Wi-Fi: the add list (networks in range, then "Type a name") */

@@ -268,13 +268,15 @@ class ServerTLSTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(body, f.read())
 
     async def test_binds_follow_the_hotspot(self):
-        state = {"ap": 1, "sub": "127.0.1.0/24"}
+        state = {"ap": 1, "sub": "127.0.1.0/24", "name": "-"}
 
         def reply(req):
             if req.startswith(b"status"):
                 return ("OK ap=%d routing=0 err=-\n" % state["ap"]).encode()
             if req == b"get subnet\n":
                 return ("OK %s\n" % state["sub"]).encode()
+            if req == b"get web_name\n":
+                return ("OK %s\n" % state["name"]).encode()
             return b"ERR ?\n"
 
         Fake(self.cfg.jumpbox_ctl, reply)
@@ -285,6 +287,10 @@ class ServerTLSTest(unittest.IsolatedAsyncioTestCase):
         r, w = await asyncio.open_connection("127.0.1.1", self.app.tls_port, ssl=https_ctx(self.crt),
                                              server_hostname="127.0.1.1")
         w.close()
+        state["name"] = "van"
+        await self.app.check_binds()
+        with open(os.path.join(self.d.name, "tls.json")) as f:
+            self.assertIn("IP:127.0.1.1,IP:127.0.0.1,DNS:van,DNS:van.local", json.load(f)["san"])   # and the new name
         state["ap"] = 0
         await self.app.check_binds()
         self.assertEqual(set(self.app.tls_servers), {"127.0.0.1"})

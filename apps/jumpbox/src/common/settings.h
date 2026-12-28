@@ -39,6 +39,13 @@ static inline int jb_bt_pref_norm(const char *in, char *out, size_t n)   /* inli
     strcpy(out, o);
     return 0;
 }
+/* a hotspot password: 8-63 printable characters, no space, no '-' first */
+static inline int jb_psk_ok(const char *v)   /* inline: settings.c and plans.c share it */
+{
+    size_t l = 0;
+    while (v[l] > ' ' && v[l] < 0x7f) l++;
+    return !v[l] && l >= 8 && l <= 63 && v[0] != '-';
+}
 /* Normalise an uplink list: trim, lowercase, drop unknown ids and duplicates; empty -> the default. Always 0. */
 int  jb_uplink_order_parse(const char *in, char *out, size_t n);
 
@@ -72,6 +79,7 @@ typedef struct {
     char wifi_order[16 * 37 + 1]; /* preferred Wi-Fi: comma list of NetworkManager uuids, top first; "" unset (wifi order) */
     char bt_pref[8 * 20];    /* preferred phones: "mac:0|1,..." (lowercase, up to 8, no duplicates), top first; "" unset (bt pref) */
     int bt_autojoin;         /* 1: rejoin the Bluetooth tether from bt_pref (default: the old autofind) */
+    char web_name[33];       /* the web address's name, <web_name>.local (lowercase); "" unset: the hostname */
     int wifi_autojoin;       /* 1: switch to a higher network in wifi_order when one is in range (default) */
 } jb_settings_t;
 

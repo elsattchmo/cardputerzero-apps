@@ -1,9 +1,9 @@
 # What you can do over each connection
 
-This guide is for **JumpBox 0.9.2**, **jbweb 0.16.0** and **CYD Screen 0.27.0** on the M5Stack CardputerZero
+This guide is for **JumpBox 0.10.0**, **jbweb 0.17.0** and **CYD+ 0.34.1** on the M5Stack CardputerZero
 ("cp0"). It shows the ways you can reach cp0, what each one gives you, and the features behind them. The details
 live in each app's README: [JumpBox](../README.md), [jbweb](../../jbweb/README.md),
-[CYD Screen](../../cydscreen/README.md). How to use each jbweb page: the [jbweb guide](../../jbweb/docs/GUIDE.md).
+[CYD+](../../cydscreen/README.md). How to use each jbweb page: the [jbweb guide](../../jbweb/docs/GUIDE.md).
 
 Three apps work together on cp0:
 
@@ -11,7 +11,7 @@ Three apps work together on cp0:
   firewall, and `jumpbox`, the screen app on cp0's own 320x170 screen that controls it.
 - **jbweb**: a web app on port 8780 (and https on 8443) for your phone or laptop: the JumpBox controls plus a shell,
   the screen mirror with remote keys, files, the intercom, the camera, serial consoles and more.
-- **CYD Screen** (optional): a Cheap Yellow Display (ESP32-2432S028) as a second, touch screen for cp0, linked by
+- **CYD+** (optional): a Cheap Yellow Display (ESP32-2432S028) as a second, touch screen for cp0, linked by
   Grove, USB or Wi-Fi, or the 4.3 inch ESP32-P4 board (GUITION JC4880P443; see the
   [P4 screen guide](../../../hardware/jc4880p443/docs/GUIDE.md)), linked by USB or Wi-Fi, which a PC or phone can also
   cast to.
@@ -30,7 +30,7 @@ Since the last public releases (JumpBox 0.4.0, jbweb 0.10.0):
 - **Your tabs and the CYD tab** (JumpBox 0.8): pick the screen app's tabs and their order, on the screen or from jbweb.
 - **Radios and auto-join** (JumpBox 0.9, jbweb 0.15): Wi-Fi and Bluetooth radio switches that survive a reboot, a
   preferred order for saved Wi-Fi networks and phones, each with Auto-join.
-- **The P4 board** (CYD Screen 0.26 and 0.27, jbweb 0.15.1 and 0.16): radio switches, a Bluetooth scan, its microSD
+- **The P4 board** (CYD+ 0.26 and 0.27, jbweb 0.15.1 and 0.16): radio switches, a Bluetooth scan, its microSD
   card as a cp0 drive, and Cast: a PC or phone shown on the board over VNC, or casting to it once you approve it.
 - **Critical battery** (jbweb 0.15.2): a clean shutdown at 2, 3 or 5 % instead of a flat-battery reboot loop.
 
@@ -48,7 +48,7 @@ Home shows the same, and draws how *your* browser reaches cp0.
 code with the phone, or type the name (`JumpBox-XXXX`) and the password shown. The phone gets a `10.77.0.x`
 address (the default hotspot subnet is 10.77.0.0 with mask 255.255.255.0); cp0 is `10.77.0.1`.
 
-**What you can do:** everything. jbweb at `http://10.77.0.1:8780`, and `https://10.77.0.1:8443` for the intercom
+**What you can do:** everything. jbweb at `http://cp0.local` (or `http://10.77.0.1`), and `https://10.77.0.1:8443` for the intercom
 microphone, H.264 live camera and WebDAV (the first visit shows a certificate warning; jbweb can hand you its
 certificate to trust once). SSH (22) and SFTP (2222). Reach the VLANs on the Ethernet port by IP, and the internet
 through the uplink when internet passthrough is on. USB/IP while you share a device, FTP while its window is open.
@@ -58,6 +58,7 @@ station move to another channel briefly drops phones. With no client for `idle_o
 itself off.
 
 ![Join tab: scan to join the hotspot](./shots/join.png)
+![Join tab: scan to open the web page](./shots/join-web.png)
 
 ### Phone Bluetooth tethering (Android)
 
@@ -85,7 +86,7 @@ zone. As with Bluetooth, SFTP, FTP and USB/IP stay closed there.
 
 ### Site Wi-Fi or Ethernet (the uplink)
 
-**Connect:** cp0's **Wi-Fi** tab lists saved networks and **+ Add network** joins a new one (masked password). The
+**Connect:** cp0's **Wi-Fi** tab lists saved networks and **+ Add network** joins a new one (the password shows as you type it). The
 Ethernet port takes a cable to a switch; VLAN profiles (the **VLANs** tab) bring up tagged or native interfaces with a
 static address or DHCP.
 
@@ -141,7 +142,7 @@ when the cable is pulled; how to connect it is in the [P4 screen guide](../../..
 The rest of this section is about the CYD.
 
 **Connect:** plug the CYD into cp0's **USB-A** port (A-to-micro or A-to-C cable; the USB switch on HUB), or wire it to
-the **Grove** port (about twice as fast). Open **CYD Screen**; its Tools page flashes the CYD's firmware. To keep it
+the **Grove** port (about twice as fast). Open **CYD+**; its Tools page flashes the CYD's firmware. To keep it
 going with the cable out, set a Wi-Fi network on the Connection page and turn on **Wi-Fi fallback**: the CYD then
 links to cp0 over Wi-Fi (a network cp0 is on too, such as its own hotspot).
 
@@ -194,12 +195,12 @@ Tabs (the number keys jump to them; the arrow keys and Enter do the rest, or tou
    SD) with what is on it; Enter for details, and an I2C scan on Grove.
 4. **Wi-Fi**: saved networks, + Add network, via chains.
 5. **Tailscale**: log in by QR code, on/off, exit node, offer exit node, accept routes, accept DNS, Serve jbweb, log out.
-6. **Join**: the hotspot's QR code, name and password.
+6. **Join**: the hotspot's QR code, name and password; Enter (or a tap) swaps to the web page's QR code and back.
 7. **VLANs**: profiles (name, VLAN, address, gateway, DNS), each turned on or off.
 8. **Settings**: screen timeout, hotspot idle off, internet to phones, start on boot, Tailscale routes, auto-find,
    uplink order, via wait, Wi-Fi power save, CPU, tabs, **Wi-Fi radio**, **Bluetooth radio**, Wi-Fi name and
    password, hotspot subnet, web address, web password, Set up, firewall safe mode, screen PIN, low power.
-9. **CYD** (where CYD Screen is installed): its Status, Picture, Screens, Video and Settings pages.
+9. **CYD+** (where CYD+ is installed): its Status, Picture, Screens, Video and Settings pages.
 
 **Settings > Tabs** picks which tabs show and in what order (jbweb's JumpBox page has the same editor).
 
@@ -235,19 +236,19 @@ each page: the [jbweb guide](../../jbweb/docs/GUIDE.md).
 ![jbweb CYD page: Cast on the P4 board](../../jbweb/docs/shots/cyd-cast.png)
 ![jbweb More](../../jbweb/docs/shots/more.png)
 
-### CYD Screen
+### CYD+
 
-The CYD Screen app on cp0 has eight pages: Status, Picture (Mirror, Extend, Swap or Apps mode; scaling, key bar,
+The CYD+ app on cp0 has eight pages: Status, Picture (Mirror, Extend, Swap or Apps mode; scaling, key bar,
 encoding), Connection (Grove, USB or Wi-Fi), Touch (touch keys, Touch to cp0), Power (brightness, sleep), Tools
 (firmware, benchmark, Wi-Fi scan and the listen-only Wi-Fi monitor with the CYD's own radio), Video (a link, a file or
 a test pattern on the CYD) and Screens (apps on the CYD, which keyboard they get).
 
-![CYD Screen: Status](../../cydscreen/docs/shots/status.png)
-![CYD Screen: Picture](../../cydscreen/docs/shots/picture.png)
-![CYD Screen: Connection](../../cydscreen/docs/shots/connection.png)
-![CYD Screen: Power](../../cydscreen/docs/shots/power.png)
-![CYD Screen: Tools](../../cydscreen/docs/shots/tools.png)
-![CYD Screen: Screens](../../cydscreen/docs/shots/screens.png)
+![CYD+: Status](../../cydscreen/docs/shots/status.png)
+![CYD+: Picture](../../cydscreen/docs/shots/picture.png)
+![CYD+: Connection](../../cydscreen/docs/shots/connection.png)
+![CYD+: Power](../../cydscreen/docs/shots/power.png)
+![CYD+: Tools](../../cydscreen/docs/shots/tools.png)
+![CYD+: Screens](../../cydscreen/docs/shots/screens.png)
 
 ### Power and reconnecting
 
@@ -283,11 +284,11 @@ and ends with a summary that tests each link. The screen ticks off each step.
 ## Install
 
 Download the debs from the Releases page and copy them to `~/debs` on cp0 (`mkdir -p ~/debs`). JumpBox first, then a
-reboot (so user `pi` joins group `jumpbox`), then jbweb and, if you have a CYD, CYD Screen:
+reboot (so user `pi` joins group `jumpbox`), then jbweb and, if you have a CYD, CYD+:
 
 ```sh
 cd ~/debs
-sudo apt install ./jumpbox_0.9.2_arm64.deb
+sudo apt install ./jumpbox_0.10.0_arm64.deb
 sudo reboot
 ```
 
@@ -299,7 +300,7 @@ sudo apt install ./cydscreen_0.27.0_arm64.deb
 
 - If you are connected over cp0's own hotspot, a JumpBox upgrade restarts the hotspot and your session drops: the
   JumpBox README shows how to run the install so it finishes anyway.
-- CYD Screen builds its virtual-screen module for the running kernel, so it needs internet for the kernel headers. Log
+- CYD+ builds its virtual-screen module for the running kernel, so it needs internet for the kernel headers. Log
   out and in again (or reboot) after its first install.
 - Tailscale is not installed by any of them: install it yourself if you want it.
 - JumpBox and jbweb load private add-ons when an add-on package built for the exact same version is installed; the

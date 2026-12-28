@@ -1,0 +1,16 @@
+[Unit]
+Description=JumpBox web address name (<name>.local)
+After=avahi-daemon.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/jumpbox/jumpbox-names
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=-/etc/NetworkManager/dnsmasq-shared.d
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+# avahi forgets the name when it restarts: run again with it
+WantedBy=multi-user.target avahi-daemon.service

@@ -786,6 +786,11 @@ static void test_psk_refused(void)
     CHECK_STR(cmd(j, "set phone_hotspot 12345678-1234-1234-1234-123456789abc"), "OK");
     CHECK_STR(cmd(j, "set phone_hotspot -"), "OK");
     CHECK_STR(cmd(j, "get phone_hotspot"), "OK -");
+    CHECK_STR(cmd(j, "get web_name"), "OK -");
+    CHECK_STR(cmd(j, "set web_name Van"), "OK");
+    CHECK_STR(cmd(j, "get web_name"), "OK van");
+    CHECK_STR(cmd(j, "set web_name -"), "OK");
+    CHECK_STR(cmd(j, "get web_name"), "OK -");
     CHECK_STR(cmd(j, "set uplink_order wifi"), "OK");
     CHECK_STR(cmd(j, "get uplink_order"), "OK wifi");
     CHECK_STR(cmd(j, "set uplink_order -"), "OK");

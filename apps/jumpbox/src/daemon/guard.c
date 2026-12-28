@@ -40,6 +40,7 @@ static const fw_rule_t own_rows[] = {
     { FW_HOTSPOT, "sftp", "tcp", "2222", FW_LIMITED, 0 },
     { FW_HOTSPOT, "jbweb", "tcp", "8780", FW_OPEN, 1 },
     { FW_HOTSPOT, "jbweb-tls", "tcp", "8443", FW_OPEN, 1 },
+    { FW_HOTSPOT, "jbweb-http", "tcp", "80", FW_OPEN, 1 },   /* http://cp0.local, no port to type */
     { FW_HOTSPOT, "usbip", "tcp", "3240", FW_USBIP, 0 },
     { FW_HOTSPOT, "ftp", "tcp", "21", FW_FTP, 0 },
     { FW_HOTSPOT, "ftp-data", "tcp", "50000-50009", FW_FTP, 0 },
@@ -59,6 +60,7 @@ static const fw_rule_t own_rows[] = {
     { FW_BLUETOOTH, "sftp", "tcp", "2222", FW_LIMITED, 0 },
     { FW_BLUETOOTH, "jbweb", "tcp", "8780", FW_OPEN, 1 },
     { FW_BLUETOOTH, "jbweb-tls", "tcp", "8443", FW_OPEN, 1 },
+    { FW_BLUETOOTH, "jbweb-http", "tcp", "80", FW_OPEN, 1 },
     { FW_BLUETOOTH, "usbip", "tcp", "3240", FW_USBIP, 0 },
     { FW_BLUETOOTH, "ftp", "tcp", "21", FW_FTP, 0 },
     { FW_BLUETOOTH, "ftp-data", "tcp", "50000-50009", FW_FTP, 0 },
@@ -67,6 +69,7 @@ static const fw_rule_t own_rows[] = {
     { FW_PHONE, "ssh", "tcp", "22", FW_LIMITED, 1 },   /* the phone (its hotspot or Bluetooth tethering): its web too */
     { FW_PHONE, "jbweb", "tcp", "8780", FW_OPEN, 1 },
     { FW_PHONE, "jbweb-tls", "tcp", "8443", FW_OPEN, 1 },
+    { FW_PHONE, "jbweb-http", "tcp", "80", FW_OPEN, 1 },
     { FW_PHONE, "mdns", "udp", "5353", FW_OPEN, 0 },
     { FW_OTHER, "ssh", "tcp", "22", FW_LIMITED, 0 },
     { FW_OTHER, "tailscale-wg", "udp", NULL, FW_OPEN, 0 },

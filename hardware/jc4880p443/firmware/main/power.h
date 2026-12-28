@@ -4,7 +4,7 @@
 i2c_master_bus_handle_t power_init(void);   /* GPIO defaults, battery ADC, shared I2C bus */
 uint16_t power_battery_mv(void);
 uint8_t  power_battery_pct(void);           /* 255 = unknown */
-void     power_set_mode(int mode);          /* CZL_PWR_* */
+void     power_set_mode(int mode);          /* PANEL_PWR_* */
 int      power_mode(void);
 void     power_idle_tick(uint32_t idle_ms);  /* auto-dim after inactivity */
 

@@ -159,7 +159,16 @@ class Screens(unittest.TestCase):
         s.view = "tools"
         self.assertIn("tool_ble", s.layout())
         s.view = "custom"
+        self.assertNotIn("wifi_radio", s.layout())
+        s.advanced, s.section = True, "Device"
         self.assertTrue({"wifi_radio", "bt_radio"} <= set(s.layout()))
+        for section in ["Quick", *b.SECTIONS]:
+            layout = b.custom_layout(section, section != "Quick", True, True)
+            for k, (x, y, w, h) in layout.items():
+                self.assertTrue(72 <= x and 56 <= y and x+w <= 800 and y+h <= 480, k)
+                for other, (u, v, a, c) in layout.items():
+                    if k != other:
+                        self.assertTrue(x+w <= u or y+h <= v or u+a <= x or v+c <= y, (k, other))
 
     def test_bluetooth_page_draws_each_state(self):
         s = b.BigSource()

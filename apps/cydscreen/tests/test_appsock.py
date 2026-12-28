@@ -206,9 +206,8 @@ class AppSock(unittest.TestCase):
         self.assertIn(r'\"to\":\"toggle\"', src)
         self.assertIn("Press again: unsaved work is lost", src)
         self.assertIn('"Screens"', src)
-        tabs = re.search(r'TAB_NAMES\[NPAGES\] = \{([^}]*)\}', src).group(1)
-        self.assertEqual(len(re.findall(r'"(\w+)"', tabs)), 8)
-        self.assertLessEqual(sum(len(t) * 7 + 5 for t in re.findall(r'"(\w+)"', tabs)), 316)   # one line, 7 px a letter
+        self.assertIn("PAGE_NAMES[a->page]", src)
+        self.assertIn("i < first + 5", src)
 
     def test_views(self):
         """views.c (the pages the CYD app and JumpBox's CYD tab share) against a fake socket: the screens parser on
@@ -246,10 +245,12 @@ class AppSock(unittest.TestCase):
         block = src[src.index("static const opt_t OPTS[] = {"):]
         block = block[:block.index("\n};")]
         opts = re.findall(r'\{"(\w+)", "([^"]+)", \{([^}]*)\}, \{([^}]*)\}\}', block)
-        self.assertEqual(len(opts), 23)
+        self.assertEqual(len(opts), 25)
+        self.assertIn("p4_stream", cz.SCHEMA)
+        self.assertEqual(tuple(cz.SCHEMA["p4_fps"]["choices"]), ("20", "30", "45", "60"))
         self.assertIn(("layout", "Layout", '"auto", "big", "classic"', '"Auto", "Big screen", "Classic"'), opts)
         pages = re.search(r'PAGE_NAMES\[NPAGES\] = \{([^}]*)\}', src).group(1)
-        self.assertEqual(re.findall(r'"(\w+)"', pages), ["Status", "Picture", "Connection", "Touch", "Power", "Tools", "Video", "Screens"])
+        self.assertEqual(re.findall(r'"(\w+)"', pages), ["Status", "Picture", "Connection", "Touch", "Power", "Tools", "Video", "Screens", "Diagnostics"])
         for key, label, vals, names in opts:
             s = cz.SCHEMA[key]
             self.assertEqual((s["type"], s["label"], s["choices"], s["names"]),
@@ -320,7 +321,7 @@ class AppSock(unittest.TestCase):
         st = self.ask({"cmd": "status"})
         self.assertEqual((st["radio"], st["ble_scan"]), (True, True))
         self.svc.check_radio_board(self.svc.info, "usb")
-        self.assertEqual(self.svc.status_fields()["radio"], 1)   # the CYD Screen app shows the radio rows
+        self.assertEqual(self.svc.status_fields()["radio"], 1)   # the CYD+ app shows the radio rows
         for bad in ({"seconds": 0}, {"seconds": 31}, {"seconds": "5"}):
             self.assertFalse(self.ask(dict(bad, cmd="ble-scan"))["ok"], bad)
         r = self.ask({"cmd": "ble-scan", "seconds": 3})
@@ -336,7 +337,7 @@ class AppSock(unittest.TestCase):
 
     def test_sd(self):
         """0.26.2: the board's microSD card (CAPS sd): the control socket's sd probes it again, status says it, and
-        --sd-info prints it; the CYD Screen app gets its Share row (status file sd=1)."""
+        --sd-info prints it; the CYD+ app gets its Share row (status file sd=1)."""
         from test_p4 import RADIO_FEATURES, FakeP4
         self.assertEqual(self.ask({"cmd": "sd"}), {"ok": False, "err": "no CYD link"})
         dev = FakeP4()
@@ -501,7 +502,7 @@ class AppSock(unittest.TestCase):
         cyd, m = self.link("0.12.0", kind="wifi")
         cyd.idle = float("inf")   # as in stored()
         cyd.air = self.AIR
-        with open(cz.MONITOR_REQUEST, "w") as f:   # as the CYD Screen app asks
+        with open(cz.MONITOR_REQUEST, "w") as f:   # as the CYD+ app asks
             json.dump({"hop": True, "seconds": 30}, f)
         self.assertTrue(wait_for(lambda: self.svc.live is None))
         self.assertEqual(self.ask({"cmd": "status"})["busy"], "monitor")

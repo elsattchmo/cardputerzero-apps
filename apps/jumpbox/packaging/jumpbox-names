@@ -1,0 +1,28 @@
+#!/bin/sh
+# The web address's name, <name>.local: web_name in jumpbox.conf (Settings > Web address), else the hostname.
+# jumpbox-names.service runs this as root at boot, with avahi, and (jumpbox-names.path) when jumpbox.conf changes.
+#   avahi: answers <name>.local by mDNS on every link, at once.
+#   the hotspot's DNS (NetworkManager's dnsmasq): answers it too, for phones that don't ask by mDNS (a VPN on, an older
+#   Android). NetworkManager reads the file when the hotspot starts.
+CONF="${NAMES_CONF:-/etc/jumpbox/jumpbox.conf}"
+D="${NAMES_DIR:-/etc/NetworkManager/dnsmasq-shared.d}"
+ok() { case "$1" in ''|-*|*-|*[!a-z0-9-]*) return 1 ;; esac; [ "${#1}" -le 63 ]; }   # jumpbox.conf isn't root's: check it
+
+N="$(sed -n 's/^web_name=//p' "$CONF" 2>/dev/null | tail -n 1)"
+if ! ok "$N"; then
+    N="${NAMES_HOST:-$(cat /proc/sys/kernel/hostname)}"
+    N="$(printf %s "${N%%.*}" | tr 'A-Z' 'a-z')"
+fi
+ok "$N" || exit 0
+
+if [ -d "$D" ]; then
+    NEW="$(for n in "$N.local" "$N"; do printf 'local=/%s/\ninterface-name=%s,ap0\n' "$n" "$n"; done)"
+    F="$D/jumpbox-names.conf"
+    [ "$(cat "$F" 2>/dev/null)" = "$NEW" ] || printf '%s\n' "$NEW" > "$F"
+fi
+
+avahi() { busctl call org.freedesktop.Avahi / org.freedesktop.Avahi.Server "$@"; }
+if CUR="$(avahi GetHostName 2>/dev/null)" && [ "$CUR" != "s \"$N\"" ]; then
+    avahi SetHostName s "$N" >/dev/null || echo "jumpbox-names: avahi refused the name $N" >&2
+fi
+exit 0

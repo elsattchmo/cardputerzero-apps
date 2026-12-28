@@ -7,7 +7,7 @@ import json
 import socket
 
 PATH = "/run/cydscreen/app.sock"
-DOWN = "CYD Screen isn't running (or isn't installed)"
+DOWN = "CYD+ isn't running (or isn't installed)"
 MAX_REQ, MAX_REPLY = 4096, 1 << 20   # a capture-read reply: 64 KiB as base64 plus a little
 
 
@@ -42,7 +42,7 @@ def request(obj, timeout=2.0, path=PATH):
                 if len(buf) > MAX_REPLY:
                     raise CydError("reply too long")
         except socket.timeout:
-            raise CydDown("CYD Screen didn't answer in time")
+            raise CydDown("CYD+ didn't answer in time")
         except OSError:
             raise CydDown(DOWN)
     finally:
@@ -50,9 +50,9 @@ def request(obj, timeout=2.0, path=PATH):
     try:
         rep = json.loads(buf.split(b"\n", 1)[0])
     except ValueError:
-        raise CydError("bad reply from CYD Screen")
+        raise CydError("bad reply from CYD+")
     if not isinstance(rep, dict) or "ok" not in rep:
-        raise CydError("bad reply from CYD Screen")
+        raise CydError("bad reply from CYD+")
     if rep["ok"] is not True:
-        raise CydError(str(rep.get("err") or "CYD Screen said no")[:200])
+        raise CydError(str(rep.get("err") or "CYD+ said no")[:200])
     return rep

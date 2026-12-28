@@ -1,4 +1,4 @@
-/* The CYD pages both the CYD Screen app and JumpBox's CYD tab show (one copy, compiled by both): Status (service, link,
+/* The CYD pages both the CYD+ app and JumpBox's CYD tab show (one copy, compiled by both): Status (service, link,
  * firmware with Update), Picture (mode, fill), Screens (what each screen runs, Keyboard, Close, Open), Video (state,
  * Play/Stop and the controls) and, for a host that asks, Settings (the rest of the service's settings). Everything comes from the cydscreen service's socket (appsock_ask): nothing here reads
  * or writes pi's files, so a host running as another user (JumpBox) can show them. Drawn with gfx_* inside the rectangle
@@ -21,7 +21,7 @@ int cyd_views_running(const cyd_views_t *v);                           /* cydscr
 /* For the hosts' frames */
 enum { CYD_V_STATUS, CYD_V_PICTURE, CYD_V_SCREENS, CYD_V_VIDEO, CYD_V_SETTINGS, CYD_V_PAGES };
 /* Settings (after Video): every setting of cydscreen's schema not on another page (not mode, fill, setup or a secret),
- * by group; Enter / Bksp the next / previous choice. Off unless the host turns it on (JumpBox; the CYD Screen app has
+ * by group; Enter / Bksp the next / previous choice. Off unless the host turns it on (JumpBox; the CYD+ app has
  * its own pages for these) */
 void cyd_views_set_settings_page(cyd_views_t *v, int on);
 void cyd_views_page(cyd_views_t *v, int page);   /* the host's own tabs chose a page (-1: none of these) */
@@ -31,15 +31,16 @@ int cyd_views_editing(const cyd_views_t *v);     /* typing the video link: every
  * typing); the selected row. A host selects with Up/Down, then sends Enter */
 int cyd_views_row_at(const cyd_views_t *v, int x, int y, int w, int h, int px, int py);
 int cyd_views_sel(const cyd_views_t *v);
+void cyd_views_screen(cyd_views_t *v, int p4);
 void cyd_views_set_row_h(cyd_views_t *v, int h); /* touch: rows this tall (draw and row_at); 0: the views' own */
 void cyd_views_demo(cyd_views_t *v);             /* screenshots: a running service, a link playing, Notes on the CYD */
 extern void (*cyd_views_redraw)(void);           /* the host draws and shows its screen now (before a long ask) */
 
-/* The CYD Screen app's Picture page holds Mode (i 0) and Picture (i 1, fill) among its own rows */
+/* The CYD+ app's Picture page holds Mode (i 0) and Picture (i 1, fill) among its own rows */
 void cyd_views_picture_row(const cyd_views_t *v, int i, int x, int y, int w, int sel);
 void cyd_views_picture_step(cyd_views_t *v, int i, int step);
 
-/* Helpers the CYD Screen app shares: the service's one-line JSON replies, and its rows */
+/* Helpers the CYD+ app shares: the service's one-line JSON replies, and its rows */
 const char *cv_json_at(const char *line, const char *key);
 void cv_json_str(const char *line, const char *key, char *out, size_t n);
 int cv_json_true(const char *reply);

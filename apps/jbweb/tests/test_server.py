@@ -369,11 +369,18 @@ class CtlTest(Base):
         self.assertEqual(self.app.bound_hosts(), {"127.0.0.1", "127.0.3.1"})
         self.assertEqual((await raw(self.port, get("/api/ping"), host="127.0.3.1"))[0], 200)
         self.assertNotIn("127.0.3.1", self.app.tls_servers)
+        self.assertEqual(self.app.short_servers, {})   # tests: no short port
+        self.app.short_port = 0
+        await self.app.check_binds()
+        self.assertEqual(set(self.app.short_servers), {"127.0.3.1"})   # never on loopback
+        short = self.app.short_servers["127.0.3.1"].sockets[0].getsockname()[1]
+        self.assertEqual((await raw(short, get("/api/ping"), host="127.0.3.1"))[0], 200)
         phone["addrs"] = None   # jumpboxd busy: the bind stays
         await self.app.check_binds()
         self.assertEqual(self.app.bound_hosts(), {"127.0.0.1", "127.0.3.1"})
         phone["addrs"] = set()   # the tether ended
         await self.app.check_binds()
+        self.assertEqual(self.app.short_servers, {})
         self.assertEqual(self.app.bound_hosts(), {"127.0.0.1"})
 
     def test_phone_v4_reads_the_guards_phone_zone(self):

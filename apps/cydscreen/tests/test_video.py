@@ -166,6 +166,18 @@ class Video(unittest.TestCase):
         self.assertIn("-r 30 -f rawvideo -pix_fmt rgb565le pipe:1", self.calls()[0])
         self.assertEqual(self.errors, [])
 
+    def test_pattern_rates(self):
+        for count, rate in enumerate((20, 45, 60), 1):
+            v = cydvideo.start_video("pattern", 160, 96, fps=rate)
+            try:
+                self.assertTrue(wait_for(lambda: len(self.calls()) >= count))
+                self.assertIn("testsrc2=size=160x96:rate=%d" % rate, self.calls()[-1])
+                self.assertIn("-r %d -f rawvideo" % rate, self.calls()[-1])
+            finally:
+                v.close()
+        with self.assertRaises(ValueError):
+            cydvideo.start_video("pattern", 160, 96, fps=120)
+
     def test_the_mirror_shows_the_video_then_goes_back(self):
         self.link()
         os.environ["FAKE_HANG"] = "1"

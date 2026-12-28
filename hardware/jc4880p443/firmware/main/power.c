@@ -2,7 +2,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "board.h"
-#include "czlink.h"
+#include "panel_types.h"
 #include "display.h"
 #include "driver/gpio.h"
 #include "esp_adc/adc_oneshot.h"
@@ -17,7 +17,7 @@
 static const char *TAG = "power";
 static adc_oneshot_unit_handle_t adc;
 static adc_cali_handle_t cali;
-static int mode = CZL_PWR_ACTIVE, saved_bl = 80, auto_dimmed;
+static int mode = PANEL_PWR_ACTIVE, saved_bl = 80, auto_dimmed;
 static uint8_t bl_target = POWER_BOOT_BL;
 static int64_t unlinked_since;
 static int unlinked_dim;
@@ -124,12 +124,12 @@ static void pm(int light_sleep)
 void power_set_mode(int m)
 {
     if (m == mode) return;
-    if (mode == CZL_PWR_ACTIVE) saved_bl = display_backlight_get() ? display_backlight_get() : saved_bl;
+    if (mode == PANEL_PWR_ACTIVE) saved_bl = display_backlight_get() ? display_backlight_get() : saved_bl;
     switch (m) {
-    case CZL_PWR_ACTIVE:     display_backlight(saved_bl, 200); pm(0); break;
-    case CZL_PWR_DIM:        display_backlight(saved_bl / 4 + 1, 500); pm(0); break;
-    case CZL_PWR_SCREEN_OFF: display_backlight(0, 200); pm(0); break;
-    case CZL_PWR_SLEEP:      display_backlight(0, 0); pm(1); break;   /* TODO(phase 5): confirm USB stays alive */
+    case PANEL_PWR_ACTIVE:     display_backlight(saved_bl, 200); pm(0); break;
+    case PANEL_PWR_DIM:        display_backlight(saved_bl / 4 + 1, 500); pm(0); break;
+    case PANEL_PWR_SCREEN_OFF: display_backlight(0, 200); pm(0); break;
+    case PANEL_PWR_SLEEP:      display_backlight(0, 0); pm(1); break;   /* TODO(phase 5): confirm USB stays alive */
     default: return;
     }
     mode = m; auto_dimmed = 0;
@@ -139,6 +139,6 @@ int power_mode(void) { return mode; }
 
 void power_idle_tick(uint32_t idle_ms)
 {
-    if (mode == CZL_PWR_ACTIVE && idle_ms > 60000) { power_set_mode(CZL_PWR_DIM); auto_dimmed = 1; }
-    else if (auto_dimmed && mode == CZL_PWR_DIM && idle_ms < 1000) power_set_mode(CZL_PWR_ACTIVE);
+    if (mode == PANEL_PWR_ACTIVE && idle_ms > 60000) { power_set_mode(PANEL_PWR_DIM); auto_dimmed = 1; }
+    else if (auto_dimmed && mode == PANEL_PWR_DIM && idle_ms < 1000) power_set_mode(PANEL_PWR_ACTIVE);
 }

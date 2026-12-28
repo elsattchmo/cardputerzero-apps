@@ -12,7 +12,7 @@ static const char *const keys[] = {"ssid", "psk", "subnet", "internet_passthroug
                                    "idle_off_min", "start_on_boot", "tailscale", "uplink", "cpu_governor",
                                    "wlan_powersave", "via_wait", "uplink_order", "autofind", "autofind_every",
                                    "autofind_preempt", "phone_bt", "phone_hotspot", "setup_done", "tabs", "wifi_radio", "bt_radio",
-                                   "wifi_order", "wifi_autojoin", "bt_pref", "bt_autojoin", NULL};
+                                   "wifi_order", "wifi_autojoin", "bt_pref", "bt_autojoin", "web_name", NULL};
 
 const char *const jb_port_names[PORT_COUNT] = {"eth", "usba", "usbc1", "usbc2", "console", "power",
                                                "grove", "cap", "hdmi", "audio", "cam", "sd"};

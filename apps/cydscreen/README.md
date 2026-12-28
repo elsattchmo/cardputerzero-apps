@@ -1,10 +1,10 @@
-# CYD Screen (cydscreen): a second screen for the CardputerZero
+# CYD+ (cydscreen): a second screen for the CardputerZero
 
-CYD Screen gives the CardputerZero a second, touch screen. It works with two boards:
+CYD+ gives the CardputerZero a second, touch screen. It works with these boards:
 
 - the classic **Cheap Yellow Display** (ESP32-2432S028, "the CYD", 320x240), over Grove, USB serial or Wi-Fi;
 - the **P4 big screen** (GUITION JC4880P443, ESP32-P4 + C6, 800x480), over high-speed USB or Wi-Fi. Its own guide:
-  [hardware/jc4880p443/docs/GUIDE.md](../../hardware/jc4880p443/docs/GUIDE.md).
+  [hardware/jc4880p443/docs/GUIDE.md](https://github.com/elsattchmo/cardputerzero-apps/blob/main/hardware/jc4880p443/docs/GUIDE.md).
 
 <table>
 <tr>
@@ -48,15 +48,15 @@ In this README, "cp0" means the CardputerZero, and "the board" means either scre
 | Power | From cp0 (Grove 5V or USB) or its own supply | About 1.6 W from USB; a LiPo on its IP5306 charger keeps it going without the cable. Sleeps at low battery |
 | Diagnostics | `DIAG` (reset reason, loop stalls, crashes) | The board log survives a restart and records why it restarted |
 
-Screenshots of the cp0 app's pages and what you can do over each connection: [the JumpBox guide](../jumpbox/docs/GUIDE.md).
-More screenshots of the big screen are in the [P4 screen guide](../../hardware/jc4880p443/docs/GUIDE.md).
+Screenshots of the cp0 app's pages and what you can do over each connection: [the JumpBox guide](https://github.com/elsattchmo/cardputerzero-apps/blob/main/apps/jumpbox/docs/GUIDE.md).
+More screenshots of the big screen are in the [P4 screen guide](https://github.com/elsattchmo/cardputerzero-apps/blob/main/hardware/jc4880p443/docs/GUIDE.md).
 
 ## Settings
 
 Every setting is in `~/.config/cydscreen/settings.conf` (mode 0600; the service rereads it). Change them in any of
 these places; all of them write the same settings and the service applies them live:
 
-- **The CYD Screen app on cp0**: pages **Pic**, **Conn**, **Touch** and **Power** (arrow keys: left/right for the
+- **The CYD+ app on cp0**: pages **Pic**, **Conn**, **Touch** and **Power** (arrow keys: left/right for the
   page, up/down for the row, Enter to change). The P4-only rows show only while a board that has them is linked.
 - **The big screen's Settings** (P4, Apps mode): the radios, the microSD card, the app order and the four quick
   actions. **Accept casts** is the switch on **Tools > Cast**.
@@ -66,7 +66,7 @@ these places; all of them write the same settings and the service applies them l
   actions and the grid's order (`home_stats`, `home_actions`, `app_order`); holding a tile pins an app (`app_pins`).
 
 <!-- generated from SCHEMA, DEFAULTS and GROUPS in host/cydscreen.py and PAGE_OPTS in app/main.c -->
-| Setting (key) | Choices | Default | CYD Screen app page | Big screen | jbweb CYD page | Boards |
+| Setting (key) | Choices | Default | CYD+ app page | Big screen | jbweb CYD page | Boards |
 |---|---|---|---|---|---|---|
 | Setup (`setup`) | Grove, USB, Grove power + Wi-Fi picture, Own power + Wi-Fi | Grove | Conn | - | Connection | both (P4: USB) |
 | Grove speed (`baud`) | Auto, 1.5 Mbaud, 2 Mbaud, 2.5 Mbaud | Auto | Conn | - | Connection | CYD (Grove) |
@@ -78,8 +78,10 @@ these places; all of them write the same settings and the service applies them l
 | Mode (`mode`) | Mirror, Extend, Swap, Apps, Off | Mirror | Pic | - | Picture | both |
 | Picture (`fill`) | 1:1, Fill screen, Zoom, Full screen | 1:1 | Pic | - | Picture | both |
 | Layout (`layout`) | Auto, Big screen, Classic | Auto | Pic | - | Picture | P4 (a CYD always gets the classic layout) |
-| Encoding (`codec`) | Auto, Lossless, JPEG | Auto | Pic | - | Picture | both (P4: over Wi-Fi only; USB sends raw pixels) |
+| Encoding (`codec`) | Auto, Lossless, JPEG | Auto | Pic | - | Picture | both (P4: over Wi-Fi only; USB sends raw pixels). |
 | JPEG quality (`quality`) | 60, 70, 80, 90 | 80 | Pic | - | Picture | both (P4: over Wi-Fi only) |
+| P4 video FPS (`p4_fps`) | 20, 30, 45, 60 | 30 | Pic | Settings | Picture | P4 over Wi-Fi |
+| P4 video (`p4_stream`) | Auto, Sharp, Balanced, Smooth, Performance | Auto | Pic | Settings | Picture | P4 over Wi-Fi |
 | CYD board (`board`) | Auto, 2-USB ST7789, 2-USB ILI9341, Original, ESP32-P4 4.3in | Auto | Conn | - | Picture | both |
 | Brightness (`brightness`) | 25%, 40%, 60%, 80%, 100% | 60% | Power | - | Display | both |
 | Follow the screen (`follow_backlight`) | On, Off | On | Power | - | Display | both |
@@ -130,7 +132,7 @@ Try it on cp0: `echo '{"cmd":"status"}' | socat - UNIX-CONNECT:/run/cydscreen/ap
 Both boards' firmware is **bundled in the package** (`/usr/share/cydscreen/firmware/`): CYD firmware for the three
 CYD builds, and P4 firmware 1.2.4. There is nothing to build.
 
-- **Update**: the CYD Screen app's **Tools > Firmware** row (or jbweb's CYD page, or `cydscreen --update-firmware`)
+- **Update**: the CYD+ app's **Tools > Firmware** row (or jbweb's CYD page, or `cydscreen --update-firmware`)
   sends the bundled firmware over the live cable link (Grove or USB) when the board runs older firmware. Not on
   battery and not over Wi-Fi.
 - **First flash**: a board without our firmware is flashed over USB with `esptool` (`sudo apt install esptool`). Set
@@ -142,7 +144,7 @@ CYD builds, and P4 firmware 1.2.4. There is nothing to build.
 
 - A **CardputerZero** (M5Stack) with the stock launcher (APPLaunch) and the user `pi`.
 - A **P4 big screen** (GUITION JC4880P443) and a USB-C data cable to its high-speed port: see
-  [its guide](../../hardware/jc4880p443/docs/GUIDE.md). Or:
+  [its guide](https://github.com/elsattchmo/cardputerzero-apps/blob/main/hardware/jc4880p443/docs/GUIDE.md). Or:
 - A **CYD**, ESP32-2432S028. Which `platformio.ini` env fits which board:
 
   | Your board | Env |
@@ -160,7 +162,7 @@ CYD builds, and P4 firmware 1.2.4. There is nothing to build.
 On the CardputerZero, with the .deb from the GitHub Releases page:
 
 ```sh
-sudo apt install ./cydscreen_0.27.0_arm64.deb
+sudo apt install ./cydscreen_0.34.1_arm64.deb
 ```
 
 - The package builds the **virtual-screen module** (`cpzvfb`) for the running kernel, so the kernel headers
@@ -168,7 +170,7 @@ sudo apt install ./cydscreen_0.27.0_arm64.deb
   kernel update the module is rebuilt by a hook.
 - The package adds the group `cydnet` and puts the users in it. A new group member gets the group at the next login,
   so log out and in again (or reboot) after the first install.
-- It installs the **CYD Screen** app into the CardputerZero's menu and a small background service (a systemd user
+- It installs the **CYD+** app into the CardputerZero's menu and a small background service (a systemd user
   unit that talks to the CYD).
 - A udev rule lets group `plugdev` open the P4 board's fast USB bulk link; the user that runs cydscreen must be in
   `plugdev` (pi is by default). Without it the board still works over its USB serial link, more slowly.
@@ -178,9 +180,9 @@ sudo apt install ./cydscreen_0.27.0_arm64.deb
 
 1. Plug the CYD into the CardputerZero's USB-A port. The CardputerZero's USB switch must be on **HUB** (host mode),
    its normal setting.
-2. Open **CYD Screen** from the CardputerZero's menu. On its **Tools** page, the **Firmware** row puts the CYD's
+2. Open **CYD+** from the CardputerZero's menu. On its **Tools** page, the **Firmware** row puts the CYD's
    firmware on the CYD. A CYD that already runs our firmware is updated over the cable. A brand-new CYD is flashed
-   over USB with `esptool` (`sudo apt install esptool`), and you first set the **CYD board** row in the CYD Screen app to your board (the table above; `Auto` works once the CYD already runs our firmware).
+   over USB with `esptool` (`sudo apt install esptool`), and you first set the **CYD board** row in the CYD+ app to your board (the table above; `Auto` works once the CYD already runs our firmware).
 3. The CYD shows "Waiting for the CardputerZero..." and then the mirrored screen with the six touch keys.
 
 | What you see | Do this |
@@ -317,7 +319,7 @@ The firmware listens on USB and on Grove at once, and uses whichever link the ho
 The CYD keeps showing the CardputerZero's screen when its cable (USB or Grove) is unplugged but it still has power
 (a USB charger or power bank), and its touch keys keep working.
 
-1. In the CYD Screen app, page **Conn**: **Wi-Fi network**, Enter, type the network name, Enter, its password, Enter.
+1. In the CYD+ app, page **Conn**: **Wi-Fi network**, Enter, type the network name, Enter, its password, Enter.
    Then **Setup: Grove power + Wi-Fi picture** or **Own power + Wi-Fi** (jbweb: CYD page, Settings, Connection). Use a network the CardputerZero is on too (its own hotspot, or the Wi-Fi it uses).
 2. While the CYD is on a cable, the service hands it the network and a pairing token (`WIFI_SET`, once per change).
    Firmware 0.12 adds an optional last byte, `flags`; `CYD_WIFI_KEEP_OFF` (1) saves the network but leaves the radio off
@@ -445,7 +447,7 @@ EXCCAUSE, u32 EXCVADDR, the task name (16 bytes), u8 backtrace depth, u8 corrupt
   and never ended; a Grove link that ends only detaches its TX pin. A begin without room would be refused (DIAG).
 
 - 0.18.1: Home's gauges become tiles with a 2-minute graph each; a **☰ Menu** (Picture 1:1 / Fill screen / Zoom, Home,
-  CYD settings) replaces the Keyboard and Mode buttons; the CYD Screen app can be opened on the CYD; **Exit** also ends
+  CYD settings) replaces the Keyboard and Mode buttons; the CYD+ app can be opened on the CYD; **Exit** also ends
   helpers an app left running in the background; the maze is textured, with an FPS counter that sets its cap (5, 10,
   unlocked); Home uses far less CPU (the process scan, text drawing and screen reads were the cost).
 - 0.18.2: the maze starts at 5 fps each time; CYD settings is in the Menu only when no app is open on the CYD.
@@ -548,6 +550,8 @@ EXCCAUSE, u32 EXCVADDR, the task name (16 bytes), u8 backtrace depth, u8 corrupt
   for the real end (up to 7 s), and a scan that does fail says so (`SCAN_RESULT` with a count of 0). A failed Wi-Fi join
   says why, from the CYD's last drop reason: "can't see it" (no AP found) or "wrong password".
 - 0.14.1: `DIAG` format 6 (166 bytes) adds the station: `esp_wifi_connect`'s result at the last begin (-1: no
+- 0.34.1: the package carries the P4 firmware last tested on a board, 1.3.3.
+- 0.34.0: the app is called **CYD+** (it was CYD Screen; the package is still `cydscreen`). The built-in keyboard's symbols work in the app's text fields.
   SSID), the uptime of that begin and of the last station event, that event, `WiFi.status()` and the
   join-watchdog restarts. Seen on a device: "connecting" for minutes, no attempt on the air and no event. Now the
   connect is done (and recorded) by the firmware itself; a begin followed by 15 s without any station event restarts
@@ -572,7 +576,7 @@ the launcher's floor; 80 C). Missing data shows a dash, never an old value.
   the app on the CYD; holding a tile for 0.6 s pins it (pinned apps come first, with a pin mark) or unpins it.
 - **☰ Menu** (on Home and under an app): the Picture setting (**1:1**, **Fill screen**: the app stretched to the whole
   screen, **Zoom**: stretched, keeping its shape, cropped), **Home** (while an app is open) and **CYD settings** (the
-  CYD Screen app, opened on the CYD). A tap outside the menu closes it.
+  CYD+ app, opened on the CYD). A tap outside the menu closes it.
 - **The app frame.** A running app sits at 1:1 under a status line (clock, battery, memory, temperature, and who has
   the keyboard) with a button bar below: Exit, Keys and ☰ Menu. Menu › **Home** leaves the app running and goes back to
   Home (its Apps button becomes "◀ <app>"); **Exit** closes it, with anything it started (helpers that detached too:
@@ -632,6 +636,110 @@ failed. So the CYD picks a layout at boot from its saved network:
   UART error, so the cause isn't found yet. At 2.5 Mbaud, even the first packet after switching fails. 1.5 Mbaud
   ran about 5,000 packets clean, so it is the default (`--baud` to try others).
 - With small packets, the per-packet round trip (stop-and-wait) limits the speed more than the line rate does.
+
+### P4 side Grove cable (0.33.1, experimental)
+
+Use P4 1.3.3 or later with CONFIG_P4_GROVE_UART, CONFIG_P4_GROVE_CN2 and
+CONFIG_P4_JP1_INPUTS enabled. On the JC4880P443 V1.0, CN2 is socket 7
+in the manufacturer photo. Its four contacts are VIN (leave open),
+GPIO37 TX to CP0 G15 RX, GPIO38 RX from CP0 G14 TX and ground.
+Verify pin numbers and signal levels before fitting the unpowered cable.
+Remove the Grove red conductor and insulate it. JP1 stays available as
+ten read-only inputs. The previous 1.3.1 bench image uses JP1 instead.
+Select Connection > Setup > P4 CN2 data only on the CP0. This uses
+the side UART with CRC and one packet in flight. The two ends start at
+1.5 Mbaud. The package carries the tested 1.3.3 image.
+It stays at 1.5 Mbaud even if a faster speed is selected. A truncated
+frame on that firmware can be cleared with bounded CRC ping packets.
+The experimental 1.3.4 build negotiates faster speeds and returns to 1.5
+after 2.5 seconds of silence. Grove speed sets the requested rate.
+Auto video starts at 400x240 and caps playback at 20 FPS on Grove.
+It adapts JPEG quality and resolution to the measured frame sizes.
+Sharp keeps the full 800x480 image.
+
+Select P4 Auto for USB first, then CN2, then saved Wi-Fi. Set up Wi-Fi
+first with its radio enabled. Auto probes for returning cables without
+turning on the Grove supply. To test CN2 with USB attached, select
+P4 CN2 data only instead.
+Use separate power. Leave Grove 5V disconnected. The classic Grove and
+Grove power + Wi-Fi options enable the power output and are unsuitable.
+Choose Own power + Wi-Fi to return to wireless. Advanced > GPIO shows
+the JP1 inputs advertised by the firmware. See the P4 DOCK notes for
+pin assignments and the preflight checks.
+
+### Screen controls (0.31.0)
+
+On the CP0, press M to switch Easy and Advanced or change Controls on Status.
+Use left and right for pages, up and down for rows, Enter to advance and
+Backspace to step back. The live screen determines the available settings.
+Advanced adds Touch, Tools and Diagnostics and reveals additional settings
+on Picture, Connection and Power. Long lists scroll with the selection.
+
+In Apps mode on the P4, open CYD+ or Settings for touch controls.
+Easy has Quick and Home. Advanced adds Video, Power, Touch and Device.
+The mode is shared with the CP0. Device > All controls opens the keyboard app.
+Choose Sharp and Full for fixed 800 x 480 video. New player sessions default
+to Full on the P4. An explicit Half selection overrides the profile.
+
+Slow idle apps is on by default. Change it under Advanced > Device on the
+P4 or Advanced > Power on the CP0. Apps mode checks quiet screens at most
+5 times per second after 2 seconds and twice per second after 8 seconds.
+Touch, key input or sustained frame changes restore the normal app rate.
+From 0.31.1, the P4 Apps limit of 5 FPS applies only while discharging.
+Touch releases trigger a fresh read immediately, even at the idle rate. Identical pictures
+are skipped. This changes host capture and transmission, not panel scanout.
+Video playback and the maze retain their own timing.
+
+### P4 video (0.31.0)
+
+On P4 firmware 1.3.0 or newer, 30 FPS video over Wi-Fi requests a four-slot
+presentation queue. It starts with a 100 ms cushion and holds the last
+picture when a frame is late. This adds video latency and does not delay
+CP0 audio. USB, 20/45/60 FPS, menus and older receivers keep immediate playback.
+A new picture size can be queued alongside the previous size. Stopping
+video or losing the connection discards pending frames.
+
+For a paired P4, choose **Own power + Wi-Fi** in Connection to keep sending video over
+Wi-Fi with USB connected for power. Setup **USB** still prefers USB when available.
+Choose **P4 video** on Picture or tap the row in the P4 Settings screen.
+
+Full video now scales directly to the P4 JPEG dimensions. Fixed modes use
+FFmpeg at the chosen size until the next play. Auto fits native YUV frames
+to the current target using libswscale when available. The 800x480 test
+pattern stays the same across modes. Other aspect ratios retain black bars.
+P4 firmware 1.2.7 centres reduced JPEGs and expands 480x288 exactly to
+800x480 using a 5:3 pixel mapping on both axes.
+
+Firmware 1.2.7 includes the 1.2.6 startup change.
+This extends fast retries for a missing hotspot through 150 seconds of board
+uptime, including the case where JumpBox needs a second attempt to start.
+
+On a brief P4 Wi-Fi interruption the player keeps its clock running for up to
+35 seconds. It shows the latest frame when the same paired screen reconnects.
+Stopping playback, a mode or peer change, or timeout cancels this recovery.
+The direct JumpBox link tries the saved address first during startup, then
+resumes normal address discovery.
+
+**P4 video FPS** selects 20, 30 (default), 45 or 60 for the next video or test pattern.
+Restart playback after changing the rate. Higher settings cannot create new detail
+in a slower source. USB video on a compatible P4 uses the same profiles and encoder. Other boards
+keep their 30 fps player. SPI remains a separate bench transport.
+The P4 test pattern shows player FPS, video dimensions, profile and target,
+plus average and maximum intervals between player frames over the last
+measurement window (about one second). These exclude panel scanout.
+P4 firmware 1.2.8 keeps the previous picture on screen between Auto sizes.
+
+Auto uses native updates for isolated edits. At 45 or 60 fps it starts video at
+480x288. At 20 or 30 fps it starts at 640×384 and steps down
+to 480×288 or 400×240 if frames slow down. It steps back up after sustained faster
+frames and restores lossless native detail after 0.4 seconds of stillness.
+Sharp uses 800×480, Balanced 640×384, Smooth 480×288 and Performance 400×240.
+These sizes apply to full 800×480 sources. Choose Full in Video to compare modes.
+Half stays at 400×240. The P4 scales each reduced picture on the board.
+
+The service uses the CM0 JPEG encoder at /dev/video31. Lossless mode, the tap bar,
+unsupported sizes and encoder failures use the existing picture path. The LCD
+mirror keeps its source resolution. Use firmware 1.2.7 for full-screen Smooth playback.
 
 ### Encodings and pipelining (firmware 0.3, `--codec`, `--window`)
 

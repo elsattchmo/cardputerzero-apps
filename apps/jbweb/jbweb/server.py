@@ -49,13 +49,14 @@ class Route:
         self.handler, self.auth, self.csrf, self.max_body, self.host, self.stream = handler, auth, csrf, max_body, host, stream
 
 
-def host_ok(host, gateway=None, phone=()):
+def host_ok(host, gateway=None, phone=(), web_name=None):
     """DNS-rebinding defence: only the names this hub is really served under (phone: cp0's addresses on the phone's links)."""
     h = host.lower()
     name, _, port = h.rpartition(":")
     if not name or not port.isdigit():
         name = h
-    return name in ("127.0.0.1", "localhost", gateway or "10.77.0.1", PAN_GW) or name in phone or name.endswith(".ts.net")
+    own = socket.gethostname().split(".")[0].lower()   # no public DNS name can be these: one label, or mDNS's .local
+    return name in (own, own + ".local", web_name or own, (web_name or own) + ".local", "127.0.0.1", "localhost", gateway or "10.77.0.1", PAN_GW) or name in phone or name.endswith(".ts.net")
 
 
 def iface_v4(name):
@@ -94,6 +95,9 @@ class App:
         self.port = getattr(cfg, "port", PORT)
         self.routes = {}       # path -> {method: Route}
         self.servers = {}      # host -> asyncio.Server
+        self.short_port = getattr(cfg, "short_port", None)
+        self.short_servers = {}   # host -> asyncio.Server on short_port, never on loopback
+        self.short_failed = set()   # hosts whose short_port was refused (another web server has it): logged once
         # https on the hotspot: phones allow the microphone only on a secure page
         self.tls_port = getattr(cfg, "tls_port", None)
         self.tls = None        # ssl.SSLContext once a certificate loaded
@@ -104,6 +108,8 @@ class App:
         self.other_conns = 0   # open non-loopback connections
         self.loop = None
         self.interval_mult = 1  # battery saver: module intervals are multiplied by this (see Hub.every)
+        self.web_name = None   # <web_name>.local is the web address (JumpBox's setting, else the hostname); None: not read yet
+        self.tls_name = None   # the one the certificate was last checked for
         self.gateway = None    # last hotspot gateway seen from jumpboxd
         self.pan_addr = lambda: iface_v4(PAN_IF)   # the Bluetooth network's gateway while it is up (tests replace it)
         self.phone_addrs = lambda: phone_v4(self.ctl)   # cp0 on the phone's tether or hotspot (tests replace it)
@@ -133,9 +139,9 @@ class App:
                                                          auth if host is None else host, stream)
 
     # ---- serving / binding ----
-    async def _listen(self, host, secure=False):
+    async def _listen(self, host, secure=False, port=None):
         if not secure:
-            return await asyncio.start_server(self._conn, host, self.port, limit=MAX_HEAD)
+            return await asyncio.start_server(self._conn, host, self.port if port is None else port, limit=MAX_HEAD)
         # shortcut: a connection counts toward the caps only after its handshake (asyncio does it first),
         # bounded by the header timeout; move the handshake into _conn (loop.start_tls) if floods show up
         return await asyncio.start_server(self._conn, host, self.tls_port, limit=MAX_HEAD, ssl=self.tls,
@@ -152,10 +158,26 @@ class App:
             self.tls_port = srv.sockets[0].getsockname()[1]  # resolves port 0 in tests
         log.info("bound %s:%d", host, self.tls_port if secure else port)
 
+    async def _bind_short(self, hosts):
+        """http://<hostname>.local without a port: short_port on the same addresses as http (not on loopback)."""
+        if self.short_port is None:
+            return
+        for host in set(self.short_servers) - hosts:
+            self.short_servers.pop(host).close()
+        self.short_failed &= hosts
+        for host in sorted(hosts - set(self.short_servers)):
+            try:
+                self.short_servers[host] = await self._listen(host, port=self.short_port)
+                self.short_failed.discard(host)
+            except OSError as e:
+                if host not in self.short_failed:
+                    log.warning("bind %s:%d failed: %s", host, self.short_port, e)
+                self.short_failed.add(host)
+
     def _load_tls(self, gateway):
         """Make sure the certificate names this gateway and load it. Blocking. Never raises: no certificate, http only."""
         try:
-            crt, key = tls.ensure(self.cfg.etc, gateway)
+            crt, key = tls.ensure(self.cfg.etc, gateway, self.web_name)
             ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             ctx.minimum_version = ssl.TLSVersion.TLSv1_2
             ctx.load_cert_chain(crt, key)
@@ -168,11 +190,11 @@ class App:
             return self.tls
 
     async def _check_tls(self, gateway):
-        """At start (gateway None) and whenever the hotspot gateway changes; a failure retries only then."""
+        """At start (gateway None) and whenever the hotspot gateway or the web name changes; a failure retries only then."""
         # shortcut: the 30-day renewal runs at these checks and restarts only; add a daily check if uptimes reach years
-        if self.tls_port is None or (self.tls_gw is not False and gateway in (None, self.tls_gw)):
+        if self.tls_port is None or (self.tls_gw is not False and gateway in (None, self.tls_gw) and self.web_name == self.tls_name):
             return
-        self.tls_gw = gateway
+        self.tls_gw, self.tls_name = gateway or self.tls_gw or None, self.web_name
         self.tls = await asyncio.get_running_loop().run_in_executor(None, self._load_tls, gateway)
         if self.tls and LOOPBACK not in self.tls_servers:
             await self._bind(self.tls_servers, LOOPBACK, True)
@@ -182,6 +204,8 @@ class App:
         srv = await self._listen(LOOPBACK)
         self.port = srv.sockets[0].getsockname()[1]  # resolves port 0 in tests
         self.servers[LOOPBACK] = srv
+        if self.tls_port is not None:   # the certificate names it
+            await self._read_web_name()
         await self._check_tls(None)
 
     async def serve(self):
@@ -194,9 +218,10 @@ class App:
             await asyncio.sleep(BIND_EVERY)
 
     async def close(self):
-        for srv in list(self.servers.values()) + list(self.tls_servers.values()):
+        for srv in [*self.servers.values(), *self.tls_servers.values(), *self.short_servers.values()]:
             srv.close()
         self.servers.clear()
+        self.short_servers.clear()
         self.tls_servers.clear()
         for w in list(self.sse):
             w.transport.abort()
@@ -215,7 +240,18 @@ class App:
         except (CtlDown, ValueError):
             return None
 
+    async def _read_web_name(self):
+        def read():
+            try:
+                ok, name = self.ctl.cmd("get web_name")
+            except CtlDown:
+                return self.web_name
+            name = name.strip() if ok else "-"   # an older jumpboxd: no such setting
+            return name if name not in ("", "-") else socket.gethostname().split(".")[0].lower()
+        self.web_name = await asyncio.get_running_loop().run_in_executor(None, read)
+
     async def check_binds(self):
+        await self._read_web_name()
         want = await asyncio.get_running_loop().run_in_executor(None, self._hotspot_addr)
         phone = await asyncio.get_running_loop().run_in_executor(None, self.phone_addrs)
         if phone is None:   # jumpboxd didn't answer this time: no flapping
@@ -234,6 +270,7 @@ class App:
                 if host not in servers and (self.tls or not secure):
                     await self._bind(servers, host, secure)
         self.phone_hosts = set(phone) & set(self.servers)
+        await self._bind_short(set(self.servers) - {LOOPBACK})
 
     # ---- connection ----
     async def _conn(self, reader, writer):
@@ -319,7 +356,7 @@ class App:
         if req.path == "/dav" or req.path.startswith("/dav/"):
             if not self.dav:
                 return Response.error(404)
-            if not host_ok(req.headers.get("host", ""), self.gateway, self.phone_hosts):
+            if not host_ok(req.headers.get("host", ""), self.gateway, self.phone_hosts, self.web_name):
                 return Response.error(421)
             return await self.dav(req)
         if req.path == "/" and req.method == "OPTIONS" and self.dav:   # Windows' WebDAV redirector asks the server root first
@@ -334,7 +371,7 @@ class App:
         r = methods.get(req.method)
         if not r:
             return Response.error(405)
-        if r.host and not host_ok(req.headers.get("host", ""), self.gateway, self.phone_hosts):
+        if r.host and not host_ok(req.headers.get("host", ""), self.gateway, self.phone_hosts, self.web_name):
             return Response.error(421)
         if r.auth:
             req.session = self.authenticate(req)

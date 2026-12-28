@@ -43,7 +43,7 @@ static int word_ok(const char *s, size_t max)
 }
 
 /* Split c->buf (args joined by single spaces) into argv. Rejects empty args,
- * chars outside [A-Za-z0-9._/:=-] and any program other than nmcli/ip/sysctl/nft/iw/lldpcli. */
+ * chars outside [A-Za-z0-9._/:=-] (a Wi-Fi password, the word after wifi-sec.psk: any but space) and any program other than nmcli/ip/sysctl/nft/iw/lldpcli. */
 static int cmd_split(nc_cmd_t *c)
 {
     int argc = 0;
@@ -52,7 +52,8 @@ static int cmd_split(nc_cmd_t *c)
     while (*p) {
         if (argc == NC_MAX_ARGS - 1) return -1;
         c->argv[argc++] = p;
-        for (; *p && *p != ' '; p++) if (!arg_char_ok(*p)) return -1;
+        int psk = argc > 1 && !strcmp(c->argv[argc - 2], "wifi-sec.psk");   /* execve, no shell: nothing reads it */
+        for (; *p && *p != ' '; p++) if (!arg_char_ok(*p) && !(psk && *p > ' ' && *p < 0x7f)) return -1;
         if (p == c->argv[argc - 1]) return -1;          /* empty arg */
         if (*p) { *p++ = 0; if (!*p) return -1; }       /* trailing space */
     }

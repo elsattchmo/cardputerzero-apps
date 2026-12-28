@@ -431,7 +431,7 @@
     ...modules.filter((m) => m.ui && m.ui.nav).map((m) => ({ id: m.id, href: "#m/" + m.id, mod: 1,
       label: m.ui.nav.label || m.title, icon: m.ui.nav.icon, order: m.ui.nav.order == null ? 50 : m.ui.nav.order, private: m.private }))]
     .sort((a, b) => a.order - b.order);
-  const PAGE_TABS = [["jumpbox", "JumpBox", "mesh"], ["cyd", "CYD screen", "monitor"], ["screen", "Screen", "monitor"],
+  const PAGE_TABS = [["jumpbox", "JumpBox", "mesh"], ["cyd", "CYD+", "monitor"], ["screen", "Screen", "monitor"],
     ["shell", "Shell", "term"], ["files", "Files", "folder", "#files"], ["tailscale", "Tailscale", "shield"]];
   // everything a tab can be: the default tabs, then the module pages, then Bluetooth (a core page)
   const TAB_CHOICES = () => {
@@ -963,7 +963,7 @@
       mod("serial", "Serial console", BLURB.serial),
       mod("usbip", "USB/IP", BLURB.usbip),
       mod("subghz", "Sub-GHz", BLURB.subghz),
-      mod("cyd", "CYD screen", BLURB.cyd),
+      mod("cyd", "CYD+", BLURB.cyd),
       mod("nettools", "Net tools", BLURB.nettools),
       go("Files", BLURB.files, "#files"),
       mod("backups", "Backups", BLURB.backups),

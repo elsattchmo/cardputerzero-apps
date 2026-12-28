@@ -1427,8 +1427,9 @@ static int set_key(jbd_t *j, const char *key, const char *val, char *r, size_t n
     if (!strcmp(key, "wifi_radio") || !strcmp(key, "bt_radio")) return reply_err(r, n, "use radio wifi|bt on|off");
     if (!strcmp(key, "wifi_order")) return reply_err(r, n, "use wifi order");
     if (!strcmp(key, "bt_pref")) return reply_err(r, n, "use bt pref");
-    /* ctl cannot carry an empty value: "-" clears phone_bt / phone_hotspot / tabs and resets uplink_order */
-    if (!strcmp(val, "-") && (!strcmp(key, "phone_bt") || !strcmp(key, "phone_hotspot") || !strcmp(key, "uplink_order") || !strcmp(key, "tabs")))
+    /* ctl cannot carry an empty value: "-" clears phone_bt / phone_hotspot / tabs / web_name and resets uplink_order */
+    if (!strcmp(val, "-") && (!strcmp(key, "phone_bt") || !strcmp(key, "phone_hotspot") || !strcmp(key, "uplink_order") || !strcmp(key, "tabs") ||
+                              !strcmp(key, "web_name")))
         val = "";
     if (jb_settings_set(&t, key, val, why, sizeof why)) return reply_err(r, n, why);
     for (int i = 0; i < j->n_active && strcmp(t.subnet, j->s.subnet); i++) {
@@ -1467,7 +1468,7 @@ static int get_key(jbd_t *j, const char *key, char *r, size_t n)
     if (!p) return reply_err(r, n, "unknown key");
     p += strlen(k);
     if ((!*p || *p == '\n') && (!strcmp(key, "phone_bt") || !strcmp(key, "phone_hotspot") || !strcmp(key, "tabs") ||
-                                 !strcmp(key, "wifi_order") || !strcmp(key, "bt_pref")))
+                                 !strcmp(key, "wifi_order") || !strcmp(key, "bt_pref") || !strcmp(key, "web_name")))
         p = "-";   /* only these: jbweb reads ssid/psk verbatim; tabs "-" = unset, every available tab */
     snprintf(r, n, "OK %.*s", (int)strcspn(p, "\n"), p);
     return 0;

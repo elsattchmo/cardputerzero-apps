@@ -2,6 +2,7 @@
 #include <ctype.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "app.h"
 #include "conn.h"
@@ -11,7 +12,7 @@
 #include "../../third_party/qrcodegen.h"
 #include "cydscreen/app/views.h"
 
-const char *const tab_names[TAB_COUNT] = {"CONNECT", "STATUS", "PORTS", "WI-FI", "TAILSCALE", "JOIN", "VLANS", "CYD", "SETTINGS"};
+const char *const tab_names[TAB_COUNT] = {"CONNECT", "STATUS", "PORTS", "WI-FI", "TAILSCALE", "JOIN", "VLANS", "CYD+", "SETTINGS"};
 
 #define ROW_H 14   /* a line of small text; a list row is RH */
 #define CW 7   /* FONT_SMALL width */
@@ -379,7 +380,7 @@ static void footer(const app_t *a)
              : a->tab == TAB_TS && (a->ts_ask || a->ts_pick) ? "Up/Dn select  Enter do it  Esc close"
              : a->tab == TAB_TS && a->ts_qr && a->sim.ts == TS_LOGIN ? "Esc back  1-9 tabs  H hotspot"
              : a->tab == TAB_TS ? "Up/Dn  Enter change  1-9  H hotspot"
-             : a->tab == TAB_JOIN ? "Scan to join  1-9 tabs  H hotspot"
+             : a->tab == TAB_JOIN ? a->sel ? "Enter Wi-Fi QR  1-9 tabs  H hotspot" : "Enter web page QR  1-9  H hotspot"
              : a->tab == TAB_SETTINGS ? "Enter change  1-9  H hotspot"   /* room for the version */
              : a->tab == TAB_CYD && cyd_views_editing(a->cyd) ? "Type the link  Enter set  Esc cancel"
              : a->tab == TAB_CYD && cyd_views_msg(a->cyd) ? cyd_views_msg(a->cyd)
@@ -813,26 +814,54 @@ static void draw_ts(const app_t *a)
 }
 
 /* ---------------- 2 Join: Wi-Fi QR ---------------- */
+static void web_name(const app_t *a, char *out, size_t n)
+{
+    char host[65] = "cp0";
+    if (a->web_name[0]) snprintf(host, sizeof host, "%s", a->web_name);
+    else if (!a->demo) gethostname(host, sizeof host - 1);
+    jb_web_name(host, a->subnet, out, n);
+}
+
+/* a->sel: 0 the hotspot's QR, 1 the web page's */
 static void draw_join(const app_t *a)
 {
     const jb_status_t *s = &a->st;
-    char payload[256];
+    char payload[256], web[96], line[128];
     if (!s->valid || !s->ssid[0] || !a->psk[0]) {
         ui_wrap(8, BODY_Y + 8, GFX_W - 16, !s->valid ? jb_conn_hint(a->conn_err)
                                      : "No hotspot password yet: set one in Settings (7)", C_AMBER);
         return;
     }
     int x = 4;
-    int ok = !jb_qr_payload(s->ssid, a->psk, payload, sizeof payload);
+    web_name(a, web, sizeof web);
+    int ok = a->sel ? snprintf(payload, sizeof payload, "http://%.*s/", (int)strcspn(web, " "), web) > 0
+                    : !jb_qr_payload(s->ssid, a->psk, payload, sizeof payload);
     int side = ok ? ui_qr(x, BODY_Y + 1, FTR_Y - BODY_Y - 2, payload) : 0;
     if (side) x += side + 8;
     int w = GFX_W - x - 4, y = BODY_Y + 4;
-    gfx_text(FONT_SMALL, x, y, "Wi-Fi name", C_DIM, 0);
-    y = ui_wrap(x, y + ROW_H, w, s->ssid, C_TEXT) + 4;
-    gfx_text(FONT_SMALL, x, y, "Password", C_DIM, 0);
-    y = ui_wrap(x, y + ROW_H, w, a->psk, C_TEXT) + 4;
+    if (a->sel) {
+        gfx_text(FONT_SMALL, x, y, "Web page", C_DIM, 0);
+        y = ui_wrap(x, y + ROW_H, w, web, C_TEXT) + 4;
+    } else {
+        gfx_text(FONT_SMALL, x, y, "Wi-Fi name", C_DIM, 0);
+        y = ui_wrap(x, y + ROW_H, w, s->ssid, C_TEXT) + 4;
+        gfx_text(FONT_SMALL, x, y, "Password", C_DIM, 0);
+        y = ui_wrap(x, y + ROW_H, w, a->psk, C_TEXT) + 4;
+    }
     if (s->ap != 1) ui_wrap(x, y, w, "Hotspot is off: O turns it on", C_AMBER);
-    else ui_wrap(x, y, w, "Scan with the phone camera", C_DIM);
+    else if (a->sel) ui_wrap(x, y, w, "Join the hotspot's Wi-Fi first", C_ACCENT);
+    else {
+        snprintf(line, sizeof line, "Then open %s", web);
+        ui_wrap(x, y, w, line, C_ACCENT);
+    }
+    static const char *const view[2] = {"Wi-Fi", "Web page"};
+    int bw = (w - 4) / 2, by = FTR_Y - RH - 4;
+    for (int i = 0; i < 2; i++) {
+        int bx = x + i * (bw + 4);
+        gfx_rect(bx, by, bw, RH + 2, i == a->sel ? C_ACCENT : C_PANEL);
+        gfx_text(FONT_SMALL, bx + 6, by + 1 + PAD, view[i], i == a->sel ? C_BG : C_TEXT, bw - 8);
+        hit_add(HIT_ROW, !i, bx, by, bw, RH + 2);   /* a tap selects the row, then Enter swaps: the other one's index */
+    }
 }
 
 /* ---------------- 3 VLANs ---------------- */
@@ -909,7 +938,6 @@ static void draw_editor(const app_t *a)
     ui_wrap(6, y + 26 + ROW_H + 4, GFX_W - 12, a->ed.hint, C_DIM);
 }
 
-/* ---------------- 4 Settings ---------------- */
 const char *const set_names[SET_COUNT] = {"Screen timeout", "Hotspot idle off", "Internet to phones", "Start on boot",
                                          "Tailscale routes", "Auto-find", "Via wait", "Wi-Fi power save", "Uplink order",
                                          "CPU", "Tabs", "Wi-Fi radio", "Bluetooth radio", "Wi-Fi name", "Wi-Fi password", "Hotspot subnet", "Web address",
@@ -921,7 +949,7 @@ void ui_set_value(const app_t *a, int i, char *v, size_t n)
     int x = i < SET_NUM ? a->set[i] : 0, ids[APP_SHOWN_MAX];
     if (i == SET_SUBNET && a->subnet[0]) jb_full_mask(a->subnet, v, n);
     else if (i >= SET_SSID && i <= SET_SUBNET) snprintf(v, n, "%s", text[i - SET_SSID][0] ? text[i - SET_SSID] : "-");
-    else if (i == SET_WEBURL) jb_web_url(a->subnet, v, n);
+    else if (i == SET_WEBURL) web_name(a, v, n);
     else if (i == SET_WEBPW) snprintf(v, n, "%s", a->web[0] ? a->web : "Enter to set");
     else if (i == SET_FWSAFE) snprintf(v, n, "%s", a->safe_confirm ? "Enter again" : "30 min");
     else if (i == SET_ORDER && a->order[0]) setup_order_label(a->order, v, n);

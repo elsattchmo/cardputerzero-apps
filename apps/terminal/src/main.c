@@ -16,6 +16,8 @@
 #include "render.h"
 #include "vt.h"
 
+_Static_assert(KEYS_SYM == PLAT_RAW_CHAR, "keys.h and plat.h agree");
+
 #ifndef APP_VERSION
 #define APP_VERSION "dev"
 #endif

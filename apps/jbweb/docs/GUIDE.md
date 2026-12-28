@@ -2,7 +2,7 @@
 
 jbweb is the CardputerZero's web hub: open it in a phone or laptop browser and you get the JumpBox controls, a live
 drawing of the device, a shell, the screen mirror, files, the camera, the intercom, the CYD or P4 second screen and
-more. This guide is for **jbweb 0.16.0** with **JumpBox 0.9.2** and **CYD Screen 0.27.0**. Install steps and every
+more. This guide is for **jbweb 0.17.0** with **JumpBox 0.10.0** and **CYD+ 0.34.1**. Install steps and every
 detail are in the [jbweb README](../README.md); what each connection to cp0 can do is in the
 [JumpBox guide](../../jumpbox/docs/GUIDE.md).
 
@@ -11,7 +11,7 @@ detail are in the [jbweb README](../README.md); what each connection to cp0 can 
 <table>
 <tr>
 <td><img src="./shots/home.png" width="260" alt="Home: Connections card and the drawing of cp0"></td>
-<td><img src="./shots/cyd-cast.png" width="260" alt="CYD screen page: the Cast card while casting"></td>
+<td><img src="./shots/cyd-cast.png" width="260" alt="CYD+ page: the Cast card while casting"></td>
 <td><img src="./shots/power.png" width="260" alt="Power page: Critical battery"></td>
 </tr>
 <tr><td>Home</td><td>Cast a PC to the P4 screen</td><td>Critical battery shutdown</td></tr>
@@ -27,7 +27,7 @@ detail are in the [jbweb README](../README.md); what each connection to cp0 can 
 - [JumpBox page](#jumpbox-page)
 - [Set up (the Connect wizard)](#set-up-the-connect-wizard)
 - [Tailscale](#tailscale)
-- [CYD screen page](#cyd-screen-page)
+- [CYD+ page](#cyd-page)
 - [Files](#files)
 - [Power](#power)
 - [Maintenance and updates](#maintenance-and-updates)
@@ -52,7 +52,7 @@ detail are in the [jbweb README](../README.md); what each connection to cp0 can 
 - **Radios and preferred links** (0.14.0, 0.15.0): the JumpBox page has a **Screen tabs** editor for the Cardputer's
   screen app, a **Wi-Fi radio** switch and a **preferred Wi-Fi order** with per-network Auto-join; the Bluetooth page
   has a **Bluetooth radio** switch and **preferred phones**. **Log out** is in the Settings menu.
-- **CYD screen page and the P4 board** (0.15.1, 0.16.0): on a board with its own radios (the ESP32-P4 4.3 inch
+- **CYD+ page and the P4 board** (0.15.1, 0.16.0): on a board with its own radios (the ESP32-P4 4.3 inch
   board), Wi-Fi radio and Bluetooth radio switches, a **Bluetooth scan** card and a **Cast** card: show a PC or phone
   on the board over VNC, or switch on **Accept casts** and approve each device (with its VNC password when it asks for
   one). The board's **SD card** setting (Board, cp0 drive, Off) is on the same page.
@@ -70,7 +70,7 @@ The full list is under Versions in the [README](../README.md).
 | JumpBox | Hotspot on, hotspot only or off; VLAN profiles; join QR code; cp0's Wi-Fi with a preferred order; Screen tabs |
 | Set up | The Connect wizard, signed in from the Cardputer's QR code |
 | Tailscale | Login by QR code, exit node, Serve jbweb, peers, VLANs over Tailscale |
-| CYD screen | Status and firmware, every CYD Screen setting, Apps mode screens, Wi-Fi scan, Bluetooth scan (P4), Cast (P4), listen-only Wi-Fi monitor, benchmark, video test |
+| CYD+ | Status and firmware, every CYD+ setting, Apps mode screens, Wi-Fi scan, Bluetooth scan (P4), Cast (P4), listen-only Wi-Fi monitor, benchmark, video test |
 | Remote control | Web shell, the screen mirror with remote keys (cp0's screen or the CYD's) |
 | OnSite | Camera (snapshot, live view, timelapse, motion alerts), listen-in and a two-way intercom |
 | Files | Pi's home, camera photos, logs and USB drives in the browser and over WebDAV |
@@ -89,7 +89,7 @@ needs one.
 2. On a new cp0 the Cardputer's screen opens **Set up** by itself. Scan QR 1 with your phone to join the JumpBox
    hotspot, then QR 2 to open jbweb already signed in. Follow the cards (see [Set up](#set-up-the-connect-wizard)).
 3. Or by hand: set the web password on cp0 (JumpBox app, **Settings > Web password**), turn the hotspot on, join it
-   from the phone and open `http://10.77.0.1:8780`.
+   from the phone and open `http://cp0.local` (or `http://10.77.0.1`).
 4. For the intercom microphone and H.264 live video, use the secure page `https://10.77.0.1:8443` (the first visit
    shows a certificate warning; the README explains how to trust this JumpBox once).
 5. From anywhere on your tailnet: switch on **Serve jbweb** on the Tailscale page, then open
@@ -98,7 +98,7 @@ needs one.
 ## Finding your way around
 
 - **The bottom bar** (a side bar on a wide screen) has **Home**, up to three tabs you pick (OnSite and Links unless you
-  change them) and **More**. Gear > **Tabs** chooses the three from OnSite, Links, JumpBox, CYD screen, Screen,
+  change them) and **More**. Gear > **Tabs** chooses the three from OnSite, Links, JumpBox, CYD+, Screen,
   Shell, Files, Tailscale and Bluetooth (pages of modules that are off are left out).
 - **More** lists every page, grouped (Field & Remote, Jobs & Alerts, Device), and under All tools every module that is on.
 - **The gear** on Home opens Settings: Appearance & Theme (five themes, accent colour, density), Hotspot settings,
@@ -189,16 +189,16 @@ More > **Tailscale** (Tailscale itself you install on cp0 yourself; without it t
 - **Peers** with Ping, and **VLANs over Tailscale** with the routes it advertises (approve them in the Tailscale admin
   console unless your tailnet approves them by itself).
 
-## CYD screen page
+## CYD+ page
 
-More > **CYD screen**. It works with a Cheap Yellow Display (ESP32-2432S028) or the 4.3 inch ESP32-P4 board (GUITION JC4880P443) running
-CYD Screen. The P4 board has its own guide: [P4 screen guide](../../../hardware/jc4880p443/docs/GUIDE.md). Cards that
+More > **CYD+**. It works with a Cheap Yellow Display (ESP32-2432S028) or the 4.3 inch ESP32-P4 board (GUITION JC4880P443) running
+CYD+. The P4 board has its own guide: [P4 screen guide](../../../hardware/jc4880p443/docs/GUIDE.md). Cards that
 need something a board doesn't have stay hidden.
 
-<img src="./shots/cyd-page.png" width="300" alt="CYD screen page: Status and Screens">
+<img src="./shots/cyd-page.png" width="300" alt="CYD+ page: Status and Screens">
 
 - **Status**: Connected, Powered, what it can and can't do right now (with the reason), link, firmware, frame rate,
-  mode, busy and battery. **Update firmware** installs the firmware bundled with CYD Screen.
+  mode, busy and battery. **Update firmware** installs the firmware bundled with CYD+.
 - **Screens** (Apps mode): with Apps mode on, the CYD is a second screen. Open apps on it, close them, move the cp0 app
   up, and send the keyboard to either screen.
 - **Diagnostics**, **Benchmark**, **Video test** (a test pattern, a file in Videos or a link, played as the board's
@@ -206,7 +206,7 @@ need something a board doesn't have stay hidden.
 
 ### Settings, radios and the SD card
 
-Every CYD Screen setting, in sections (Connection, Picture, Display, Touch, Power). Each one saves when you change it.
+Every CYD+ setting, in sections (Connection, Picture, Display, Touch, Power). Each one saves when you change it.
 
 <img src="./shots/cyd-settings.png" width="300" alt="CYD settings: setup, Wi-Fi network, radio switches, SD card">
 
@@ -232,7 +232,7 @@ is), signal and company id.
 
 ### Cast (P4)
 
-Show a PC or phone on the board over Wi-Fi (VNC); a touch on the board is the mouse. The board needs CYD Screen 0.27.0
+Show a PC or phone on the board over Wi-Fi (VNC); a touch on the board is the mouse. The board needs CYD+ 0.27.0
 and its firmware 1.2.0 or later, and its Wi-Fi on a network your PC is on.
 
 **Cast from the board to a PC:**
@@ -281,7 +281,7 @@ More > **Files**: Pi's home (read and write), camera photos and jbweb logs (read
   a drive **read-only**. **Make writable** (asks first) remounts it read-write; **Eject** (asks first) writes
   everything out and unmounts it, then you can unplug it. An unused drive is unmounted after 15 minutes (a Files setting).
   FAT, exFAT and ext4 can be written; NTFS is read-only.
-- **The P4 board's microSD card**: set the board's SD card setting to **cp0 drive** (CYD screen page). The card then
+- **The P4 board's microSD card**: set the board's SD card setting to **cp0 drive** (CYD+ page). The card then
   shows as a USB drive on the socket the board is plugged into (its name has "P4 microSD" in it). Eject it before you
   set the SD card back to Board or Off.
 - **WebDAV**: the line under the list is the address for a file manager (user `jbweb`, the web password). On Windows,
@@ -315,7 +315,7 @@ More > **Maintenance**.
 
 <img src="./shots/maint.png" width="300" alt="Maintenance: Updates">
 
-**Updates** lists newer releases of the installed apps (JumpBox, LanProbe, jbweb, CYD Screen, Terminal) from this
+**Updates** lists newer releases of the installed apps (JumpBox, LanProbe, jbweb, CYD+, Terminal) from this
 project's GitHub Releases page. Nothing installs by itself.
 
 1. Under **App update**, type the web password and switch on **Allow app updates** (off by default: the install runs

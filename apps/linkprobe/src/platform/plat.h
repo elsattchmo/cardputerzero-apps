@@ -31,6 +31,7 @@ void plat_shutdown(void);
 /* Raw EV_KEY events from the same keyboard (+ jbweb remote keys) plat_poll_key reads. 1 if one was returned.
  * Don't mix with plat_poll_key in one app. */
 int plat_poll_raw(int *code, int *value);
+#define PLAT_RAW_CHAR 0x1000   /* plat_poll_raw: PLAT_RAW_CHAR | c is the built-in keyboard's Sym-layer character c */
 /* Touchscreen (JumpBox's screen app; LinkProbe doesn't call these). 1 if an event was returned: *down 1 on press and
  * while moving, 0 on release; x, y in the panel's units (cydscreen-touch: 0..319, 0..169). Simulator: left mouse button. */
 int plat_poll_touch(int *down, int *x, int *y);

@@ -37,7 +37,7 @@ R="$PK/50-jbweb.rules"
 check "polkit: user jbweb, verb start, jbweb-update@ units only" \
     "grep -qF 'subject.user == \"jbweb\"' '$R' && grep -qF 'lookup(\"verb\") == \"start\"' '$R' && grep -qF 'jbweb-update@' '$R' && [ \$(grep -c subject.user '$R') = 1 ]"
 polkit_script() {   # one jbweb-script@ pattern, exactly the root verbs
-    grep -qF '/^jbweb-script@(hdmi-on|tune-status|tune-apply|tune-revert|reboot|svc-status|svc-(lightdm|bluetooth|btaudio|nfs|udisks2|accounts|raspyjack|caddy|gps|zeroclaw)-(on|off)|usb-(share|unshare)-[0-9]+-[0-9.]+|usb-(mount|mountrw|umount)-sd[a-z][0-9]*|usb-eject-sd[a-z]|backup-passwd|ftp-(start|start-ts|stop)|bt-(list|scan)|bt-(pair|connect|disconnect|trust|remove|rfbind|rfrelease)-[0-9a-f]{12}|cap-(on|off|detect|sw0-low|sw0-uart)|usb-replug-[234]|cam-(on|off))\.service$/' "$R" && [ "$(grep -c jbweb-script@ "$R")" = 1 ]
+    grep -qF '/^jbweb-script@(hdmi-on|tune-status|tune-apply|tune-revert|reboot|poweroff|svc-status|svc-(lightdm|bluetooth|btaudio|nfs|udisks2|accounts|raspyjack|caddy|gps|zeroclaw)-(on|off)|usb-(share|unshare)-[0-9]+-[0-9.]+|usb-(mount|mountrw|umount)-sd[a-z][0-9]*|usb-eject-sd[a-z]|backup-passwd|ftp-(start|start-ts|stop)|bt-(list|scan)|bt-(pair|connect|disconnect|trust|remove|rfbind|rfrelease)-[0-9a-f]{12}|cap-(on|off|detect|sw0-low|sw0-uart)|usb-replug-[234]|cam-(on|off))\.service$/' "$R" && [ "$(grep -c jbweb-script@ "$R")" = 1 ]
 }
 polkit_ids() {   # the rule's service ids are exactly the helper's
     [ "$(sed -n 's/^SVC_IDS="\(.*\)"$/\1/p' "$PK/jbweb-script" | tr ' ' '|')" = "lightdm|bluetooth|btaudio|nfs|udisks2|accounts|raspyjack|caddy|gps|zeroclaw" ]
@@ -449,7 +449,7 @@ check "first install: exit 0" "[ $rc = 0 ]"
 check "first install: adduser system user" \
     "has 'adduser --system --group --no-create-home --home /var/lib/jbweb --shell /usr/sbin/nologin jbweb'"
 check "first install: joins group jumpbox" "has 'adduser jbweb jumpbox'"
-check "first install: joins group cydnet (the CYD screen socket) when it exists" "has 'adduser jbweb cydnet'"
+check "first install: joins group cydnet (the CYD+ socket) when it exists" "has 'adduser jbweb cydnet'"
 check "first install: restarts now, nothing deferred" "hasn systemd-run"
 check "first install: /etc/jbweb 0750" "has 'install -d -m 0750 -o jbweb -g jbweb /etc/jbweb'"
 check "first install: /var/lib/jbweb 0750" "has 'install -d -m 0750 -o jbweb -g jbweb /var/lib/jbweb'"
@@ -484,7 +484,7 @@ check "upgrade, enabled: restart deferred until dpkg lets go (a Shell upgrade su
      && ! grep -qx 'systemctl restart jbwebd' '$T/log' && hasn 'enable jbwebd'"
 check "upgrade: jbweb already in cydnet, no adduser" "hasn 'adduser jbweb cydnet'"
 HAVE_USER=1 IN_GROUP=0 CYDNET=0 ENABLED=1 run postinst configure 0.1.0
-check "no cydnet group (no CYD screen installed): not joined" "hasn 'adduser jbweb cydnet' && has 'adduser jbweb jumpbox'"
+check "no cydnet group (no CYD+ installed): not joined" "hasn 'adduser jbweb cydnet' && has 'adduser jbweb jumpbox'"
 printf '#!/bin/sh\necho "systemd-run $*" >>"$LOG"; exit 1\n' >"$S/systemd-run"
 HAVE_USER=1 IN_GROUP=1 ENABLED=1 run postinst configure 0.1.0; rc=$?
 check "upgrade, systemd-run fails: restarts now instead" "[ $rc = 0 ] && grep -q '^systemd-run' '$T/log' && has 'systemctl restart jbwebd'"

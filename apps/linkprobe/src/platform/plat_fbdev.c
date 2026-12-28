@@ -38,7 +38,7 @@ static size_t fb_len;
 static struct fb_var_screeninfo vinfo;
 static struct fb_fix_screeninfo finfo;
 static double esc_down_at;
-static int esc_long_sent, shift;
+static int esc_long_sent, shift, kb_m5;   /* kb_m5: kb_fd is the CardputerZero's own keyboard */
 static double rk_next_scan;                       /* look for the remote keys again from then (every 2 s) */
 static const char *input_dir = "/dev/input";      /* tests point these elsewhere */
 static const char *sys_root = "";                 /* "/sys/class/graphics/..." under it */
@@ -46,6 +46,7 @@ static int evdev_name(int fd, char *buf, size_t n) { return ioctl(fd, EVIOCGNAME
 static int (*dev_name)(int fd, char *buf, size_t n) = evdev_name;
 #define REMOTE_KEYS "jbweb-remote-keys"
 #define TOUCH_NAME "cydscreen-touch"
+#define M5_KEYBOARD "tca8418c"
 
 static double mono(void)
 {
@@ -219,6 +220,8 @@ int plat_init(void)
     }
     fprintf(stderr, "linkprobe: %s %ux%u %ubpp\n", path, vinfo.xres, vinfo.yres, vinfo.bits_per_pixel);
     kb_fd = open_kb();
+    char name[64] = "";
+    kb_m5 = kb_fd >= 0 && !dev_name(kb_fd, name, sizeof name) && !strcmp(name, M5_KEYBOARD);
     if (kb_fd < 0)
         fprintf(stderr, "linkprobe: no keyboard found\n");
     struct stat st;
@@ -263,6 +266,20 @@ static char key_char(int code, int sh)
     if (code == KEY_MINUS) return sh ? '_' : '-';
     if (code == KEY_EQUAL) return sh ? '+' : '=';
     return 0;
+}
+
+/* The CardputerZero's own keyboard sends each Sym-layer character as a key code of its own (its device tree's
+ * linux,keymap1; the console's tca8418_keypad_m5stack_keymap.map names them), which on a PC keyboard are other keys:
+ * 39 is '#', not ';'. The character, 0 for any other code */
+static char m5_sym(int code)
+{
+    static const char sym[] = {
+        [26] = '!', [27] = '@', [39] = '#', [40] = '$', [41] = '%', [43] = '^', [51] = '&', [52] = '*', [53] = '(',
+        [55] = '~', [69] = '`', [70] = '_', [71] = '-', [72] = '+', [73] = '=', [74] = '[', [75] = ']', [76] = '{',
+        [77] = '}', [79] = ';', [80] = ':', [81] = '\'', [82] = '"', [83] = '<', [85] = '>', [86] = '\\', [89] = '|',
+        [90] = ',', [91] = '.', [92] = '/', [93] = '?', [94] = ')',
+    };
+    return code >= 0 && code < (int)sizeof sym ? sym[code] : 0;
 }
 
 static int read_keys(int fd, key_t_ *k);
@@ -348,9 +365,18 @@ static int read_keys(int fd, key_t_ *k)
 {
     struct input_event ev;
     ssize_t n;
-    while ((n = read(fd, &ev, sizeof ev)) == (ssize_t)sizeof ev)
+    while ((n = read(fd, &ev, sizeof ev)) == (ssize_t)sizeof ev) {
+        char c = ev.type == EV_KEY && kb_m5 && fd == kb_fd ? m5_sym(ev.code) : 0;
+        if (c && !ev.value)
+            continue;   /* release */
+        if (c) {
+            k->kind = KEY_CHAR;
+            k->ch = c;
+            return 1;
+        }
         if (key_event(ev, k))
             return 1;
+    }
     return n < 0 && (errno == EAGAIN || errno == EINTR) ? 0 : -1;
 }
 
@@ -361,7 +387,8 @@ static int read_raw(int fd, int *code, int *value)
     ssize_t n;
     while ((n = read(fd, &ev, sizeof ev)) == (ssize_t)sizeof ev)
         if (ev.type == EV_KEY) {
-            *code = ev.code, *value = ev.value;
+            char c = kb_m5 && fd == kb_fd ? m5_sym(ev.code) : 0;
+            *code = c ? PLAT_RAW_CHAR | c : ev.code, *value = ev.value;
             return 1;
         }
     return n < 0 && (errno == EAGAIN || errno == EINTR) ? 0 : -1;

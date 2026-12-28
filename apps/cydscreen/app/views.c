@@ -1,4 +1,4 @@
-/* The CYD pages the CYD Screen app and JumpBox's CYD tab both show (views.h). Moved from the CYD app's main.c. */
+/* The CYD pages the CYD+ app and JumpBox's CYD tab both show (views.h). Moved from the CYD app's main.c. */
 #define _DEFAULT_SOURCE
 #include "views.h"
 
@@ -74,7 +74,7 @@ struct cyd_views {
     int pic_ok;
     char pic[2][16];
     /* Video: the choices, the lists the service gave, and its last video-state */
-    int vsrc, vfile, vsink, vfull, vq; /* source 0 pattern 1 file 2 link; file and sink indexes; picture; VQ index */
+    int vsrc, vfile, vsink, vfull, vfull_changed, vq; /* source 0 pattern 1 file 2 link; file and sink indexes; picture; VQ index */
     int nvf, nvs, vloaded;
     /* shortcut: names up to 127 (files) / 200 (sinks, the service's limit) chars; a longer one is skipped, never cut.
        The lists come in one 4096-byte reply: past that the list stays empty. Upgrade: a bigger reply buffer (appsock). */
@@ -228,8 +228,11 @@ void cv_draw_row(int x, int y, int w, const char *label, const char *value, uint
         gfx_rect(x + 4, y - 2, 3, fh + 4, C_ACCENT);
     }
     int room = w - 24 - (int)strlen(value) * gfx_font_w(FONT_SMALL) - 8; /* a long label may use a short value's room */
-    gfx_text(FONT_SMALL, x + 12, y, label, selected ? C_TEXT : C_DIM, room > 150 ? room : 150);
-    gfx_text_r(FONT_SMALL, x + w - 12, y, value, vc);
+    char left[128], right[256];
+    cv_fit(left, sizeof left, label, room > 84 ? room : 84);
+    cv_fit(right, sizeof right, value, w - 32 - (int)strlen(left) * gfx_font_w(FONT_SMALL));
+    gfx_text(FONT_SMALL, x + 12, y, left, selected ? C_TEXT : C_DIM, w - 24);
+    gfx_text_r(FONT_SMALL, x + w - 12, y, right, vc);
 }
 
 /* ---- polls ---- */
@@ -609,7 +612,7 @@ static void video_change(cyd_views_t *v, int row, int step) {
     } else if (row == ROW_V_SOUND)
         v->vsink = (v->vsink + step + v->nvs + 1) % (v->nvs + 1);
     else if (row == ROW_V_PICTURE)
-        v->vfull = !v->vfull;
+        v->vfull_changed = 1, v->vfull = !v->vfull;
     else if (row == ROW_V_QUALITY)
         v->vq = (v->vq + step + NVQ) % NVQ;
     else if (row == ROW_V_PLAY) {
@@ -945,6 +948,11 @@ static int rows_geo(const cyd_views_t *v, int y, int h, int n, int *slot0, int *
     return *i0 + nvis < n ? nvis : n - *i0;
 }
 
+void cyd_views_screen(cyd_views_t *v, int p4) {
+    if (!v->vfull_changed)
+        v->vfull = p4;
+}
+
 void cyd_views_set_row_h(cyd_views_t *v, int h) { v->row_h = h; }
 
 void cyd_views_draw(const cyd_views_t *v, int x, int y, int w, int h) {
@@ -976,7 +984,7 @@ void cyd_views_draw(const cyd_views_t *v, int x, int y, int w, int h) {
         if (!n)
             snprintf(s, sizeof s, "No settings from the service");
         else if (sel < n && !v->set[sel].nch) /* a text setting (the SSID): not editable here */
-            snprintf(s, sizeof s, "Set in the CYD Screen app or jbweb");
+            snprintf(s, sizeof s, "Set in the CYD+ app or jbweb");
         else
             snprintf(s, sizeof s, "%s  Enter: next  Bksp: back", sel < n ? v->set[sel].group : "");
         gfx_rect(x + 8, line_y - 4, w - 16, 1, C_LINE);
@@ -1020,7 +1028,7 @@ int cyd_views_row_at(const cyd_views_t *v, int x, int y, int w, int h, int px, i
     return i < nshow ? i0 + i : -1;
 }
 
-/* Screenshots: what the CYD Screen app's screenshot mode showed (a link playing, Notes on the CYD) */
+/* Screenshots: what the CYD+ app's screenshot mode showed (a link playing, Notes on the CYD) */
 void cyd_views_demo(cyd_views_t *v) {
     v->running = v->polled = 1;
     v->linked = 1;

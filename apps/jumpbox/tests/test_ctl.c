@@ -236,8 +236,8 @@ static void test_ctl_links(void)
     CHECK(parse("set uplink_order -") == 0 && c.verb == CTL_SET);
     {
         static const char *const nk[] = {"uplink_order", "autofind", "autofind_every", "autofind_preempt",
-                                         "phone_bt", "phone_hotspot", "setup_done", "tabs", "wifi_radio", "bt_radio"};
-        for (int i = 0; i < 10; i++) {
+                                         "phone_bt", "phone_hotspot", "setup_done", "tabs", "wifi_radio", "bt_radio", "web_name"};
+        for (int i = 0; i < 11; i++) {
             char l[64];
             snprintf(l, sizeof l, "set %s 1", nk[i]);
             CHECK(parse(l) == 0 && c.verb == CTL_SET);

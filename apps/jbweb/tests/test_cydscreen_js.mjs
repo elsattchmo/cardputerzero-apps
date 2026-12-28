@@ -1,10 +1,10 @@
-// The CYD screen page (module cyd) and the Net tools page (module nettools) render and talk to their actions.
+// The CYD+ page (module cyd) and the Net tools page (module nettools) render and talk to their actions.
 // Run: node --test apps/jbweb/tests/test_cydscreen_js.mjs
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { boot, settle, text, byText } from "./dom.mjs";
 
-const MODS = [{ id: "cyd", title: "CYD screen", enabled: true, status: { running: true } }, { id: "nettools", title: "Net tools", enabled: true, status: {} },
+const MODS = [{ id: "cyd", title: "CYD+", enabled: true, status: { running: true } }, { id: "nettools", title: "Net tools", enabled: true, status: {} },
   { id: "jumpbox", title: "JumpBox", enabled: true, status: { service: "up" } }];
 const BASE = { "/api/status": { service: "up", net: {} }, "/api/session": { csrf: "t" }, "/api/modules": MODS, "/api/live": { live: [], idle: [] },
   "/api/log": [], "/api/io": { ports: [] }, "/api/firewall": { guard: true, zones: [] } };
@@ -53,8 +53,8 @@ const page = (p) => p.doc.getElementById("page");
 const card = (p, title) => page(p).find((e) => e.tagName === "SECTION" && e.children[0] && text(e.children[0]) === title);
 
 test("CYD page: not running says so and nothing else", async () => {
-  const p = await cydPage({ "POST /api/m/cyd/state": { running: false, msg: "CYD Screen isn't running (or isn't installed)" } }, []);
-  assert.match(text(page(p)), /CYD Screen isn't running \(or isn't installed\)/);
+  const p = await cydPage({ "POST /api/m/cyd/state": { running: false, msg: "CYD+ isn't running (or isn't installed)" } }, []);
+  assert.match(text(page(p)), /CYD\+ isn't running \(or isn't installed\)/);
   assert.ok(card(p, "Status").parentNode.hidden);
 });
 
