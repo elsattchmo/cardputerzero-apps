@@ -2,7 +2,7 @@
 
 jbweb is the CardputerZero's web hub: open it in a phone or laptop browser and you get the JumpBox controls, a live
 drawing of the device, a shell, the screen mirror, files, the camera, the intercom, the CYD or P4 second screen and
-more. This guide is for **jbweb 0.16.0** with **JumpBox 0.9.1** and **CYD Screen 0.27.0**. Install steps and every
+more. This guide is for **jbweb 0.16.0** with **JumpBox 0.9.2** and **CYD Screen 0.27.0**. Install steps and every
 detail are in the [jbweb README](../README.md); what each connection to cp0 can do is in the
 [JumpBox guide](../../jumpbox/docs/GUIDE.md).
 

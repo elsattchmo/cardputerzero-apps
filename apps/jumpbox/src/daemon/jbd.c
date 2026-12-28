@@ -78,6 +78,7 @@ struct jbd {
     /* checks */
     double now, next10, next60, idle_since;
     int link, sta_chan, clients, inet_eth, internet, inet_step;   /* inet_step: 1 probing eth0, 2 the uplink, 0 idle */
+    double sta_since, ap_moved_at;   /* when sta_chan last changed; the last AP channel move (desired_chan) */
     const char *uplink;   /* ETH, WLAN, bnep or NULL: the best usable kind in uplink_order (checks60) */
     char bnep[16];        /* the phone-bt tether's device (find_tether), "" none */
     int bt_up;            /* it is up (phone_bt set) */
@@ -330,9 +331,15 @@ static int step_cmd(jbd_t *j, int i, const char *fmt, const char *arg)
     return nc_cmd_set(&j->st[i].do_, fmt, arg) ? -1 : i + 1;
 }
 
+/* remaking ap0 knocks wlan0 off and it may rejoin through another BSSID on another channel, so the AP follows a
+ * station that has settled for CHAN_SETTLE, at most once per CHAN_HOLD (cp0 looped every 10 s between two BSSIDs) */
+#define CHAN_SETTLE 30.0
+#define CHAN_HOLD 300.0
 static int desired_chan(const jbd_t *j)
 {
-    return j->sta_chan > 0 ? j->sta_chan : j->ap_on ? j->ap_chan : 6;   /* no station: stay put */
+    if (j->sta_chan <= 0) return j->ap_on ? j->ap_chan : 6;   /* no station: stay put */
+    if (j->ap_on && (j->now - j->sta_since < CHAN_SETTLE || j->now - j->ap_moved_at < CHAN_HOLD)) return j->ap_chan;
+    return j->sta_chan;
 }
 
 static int ts_usable(jbd_t *j) { return j->s.tailscale && j->env.have_tailscale(); }
@@ -373,7 +380,7 @@ static void reconcile(jbd_t *j)
     int want_ap = j->want_ap && j->now >= j->ap_retry_at, ch = desired_chan(j);
     if (j->ap_on && (!want_ap || ch != j->ap_chan || strcmp(j->ap_s.ssid, j->s.ssid) ||
                      strcmp(j->ap_s.psk, j->s.psk) || strcmp(j->ap_s.subnet, j->s.subnet))) {
-        if (want_ap && ch != j->ap_chan) set_err(j, "AP moved to channel %d", ch);
+        if (want_ap && ch != j->ap_chan) set_err(j, "AP moved to channel %d", ch), j->ap_moved_at = j->now;
         j->ap_on = 0;
         submit(j, step_cmd(j, 0, "nmcli connection delete %s", "jumpbox-ap") < 0 ? -1
                   : step_cmd(j, 1, "iw dev %s del", "ap0"), T_AP_OFF, 1);
@@ -888,7 +895,9 @@ static void checks10(jbd_t *j)
     if (link != j->link) j->inet_eth = 0, j->next60 = j->now;   /* a moved cable may be on a LAN now: no NAT onto it until a new probe, run now */
     if (!link) j->uplink_on = 0;   /* run again when the cable is back */
     j->link = link;
-    j->sta_chan = j->env.station_channel(WLAN);
+    int sta = j->env.station_channel(WLAN);
+    if (sta != j->sta_chan) j->sta_since = j->now;
+    j->sta_chan = sta;
     j->clients = j->env.clients(j->clients_list, sizeof j->clients_list);
     if (!j->ap_on || j->clients > 0) j->idle_since = j->now;
     else if (j->s.idle_off_min && j->now - j->idle_since >= j->s.idle_off_min * 60.0) idle_off(j);
@@ -2394,6 +2403,7 @@ jbd_t *jbd_open(const char *etc, const char *var, const char *run, int dry_run)
     jbd_t *j = calloc(1, sizeof *j);
     char state[300], text[2048], why[128];
     if (!j) return NULL;
+    j->ap_moved_at = -1e9;   /* the first move is never held */
     int bad = snprintf(j->conf, sizeof j->conf, "%s/jumpbox.conf", etc) >= (int)sizeof j->conf ||
               snprintf(j->profs, sizeof j->profs, "%s/profiles.conf", etc) >= (int)sizeof j->profs ||
               snprintf(j->last, sizeof j->last, "%s/last", var) >= (int)sizeof j->last ||

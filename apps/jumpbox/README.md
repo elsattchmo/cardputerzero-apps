@@ -30,7 +30,7 @@ In this README, "cp0" means the CardputerZero.
 
 ## What's new since 0.4.0
 
-0.4.0 was the last public release; this is 0.9.1. In short (each line is under Versions):
+0.4.0 was the last public release; this is 0.9.2. In short (each line is under Versions):
 
 - **0.5: Tailscale from the screen.** The Tailscale tab logs in with a QR code and switches Tailscale, the exit node,
   Offer exit node, Accept routes, Accept DNS, Serve jbweb and Log out.
@@ -56,14 +56,14 @@ In this README, "cp0" means the CardputerZero.
 On cp0, with the .deb from the GitHub Releases page in `~/debs` (`mkdir -p ~/debs`, then copy it there):
 
 ```sh
-sudo apt install ~/debs/jumpbox_0.9.1_arm64.deb
+sudo apt install ~/debs/jumpbox_0.9.2_arm64.deb
 sudo reboot
 ```
 
 - Reboot once after the first install, so user `pi` joins group `jumpbox` (the screen app needs it for the socket).
 - The install starts `jumpboxd` and loads the firewall guard. If you are connected to cp0 over its own hotspot, an
   upgrade restarts the hotspot and your session drops; run the install so it finishes anyway:
-  `sudo systemd-run --unit=jumpbox-install apt-get install -y --no-remove ~/debs/jumpbox_0.9.1_arm64.deb`
+  `sudo systemd-run --unit=jumpbox-install apt-get install -y --no-remove ~/debs/jumpbox_0.9.2_arm64.deb`
   (`--no-remove`: apt stops rather than remove an installed add-on that needs this exact version).
 - JumpBox appears in the CardputerZero's menu (the launcher is restarted by the install).
 - What the package changes, and how to remove it, is under Reference.
@@ -101,7 +101,7 @@ mkdir -p build/shots && build/jb/jumpbox --screenshots build/shots   # every scr
 The package for cp0 is cross-built on Linux or WSL (`cmake`, `crossbuild-essential-arm64`, `dpkg-deb`):
 
 ```sh
-bash apps/jumpbox/packaging/build-deb.sh         # -> apps/jumpbox/dist/jumpbox_0.9.1_arm64.deb
+bash apps/jumpbox/packaging/build-deb.sh         # -> apps/jumpbox/dist/jumpbox_0.9.2_arm64.deb
 ```
 
 (`BUILD=<dir>` sets the build directory; the default is `~/build/jb-aarch64`.) Copy it to `~/debs` on cp0 and install
@@ -109,7 +109,7 @@ it as above:
 
 ```sh
 ssh pi@<cp0-address> mkdir -p debs
-scp apps/jumpbox/dist/jumpbox_0.9.1_arm64.deb pi@<cp0-address>:debs/
+scp apps/jumpbox/dist/jumpbox_0.9.2_arm64.deb pi@<cp0-address>:debs/
 ```
 
 The version is set once, in `apps/jumpbox/app-builder.json`: CMake, `jumpbox --version`, the on-screen version and the
@@ -188,6 +188,7 @@ One line per version; the newest last.
 - 0.8.5: turning JumpBox off after switching to USB device mode no longer shows "undo: sysctl ... eth0 ... No such file": Ethernet is gone in device mode, and its ARP setting with it.
 - 0.9.0: radio switches (Wi-Fi, Bluetooth), a preferred order for saved Wi-Fi networks and phones with per-entry Auto-join, auto-join that switches to a higher one in range, and radio rows on the screen app.
 - 0.9.1: a JumpBox first turned on before 0.8.5 no longer shows "undo: sysctl -w ... eth0 ... No such file" when turned off in USB device mode: its saved undo steps get the same fix.
+- 0.9.2: the hotspot no longer restarts every 10 s when the Wi-Fi uplink roams between access points on different channels: it follows the uplink's channel only after 30 s on it, and at most once every 5 minutes.
 
 ## Add-ons
 

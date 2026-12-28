@@ -1,6 +1,6 @@
 # What you can do over each connection
 
-This guide is for **JumpBox 0.9.1**, **jbweb 0.16.0** and **CYD Screen 0.27.0** on the M5Stack CardputerZero
+This guide is for **JumpBox 0.9.2**, **jbweb 0.16.0** and **CYD Screen 0.27.0** on the M5Stack CardputerZero
 ("cp0"). It shows the ways you can reach cp0, what each one gives you, and the features behind them. The details
 live in each app's README: [JumpBox](../README.md), [jbweb](../../jbweb/README.md),
 [CYD Screen](../../cydscreen/README.md). How to use each jbweb page: the [jbweb guide](../../jbweb/docs/GUIDE.md).
@@ -287,7 +287,7 @@ reboot (so user `pi` joins group `jumpbox`), then jbweb and, if you have a CYD, 
 
 ```sh
 cd ~/debs
-sudo apt install ./jumpbox_0.9.1_arm64.deb
+sudo apt install ./jumpbox_0.9.2_arm64.deb
 sudo reboot
 ```
 

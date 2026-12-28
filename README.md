@@ -31,7 +31,7 @@ port, with a web hub for your phone.
 |---|---|---|
 | [CYD Screen](apps/cydscreen/README.md) | A second screen for the CardputerZero: mirror its screen, swap apps onto the second screen, or use it as a touch desktop with an app grid and Home. Works with the classic CYD and the P4 big screen | 0.27.0 |
 | [Terminal](apps/terminal/README.md) | A terminal (your shell, or `python3`) for the CardputerZero and its CYD, with scrollback and a full-screen layout on the CYD | 0.1.1 |
-| [JumpBox](apps/jumpbox/README.md) | A Wi-Fi hotspot that routes its clients into VLANs on the Ethernet port, with a firewall, Tailscale and a screen app | 0.9.1 |
+| [JumpBox](apps/jumpbox/README.md) | A Wi-Fi hotspot that routes its clients into VLANs on the Ethernet port, with a firewall, Tailscale and a screen app | 0.9.2 |
 | [jbweb](apps/jbweb/README.md) | JumpBox's phone-friendly web hub: status, the CYD's controls, the screen, a shell, files, app updates and more | 0.16.0 |
 
 ## Two screens
@@ -88,11 +88,11 @@ Planned, not built yet: a GPIO dashboard, a serial console, RS485 and Modbus too
 ## Install
 
 Download the .deb files from this repo's **Releases** page. Current versions: cydscreen 0.27.0, terminal 0.1.1,
-jumpbox 0.9.1, jbweb 0.16.0. On the CardputerZero run:
+jumpbox 0.9.2, jbweb 0.16.0. On the CardputerZero run:
 
 ```sh
 sudo apt install ./cydscreen_0.27.0_arm64.deb ./terminal_0.1.1_arm64.deb
-sudo apt install ./jumpbox_0.9.1_arm64.deb ./jbweb_0.16.0_all.deb
+sudo apt install ./jumpbox_0.9.2_arm64.deb ./jbweb_0.16.0_all.deb
 ```
 
 Install only what you want; the apps' READMEs say what each package does and what it needs first. After the first

@@ -504,7 +504,12 @@ static void test_channel_follow(void)
     size_t mark = strlen(jbd_dry_log(j));
     at(j, 1010);
     at(j, 1020);
+    at(j, 1030);
     const char *log = jbd_dry_log(j) + mark;
+    CHECK(count(log, "wifi.channel") == 0);   /* the station has to stay on 11 for 30 s first */
+    CHECK_STR(field(j, "channel"), "6");
+    at(j, 1040);
+    log = jbd_dry_log(j) + mark;
     const char *const want[] = { "nmcli connection delete jumpbox-ap\n", "iw dev ap0 del\n",
                                  "iw dev wlan0 interface add ap0", "wifi.channel 11 ", "connection up jumpbox-ap", NULL };
     CHECK(in_order(log, want));
@@ -512,9 +517,39 @@ static void test_channel_follow(void)
     CHECK_STR(field(j, "channel"), "11");
     CHECK_STR(field(j, "err"), "AP moved to channel 11");
     f_chan = 0;   /* station lost: the AP stays where it is */
-    at(j, 1030);
+    at(j, 1050);
     CHECK_STR(field(j, "channel"), "11");
     CHECK(count(jbd_dry_log(j), "wifi.channel") == 2);
+    jbd_close(j);
+}
+
+/* remaking ap0 knocks wlan0 off and it may rejoin through another BSSID on another channel: a station that roams
+ * every tick never moves the AP, and real moves are at least 5 minutes apart (cp0 restarted its AP every 10 s) */
+static void test_channel_hold(void)
+{
+    fresh(NULL, NULL);
+    jbd_t *j = open_jbd();
+    cmd(j, "on");
+    at(j, 1000);
+    CHECK_STR(field(j, "channel"), "6");
+    size_t mark = strlen(jbd_dry_log(j));
+    for (int t = 1010; t <= 1200; t += 10) {
+        f_chan = (t / 10) % 2 ? 11 : 1;
+        at(j, t);
+    }
+    CHECK(count(jbd_dry_log(j) + mark, "wifi.channel") == 0);
+    CHECK_STR(field(j, "channel"), "6");
+    f_chan = 11;   /* settles at 1210 */
+    for (int t = 1210; t <= 1240; t += 10) at(j, t);
+    CHECK_STR(field(j, "channel"), "11");
+    CHECK(count(jbd_dry_log(j) + mark, "wifi.channel") == 1);
+    f_chan = 1;    /* a real roam right after: settled at 1280, but held until 1240 + 300 */
+    for (int t = 1250; t <= 1530; t += 10) at(j, t);
+    CHECK_STR(field(j, "channel"), "11");
+    CHECK(count(jbd_dry_log(j) + mark, "wifi.channel") == 1);
+    at(j, 1540);
+    CHECK_STR(field(j, "channel"), "1");
+    CHECK(count(jbd_dry_log(j) + mark, "wifi.channel") == 2);
     jbd_close(j);
 }
 
@@ -2627,6 +2662,7 @@ int main(void)
     test_status_contract();
     test_usb_state();
     test_channel_follow();
+    test_channel_hold();
     test_uplink_auto();
     test_eth_moved_no_nat();
     test_internet_nonblocking();
